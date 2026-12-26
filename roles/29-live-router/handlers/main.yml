@@ -1,0 +1,20 @@
+---
+- name: Reload user systemd
+  command: systemctl --user daemon-reload
+  listen: router-reload
+  changed_when: false
+  failed_when: false
+
+# Restart the live router only where it runs (CW); no-op elsewhere.
+# Cooldown-guarded (2026-10-09 router flap): a converge retry loop restarted
+# :9099 every iteration; because zai_proxy takes ~15 s to bind, the port stayed
+# down and flapped. router_reload.sh allows at most one restart per
+# router_reload_cooldown_s and leaves a DOWN proxy to proxy-watchdog (never
+# races the :9099 bind). The script is installed by this role.
+- name: Restart zai-proxy (active nodes only, cooldown-guarded)
+  shell: "bash {{ hermes_home }}/profiles/manager/scripts/router_reload.sh"
+  environment:
+    ROUTER_RELOAD_COOLDOWN_S: "{{ router_reload_cooldown_s | default(180) }}"
+  listen: router-reload
+  changed_when: false
+  failed_when: false

@@ -1,0 +1,8 @@
+---
+# 50-spawn-worker — the helper script is installed by 00-bootstrap; this role documents/aliases it.
+- name: spawn_worker.sh present + executable
+  file: { path: "{{ bot_dir }}/spawn_worker.sh", mode: "0755", state: file }
+
+- name: Usage
+  debug:
+    msg: "Spawn a worker: {{ bot_dir }}/spawn_worker.sh <repo> <branch> [path]  (then `make sync`)"

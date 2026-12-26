@@ -1,0 +1,72 @@
+---
+# 01-node-hardening (ADR-016): NetBird mesh + firewall + SSH hardening for every
+# hermès node. Applied to all nodes (one node class, ADR-012).
+#
+# Safety: this role can lock a host out if applied without a working management
+# path. So the firewall is only *enabled* once NetBird is up (or when
+# bootstrap_allow_public_ssh keeps a public SSH hole open), and SSH password auth
+# is only disabled on the same condition.
+
+# NetBird — retired as the primary transport (ADR-018); kept only as an explicit
+# fallback. FIPS (role 03-fips-mesh) is the fleet mesh now.
+hardening_netbird_enabled: false
+hardening_netbird_management_url: "https://api.netbird.io"
+# Setup key is a secret; it is read from the environment / OpenBao, never stored
+# in this repo or on disk.
+hardening_netbird_setup_key_env: "NETBIRD_SETUP_KEY"
+# NetBird WireGuard transport port. Firewall must allow inbound udp/51820 or
+# default-deny forces peers onto the NetBird relay (extra metered WAN).
+hardening_netbird_udp_port: 51820
+
+# Firewall
+hardening_firewall_backend: "ufw"
+hardening_ssh_port: 22
+# FIPS mesh (role 03-fips-mesh, ADR-018) — the primary transport. Peering needs
+# the UDP transport reachable on the LAN; management is allowed on fips0.
+hardening_fips_iface: "fips0"
+hardening_fips_udp_port: 2121
+hardening_fips_tcp_port: 8443
+# LAN management path (metered-local mesh): allow the fleet LAN subnet.
+hardening_lan_cidr: "192.0.2.2.0/24"
+
+# During first bring-up keep a public SSH hole so a failed NetBird join cannot
+# strand the node. Close it after onboarding (PLAN-secret-rotation R0).
+#
+# AUDIT-2026-12-04 H1: this used to default TRUE and was never flipped, so fleet
+# nodes carried `22/tcp ALLOW Anywhere` indefinitely while
+# state/fleet/public_ports.json declared management to be "NetBird-only and NOT
+# listed here". Default is now FALSE: onboarding sets it true for the first
+# converge, and the role closes the hole once a mesh path is proven up (see the
+# "Close the public SSH bootstrap hole" task, which is guarded on mesh_up).
+hardening_bootstrap_allow_public_ssh: false
+
+# SSH
+# AUDIT-2026-12-04 H1 residual. `AllowTcpForwarding` was never pinned, so nodes
+# silently inherited sshd's default (yes) while `X11Forwarding no` /
+# `AllowAgentForwarding no` were set — the role LOOKED hardened and was not.
+#
+# It defaults to true on purpose. SSH local forwarding is a live dependency:
+# `systemd/signal-cli-tunnel.service` runs `ssh -L [::1]:18081:127.0.0.1:8080`,
+# and `roles/27-router-failover` installs `cw-router-tunnel`. A blanket `no`
+# would break the Signal bridge and the router tunnel on converge.
+#
+# Hosts that run no tunnel set this false (see host_vars). Do NOT flip the
+# default without removing those consumers first.
+hardening_ssh_allow_tcp_forwarding: true
+hardening_ssh_password_auth: false
+hardening_ssh_permit_root: false
+
+# Services
+hardening_fail2ban: true
+hardening_unattended_upgrades: true
+
+# Per-node public allowlist (ADR-016) — rendered from config-as-code.
+hardening_public_ports_file: "{{ repo_dir }}/state/fleet/public_ports.json"
+
+# SSH keys-only drift check (report-only). Opt-in: renders a daily cron on the
+# node that runs scripts/fleet/ssh-drift-check.sh and logs when drift is seen.
+hardening_ssh_drift_cron: false
+hardening_ssh_drift_script_src: "{{ role_path }}/../../scripts/fleet/ssh-drift-check.sh"
+hardening_ssh_drift_script_dest: "{{ home_dir }}/.hermes/scripts/ssh-drift-check.sh"
+hardening_ssh_drift_schedule: "17 6 * * *"
+hardening_ssh_drift_run_user: "{{ hermes_operator_user }}"

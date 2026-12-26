@@ -1,0 +1,120 @@
+---
+# 10-monitors — ensure zai-watch + disk-watch + token-bleed guard scripts + cron jobs (idempotent).
+- name: Install monitor scripts
+  copy: { src: "{{ repo_dir }}/scripts/monitors/{{ item }}", dest: "{{ scripts_dir }}/{{ item }}", mode: "0755" }
+  loop: [zai_monitor.py, disk_monitor.sh, system-bleed-guard.py, peak_schedule_check.py]
+
+# 2026-10-03 spend incident: the guard must run in ENFORCE mode. The cron entry
+# itself lives in the user crontab (state/crontab.txt, converged by role
+# 23-state-sync); this task only guarantees the script is deployed to the path
+# that entry invokes (~/.hermes/scripts/system-bleed-guard.py).
+
+- name: Register zai-watch cron (*/15, no-agent, deliver local, idempotent)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name zai-watch
+    --script zai_monitor.py --schedule '*/15 * * * *' --deliver local
+    --jitter 5 --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: zai_job
+  changed_when: "'created' in zai_job.stdout or 'removed' in zai_job.stdout"
+  failed_when: false
+
+- name: Register disk-watch cron (*/30, idempotent)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name disk-watch
+    --script disk_monitor.sh --schedule '*/30 * * * *' --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: disk_job
+  changed_when: "'created' in disk_job.stdout or 'removed' in disk_job.stdout"
+  failed_when: false
+
+# ── peak-schedule watch (pr/peak-price-dispatch) ─────────────────────────────
+# Weekly: refresh the provider time-of-day schedule (DeepSeek + z.ai) and the CN
+# public-holiday list from their published sources. The router reads both files
+# per request, so a change takes effect immediately (no restart).
+- name: Register peak-schedule-watch cron (weekly, Sun 03:17, idempotent)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name peak-schedule-watch
+    --script peak_schedule_check.py --schedule '17 3 * * 0' --deliver local
+    --jitter 5 --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: peak_sched_job
+  changed_when: "'created' in peak_sched_job.stdout or 'removed' in peak_sched_job.stdout"
+  failed_when: false
+
+# ── token-bleed guard (WASTE ceiling; retuned 2026-10-11) ────────────────────
+# The guard cuts off WASTE, not spend: no daily dollar ceiling. It enforces on
+# the outcome-relative efficiency signal (spend per completed unit, from
+# fleet_health.json) and on context bloat, with burn rate ADVISORY only.
+# 2026-10-03 spend incident: the guard used to run in `--mode log-only` and
+# never fired, so a topped-up lane drained ~$13-27/day on unattended retries —
+# it MUST run in ENFORCE mode. Reconcile the legacy
+# `bulk-serial.sh ... --mode log-only` wrapper first so we never end up with two
+# guard entries per tick.
+- name: Remove legacy bulk-serial token-bleed guard cron line (if present)
+  shell: |
+    set -eu
+    tmp="$(mktemp)"
+    crontab -l 2>/dev/null | grep -v -E 'bulk-serial\.sh.*system-bleed-guard\.py' > "$tmp" || true
+    crontab "$tmp"
+    rm -f "$tmp"
+  changed_when: false
+  failed_when: false
+
+- name: "Ensure token-bleed guard cron (ENFORCE: waste-based efficiency + bloat; burn advisory; no daily cap)"
+  cron:
+    name: "system-bleed-guard"
+    minute: "*/5"
+    job: "/usr/bin/python3 {{ scripts_dir }}/system-bleed-guard.py scan --mode enforce >> {{ hermes_home }}/logs/system-bleed-guard.log 2>&1"
+    state: present
+  register: bleed_cron
+  changed_when: bleed_cron.changed
+  failed_when: false
+
+- name: Monitors status
+  debug: { msg: "zai-watch + disk-watch + token-bleed-guard registered (gateway running = they fire). State: ~/.hermes/bot/zai_state.json, ~/.hermes/bot/bleed_guard_state.json" }
+
+# ── attribution/corruption burn guard (2026-10-04 incident) ──────────────────
+# The spend ceiling (system-bleed-guard) bounds dollars but cannot attribute or
+# halt an unattributable loop. This guard fails closed: it trips ESTOP + stops
+# the gateway when state.db is corrupt or unattributed/total burn exceeds caps.
+- name: Remove legacy raw attribution guard cron line (if present)
+  shell: |
+    set -eu
+    tmp="/tmp/tmp.D0Nr9mV5OZ"
+    crontab -l 2>/dev/null | grep -v -E "attribution_burn_guard\.py" > "" || true
+    crontab ""
+    rm -f ""
+  changed_when: false
+  failed_when: false
+
+- name: Install the attribution/corruption burn guard
+  # Canonical source is scripts/fleet/attribution_burn_guard.py — the same file
+  # the fleet-scripts manifest rule maps to ~/.hermes/scripts and the same bytes
+  # that are live. A second copy under scripts/monitors/ had drifted: it lacked
+  # the caller-aware attribution (NEITHER session_id NOR caller) and the
+  # per-caller cap/quarantine, so a role converge would have reinstalled the
+  # older guard and resumed halting hermes-gateway on tunnel-peer burn
+  # (2026-10-09, card t_606e0084). One file, one deploy owner.
+  copy: { src: "{{ repo_dir }}/scripts/fleet/attribution_burn_guard.py", dest: "{{ scripts_dir }}/attribution_burn_guard.py", mode: "0755" }
+
+- name: Ensure attribution/corruption guard cron (*/10, enforce)
+  cron:
+    name: "attribution-burn-guard"
+    minute: "*/10"
+    job: "/usr/bin/python3 {{ scripts_dir }}/attribution_burn_guard.py scan >> {{ hermes_home }}/logs/attribution-burn-guard.log 2>&1"
+    state: present
+  register: attrib_cron
+  changed_when: attrib_cron.changed
+  failed_when: false
+
+# burn_attribution.db grew unbounded (4.7M rows / 1.26 GB by 2026-10-04). Prune
+# to GUARD_RETAIN_DAYS + VACUUM daily.
+- name: Ensure burn_attribution.db retention cron (daily)
+  cron:
+    name: "burn-attribution-retention"
+    minute: "17"
+    hour: "4"
+    job: "/usr/bin/python3 {{ scripts_dir }}/attribution_burn_guard.py retain >> {{ hermes_home }}/logs/attribution-burn-guard.log 2>&1"
+    state: present
+  register: attrib_retention_cron
+  changed_when: attrib_retention_cron.changed
+  failed_when: false

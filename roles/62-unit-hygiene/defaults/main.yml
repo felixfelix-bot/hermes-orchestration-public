@@ -1,0 +1,16 @@
+---
+# 62-unit-hygiene — systemd *user* units to mask (D-166, D-128 §4).
+#
+# Doctrine is ONE dispatcher per node and it is gateway-resident
+# (`kanban.dispatch_in_gateway: true`, role 59). These three units are the
+# leftovers that broke that:
+#   * hermes-worker.service        — standalone `hermes kanban daemon --force`
+#   * hermes-dispatch-node-b.service — second standalone daemon (same ExecStart)
+#   * warm-gateway.service         — pae-caddy pilot; restart counter 19,115,
+#                                    i.e. it has never once started cleanly
+# A node that genuinely needs a different set overrides this in inventory with
+# a comma-separated `unit_hygiene_mask_user_units=...`.
+unit_hygiene_mask_user_units:
+  - warm-gateway.service
+  - hermes-worker.service
+  - hermes-dispatch-node-b.service

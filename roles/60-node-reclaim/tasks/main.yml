@@ -1,0 +1,195 @@
+---
+# 60-node-reclaim — free a node's RAM/CPU for Hermes dispatch (operator-gated).
+#
+# Per-host, declared in inventory (not hotfixes):
+#   node_reclaim_swappiness         int  — vm.swappiness to persist (default 60)
+#   node_reclaim_sysctl_cleanup     str  — comma-separated /etc/sysctl.d/ files to
+#                                          remove because they outrank the declared
+#                                          value lexicographically (e.g. the stray
+#                                          99-zram-hermes.conf=180 hand-edit)
+#   node_reclaim_stop_containers    str  — comma-separated idle/unhealthy containers
+#   node_reclaim_stop_vms           str  — comma-separated libvirt test VMs
+#
+# Rationale: a swollen swap + idle VMs/containers create I/O-wait load that
+# makes the Kalman headroom governor cap `target_workers` at 0 and parks the
+# board. Idempotent and safe to re-run.
+#
+# 2026-10-09 (t_7870ceb8): the role runs from playbook-node.yml too, so the
+# declared swappiness survives reboots and package updates WITHOUT a manual
+# playbook-node-reclaim run. It self-gates: a host that declares neither
+# node_reclaim_swappiness (≠ default 60) nor the stop-lists is a no-op, so
+# adding it to the uniform node playbook cannot surprise an undeclared host.
+- name: Persist vm.swappiness
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/99-node-reclaim.conf
+    content: "vm.swappiness={{ node_reclaim_swappiness | default(60) | int }}\n"
+    mode: "0644"
+  become: true
+  when: (node_reclaim_swappiness | default(60) | int) != 60
+
+- name: Apply vm.swappiness now
+  ansible.builtin.command: "sysctl -w vm.swappiness={{ node_reclaim_swappiness | default(60) | int }}"
+  changed_when: false
+  become: true
+  when: (node_reclaim_swappiness | default(60) | int) != 60
+
+# ── t_7870ceb8: the declared value must WIN the /etc/sysctl.d merge ──────────
+# 99-zram-hermes.conf (hand-edit, Oct 5) set vm.swappiness=180 and beat
+# 99-swappiness.conf(=10) lexicographically (z > s): a 7 GB box spent four
+# days in a zram0↔swapfile↔RAM cycle (sar -W: continuous pswpin/out). Both
+# stray files are dpkg orphans (dpkg -S: no path found). The declared value
+# lives in ONE place now: inventory -> 99-node-reclaim.conf. Files listed in
+# node_reclaim_sysctl_cleanup are removed so nothing outranks it; the older
+# 99-swappiness.conf is folded into the same removal because its value (10)
+# is a laptop-tuning leftover that contradicts a zram host (D-166 precedent:
+# the zram-appropriate value on this fleet is 100).
+- name: Remove stray hand-edited sysctl files that outrank the declared swappiness
+  ansible.builtin.file:
+    path: "/etc/sysctl.d/{{ item }}"
+    state: absent
+  become: true
+  # Inventory carries this as a comma-separated STRING (same contract as
+  # node_reclaim_stop_containers/_stop_vms above), so it must be split before
+  # it can be looped: ansible aborts the whole play with "The `loop` value must
+  # resolve to a 'list', not 'str'" otherwise. That is exactly how the first
+  # version of this task failed on 2026-10-10 (deploy.sh check-first gate,
+  # rc=2) — a text-presence assertion in tests/ could not see a type error, so
+  # tests/test_node_reclaim_cleanup_loop.py now EVALUATES this expression.
+  loop: "{{ (node_reclaim_sysctl_cleanup | default('') | string).split(',') | map('trim') | select() | list }}"
+  when: (node_reclaim_sysctl_cleanup | default('') | string | length) > 0
+
+- name: Stop idle/unhealthy containers and disable their restart
+  ansible.builtin.shell: |
+    docker update --restart=no {{ item }} >/dev/null 2>&1 || true
+    docker stop {{ item }} >/dev/null 2>&1 || true
+  loop: "{{ (node_reclaim_stop_containers | default('')).split(',') | select() | list }}"
+  become: true
+  changed_when: false
+
+- name: Shut down test VMs and disable autostart (reclaims swap)
+  ansible.builtin.shell: |
+    if [ "{{ node_reclaim_vm_force | default(true) | bool }}" = "True" ]; then
+      virsh destroy {{ item }} 2>/dev/null || true
+    else
+      virsh shutdown {{ item }} 2>/dev/null || true
+    fi
+    virsh autostart --disable {{ item }} 2>/dev/null || true
+  loop: "{{ (node_reclaim_stop_vms | default('')).split(',') | select() | list }}"
+  become: true
+  changed_when: false
+
+# ── D-166: make the DECLARED swappiness actually stick (zramswap hosts) ──────
+# node-b declared node_reclaim_swappiness=10 while /proc/sys/vm/swappiness read
+# 180: the `zramswap` package re-asserts its own default (180) on every start,
+# so the declared value was inert and nothing in the repo noticed. Two changes
+# close that hole — and NEITHER is a live restart of zramswap, because
+# `swapoff` has to pull every page back into RAM (an OOM risk on a 10 GB node).
+# The tasks are zramswap-PACKAGE-ONLY (t_7870ceb8): node-a's zram comes
+# from `zram-config` (init-zram-swapping never touches swappiness), so writing
+# /etc/default/zramswap there would be a config file for a package that does
+# not exist on the host. node_reclaim_zram_provider is autodetected with a
+# package fact and can be pinned per host in inventory.
+- name: Detect the installed zram provider (zramswap vs zram-config)
+  ansible.builtin.command: dpkg-query -W -f='${Status}' zramswap
+  register: zramswap_pkg
+  failed_when: false
+  changed_when: false
+
+- name: Set provider fact (zram-config package is the other known provider)
+  ansible.builtin.set_fact:
+    zramswap_package_only: "{{ 'zramswap' if (zramswap_pkg.stdout | default('')) == 'install ok installed' else 'zram-config' }}"
+
+- name: Align /etc/default/zramswap with the declared swappiness
+  ansible.builtin.copy:
+    dest: /etc/default/zramswap
+    content: |
+      # Managed by role 60-node-reclaim (D-166). zramswap re-asserts
+      # vm.swappiness on every start; its stock default (180) silently
+      # overrode the value declared in inventory.
+      ALGO={{ node_reclaim_zram_algo | default('zstd') }}
+      SIZE={{ node_reclaim_zram_size_mb | default(5595) | int }}
+      PRIORITY={{ node_reclaim_zram_priority | default(100) | int }}
+      SWAPPINESS={{ node_reclaim_swappiness | default(60) | int }}
+    mode: "0644"
+    backup: true
+  become: true
+  register: zramswap_conf
+  when:
+    - zramswap_package_only == 'zramswap'
+    - (node_reclaim_swappiness | default(60) | int) != 60
+
+# t_e1af342f: ansible.builtin.copy does NOT create parent directories, so each
+# drop-in directory must exist BEFORE its copy. Without this the provider-parity
+# copy aborted the whole play on node-a (2026-10-10):
+#   "Destination directory /etc/systemd/system/zram-config.service.d does not exist"
+# which also meant the drift gate at the end of the role never ran (silent
+# drift) and deploy.sh reported the node converge as failed (rc=2).
+- name: Ensure the zramswap systemd drop-in directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/system/zramswap.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  when:
+    - zramswap_package_only == 'zramswap'
+    - (node_reclaim_swappiness | default(60) | int) != 60
+
+- name: Re-assert swappiness after zramswap starts (no live swapoff)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/zramswap.service.d/10-swappiness.conf
+    content: |
+      [Service]
+      ExecStartPost=/usr/sbin/sysctl -w vm.swappiness={{ node_reclaim_swappiness | default(60) | int }}
+    mode: "0644"
+  become: true
+  register: zramswap_dropin
+  when:
+    - zramswap_package_only == 'zramswap'
+    - (node_reclaim_swappiness | default(60) | int) != 60
+
+# zram-config provider: the same post-start re-assert, against its own unit
+# (/usr/bin/init-zram-swapping sets up zram0 but never touches swappiness, so
+# this is belt-and-braces against the package ever learning the 180 default).
+# Its drop-in directory is created first (same reason as the zramswap path).
+- name: Ensure the zram-config systemd drop-in directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/system/zram-config.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  when:
+    - zramswap_package_only == 'zram-config'
+    - (node_reclaim_swappiness | default(60) | int) != 60
+
+- name: Re-assert swappiness after zram-config starts (provider parity)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/zram-config.service.d/10-swappiness.conf
+    content: |
+      [Service]
+      ExecStartPost=/usr/sbin/sysctl -w vm.swappiness={{ node_reclaim_swappiness | default(60) | int }}
+    mode: "0644"
+  become: true
+  register: zramconfig_dropin
+  when:
+    - zramswap_package_only == 'zram-config'
+    - (node_reclaim_swappiness | default(60) | int) != 60
+
+- name: Reload system systemd (zram drop-ins)
+  ansible.builtin.command: systemctl daemon-reload
+  become: true
+  changed_when: false
+  when: zramswap_dropin.changed or zramconfig_dropin.changed
+
+- name: Verify the declared swappiness is the live one (drift gate)
+  ansible.builtin.command: cat /proc/sys/vm/swappiness
+  register: live_swappiness
+  changed_when: false
+  become: true
+  failed_when: >-
+    (live_swappiness.stdout | trim | int) != (node_reclaim_swappiness | default(60) | int)
+    and (zramswap_conf.changed or zramswap_dropin.changed or zramconfig_dropin.changed
+         or (node_reclaim_sysctl_cleanup | default([]) | length > 0))

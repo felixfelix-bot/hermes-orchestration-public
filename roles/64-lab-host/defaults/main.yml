@@ -1,0 +1,22 @@
+---
+# 64-lab-host — bare-metal QEMU/OpenWrt lab host (e.g. node-f).
+# Clones the framework at a pinned ref and prepares the local QEMU venue.
+lab_framework_repo: https://github.com/OpenTollGate/physical-router-test-automation.git
+lab_framework_ref: a09e41c5393773f06761e6d0a9a73995315cd76a
+lab_src: "{{ home_dir }}/src/physical-router-test-automation"
+lab_dir: "{{ home_dir }}/tollgate-virtual-lab"
+
+# Grow the root LV if the VG has stranded free space (fresh Ubuntu LVM default).
+lab_extend_root: true
+lab_root_lv_size: 200g
+lab_vg: ubuntu-vg
+lab_root_lv: ubuntu-lv
+
+lab_cdk_ver: "0.18.0"
+# CDK fakewallet mint binary the harness starts on :8383 (release asset).
+lab_cdk_mintd_url: "https://github.com/cashubtc/cdk/releases/download/v{{ lab_cdk_ver }}/cdk-mintd-{{ lab_cdk_ver }}-x86_64"
+
+# Prebuilt tollgate-wrt (x86_64) for the lab. Supply a URL (CI artifact) or a
+# local path; the role stages it at {{ lab_dir }}/tollgate-wrt so the harness
+# can deploy it via TOLLGATE_BINARY. Empty = backend must be pre-deployed.
+lab_backend_artifact: ""

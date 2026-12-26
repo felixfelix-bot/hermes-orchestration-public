@@ -1,0 +1,10 @@
+[Service]
+# Phase U4 — root resource policy: LLM-serving units win CPU/IO under contention.
+# Dispatched offload workers run at CPUWeight/IOWeight=50 (fleet_scheduler), so
+# ~20x in favour of the proxy/gateway/share/responder/scheduler. Weights apply
+# on the user manager without privilege; Nice is best-effort (only rendered when
+# the user can actually set it, otherwise it would fail the unit to start).
+CPUWeight={{ root_serving_cpu_weight | default(1000) }}
+IOWeight={{ root_serving_io_weight | default(1000) }}
+{% if root_priority_nice_ok | default(false) %}Nice=-10
+{% endif %}

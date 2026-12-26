@@ -1,0 +1,36 @@
+---
+# 67-pxe — dnsmasq DHCP+TFTP + HTTP autoinstall for the isolated laptop bench.
+#
+# UEFI netboot uses the OFFICIAL Ubuntu netboot tree (not a hand-built grub):
+#   firmware -> bootx64.efi (MS-signed shim) -> grubx64.efi (Canonical-signed
+#   grub) -> grub/grub.cfg -> netboot linux/initrd -> live-server ISO (iso-url)
+#   -> autoinstall. This chain boots with Secure Boot ON; the previous hand-built
+#   grub was unsigned and the firmware silently refused to execute it.
+pxe_enabled: true
+pxe_bridge: br-maas
+pxe_provision_nic: enx00e04c390818
+pxe_gateway_ip: 192.0.2.0.1
+# node-b's OWN uplink interface (its internet comes via Wi-Fi). Provisioning NAT
+# (transient, install-only) masquerades the segment out this interface so the
+# installer can reach archive.ubuntu.com. Installed laptops are unaffected.
+pxe_upstream_iface: wlp2s0
+pxe_dns_servers: ["1.1.1.1", "192.0.2.2.1"]
+pxe_nat: true
+pxe_dhcp_first: 192.0.2.0.100
+pxe_dhcp_last: 192.0.2.0.200
+pxe_root: /mnt/lexar-node/netboot
+pxe_http_port: 8000
+pxe_ubuntu_version: "24.04.3"
+pxe_iso_name: "ubuntu-24.04.3-live-server-amd64.iso"
+pxe_iso_url: "https://releases.ubuntu.com/24.04/ubuntu-24.04.3-live-server-amd64.iso"
+# Official netboot tree (shim + signed grub + netboot kernel/initrd).
+pxe_netboot_url: "https://releases.ubuntu.com/24.04/ubuntu-{{ pxe_ubuntu_version }}-netboot-amd64.tar.gz"
+pxe_netboot_tarball: "/tmp/ubuntu-{{ pxe_ubuntu_version }}-netboot-amd64.tar.gz"
+pxe_uefi_shim_name: bootx64.efi
+# Target identity (Phase Q0: new fleet user).
+provision_user: fleet
+provision_hostname: laptop-01
+provision_password: hermes
+# Controller-side pubkey (Ansible copy source), injected via autoinstall. Use the
+# fleet laptop key so every laptop is reached with the same key as the inventory.
+fleet_ssh_pubkey: "{{ lookup('file', '~/.ssh/id_ed25519.pub', errors='ignore') }}"

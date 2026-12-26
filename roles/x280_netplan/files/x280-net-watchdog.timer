@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the node-f network watchdog every 60s
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=60s
+Unit=node-f-net-watchdog.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,112 @@
+---
+# 53-truth-audits — install the three belief-vs-truth audits + their state files,
+# and register them as `no_agent` script crons (PLAN Layer 2, 2026-09-27; F1/F3/F5).
+#
+# Everything is installed from THIS repo (never a hand-edit of ~/.hermes/bot), so
+# a fresh machine reproduces the controls from `git clone` + `ansible-playbook`.
+# Registration goes through scripts/governance/ensure_cron.py --create-if-missing
+# (idempotent: a second play must report changed=0).
+#
+# The scripts resolve their canonical input at runtime by searching, in order:
+#   $VENDOR_TRUTH_SOURCES, $HERMES_HOME/state/fleet/vendor_truth_sources.json,
+#   ~/.hermes/state/fleet/..., the repo checkout. So scripts+state are installed
+#   to BOTH the default home and the profile home (mirrors role 43: the scheduler
+#   resolves a relative `script:` under the home that OWNS the job). They are also
+#   installed into {{ truth_audit_profile_scripts_dir }}: on the divergent model
+#   that dir (not {{ hermes_home }}/scripts) is what the manager-profile scheduler
+#   reads for the manager-owned truth-audit jobs (t_audit_claim_path).
+
+- name: Ensure truth-audit dirs exist (scripts + state, both homes + profile scripts)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ cron_hermes_home }}/scripts"
+    - "{{ truth_audit_profile_scripts_dir }}"
+    - "{{ hermes_home }}/state/fleet"
+    - "{{ cron_hermes_home }}/state/fleet"
+  failed_when: false
+
+- name: Install the truth-audit scripts (default home)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: "{{ truth_audits | map(attribute='script') | list }}"
+  failed_when: false
+
+- name: Install the truth-audit scripts (cron/profile home)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ cron_hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: "{{ truth_audits | map(attribute='script') | list }}"
+  failed_when: false
+
+# t_audit_claim_path (2026-10-12): the manager-profile scheduler resolves a
+# relative `script:` under the scripts dir of the home that OWNS the job. On the
+# divergent model (node-a: hermes_home=~/.hermes, cron_hermes_home=
+# ~/.hermes/profiles/manager) neither copy above covers that dir, so job
+# 2dc52d0519bc ran a stale hand-installed copy (or_model_rates refs: 0). Install
+# the SAME audit list into the owning profile scripts dir; `copy` overwrites by
+# default (no force:no), so a stale Oct-10 copy is replaced on the next converge.
+- name: Install the truth-audit scripts (owning profile scripts dir)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ truth_audit_profile_scripts_dir }}/{{ item }}"
+    mode: "0755"
+  loop: "{{ truth_audits | map(attribute='script') | list }}"
+  failed_when: false
+
+- name: Install the canonical truth-source config + billing baseline (default home)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/state/fleet/{{ item }}"
+    mode: "0644"
+  loop: "{{ truth_audit_state_files }}"
+  failed_when: false
+
+- name: Install the canonical truth-source config + billing baseline (cron/profile home)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/{{ item }}"
+    dest: "{{ cron_hermes_home }}/state/fleet/{{ item }}"
+    mode: "0644"
+  loop: "{{ truth_audit_state_files }}"
+  failed_when: false
+
+# ── Registration (idempotent) ────────────────────────────────────────────────
+# ensure_cron.py always creates with --no-agent ⇒ these cost ZERO LLM tokens,
+# so no zai-quota-gate is needed (there is no LLM in the loop). deliver to the
+# OPERATOR (PLAN §2.5) so a finding is seen instead of dying in cron/output (F7).
+- name: Register the truth-audit crons (daily, no_agent, deliver to operator)
+  ansible.builtin.script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py
+    --name {{ item.name }}
+    --script {{ item.script }}
+    --schedule '{{ item.schedule }}'
+    --deliver {{ truth_audit_deliver }}
+    --create-if-missing
+    --hermes-bin {{ hermes_bin | default('hermes') }}
+    --hermes-home {{ cron_hermes_home }}
+  register: truth_audit_crons
+  loop: "{{ truth_audits }}"
+  changed_when: "'created' in truth_audit_crons.stdout or 'removed' in truth_audit_crons.stdout"
+  failed_when: false
+
+- name: Show the truth-audit cron registration result
+  ansible.builtin.debug:
+    msg: "{{ item.stdout | default('(no output)') }}"
+  loop: "{{ truth_audit_crons.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.name | default('?') }}"
+
+- name: Truth-audit summary
+  ansible.builtin.debug:
+    msg:
+      - "installed: {{ truth_audits | map(attribute='script') | join(', ') }}"
+      - "config   : {{ truth_audit_state_files | join(', ') }}"
+      - "crons    : {% for a in truth_audits %}{{ a.name }}({{ a.schedule }}) {% endfor %}"
+      - "deliver  : {{ truth_audit_deliver }} (operator, never local)"
+      - "tokens   : 0 (no_agent script jobs)"

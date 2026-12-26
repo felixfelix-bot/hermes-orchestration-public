@@ -1,0 +1,12 @@
+---
+# 88-net-priority — prefer the intended wired uplink; stop stray NICs from
+# hijacking the default route. Renderer-aware: NetworkManager (nmcli) OR
+# systemd-networkd/netplan. Self-gating on net_priority_enabled.
+net_priority_enabled: false
+net_priority_apply: false
+net_priority_wired_metric: 100
+net_priority_wifi_metric: 600
+net_priority_allow_macs: ""        # PRIMARY NICs (carry the default), per host
+net_priority_secondary_macs: ""    # secondary NICs (reachable, NO default)
+net_priority_arp_tuning: true      # arp_ignore/arp_announce/arp_filter (multi-homed hosts)
+net_priority_interval: "30min"

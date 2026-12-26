@@ -1,0 +1,14 @@
+[Unit]
+Description=Ingest peer health heartbeats into the coordinator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30
+ExecStart=%h/.hermes/scripts/fleet_coordinator.py --ingest-peers
+Environment=HOME=%h
+Environment=PATH=%h/.hermes/hermes-agent/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Nice=19
+CPUWeight=10
+MemoryMax=256M

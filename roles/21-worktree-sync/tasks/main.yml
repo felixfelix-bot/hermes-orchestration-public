@@ -1,0 +1,17 @@
+---
+# Data-disk contract first: if this host declares hermes_worktrees_data_dir,
+# enforce the bind mount before any worktree is created or reconciled.
+- name: Worktrees on the data disk
+  ansible.builtin.import_tasks: data-disk.yml
+# 21-worktree-sync — reconcile profiles to git worktree list (the script also migrates /tmp worktrees out).
+- name: Ensure ~/worktrees exists
+  file: { path: "{{ home_dir }}/worktrees", state: directory, mode: "0755" }
+
+- name: Reconcile profiles to worktrees (migrates /tmp; creates pending profiles; NO tokens)
+  command: "{{ home_dir }}/.hermes/hermes-agent/venv/bin/python {{ bot_dir }}/worktree_sync.py"
+  register: sync
+  changed_when: "'+ profile' in sync.stdout"
+  failed_when: sync.rc not in [0]
+
+- name: Sync result
+  debug: { var: sync.stdout_lines }

@@ -1,0 +1,63 @@
+---
+# Usage guard: warn when temp/build space crosses the threshold, so growth is
+# noticed instead of inferred from swap exhaustion. Gated by
+# memory_guard_enabled (default off — it installs a daily timer).
+
+- name: Check the guard threshold is a sane percentage
+  ansible.builtin.assert:
+    that:
+      - memory_guard_threshold_pct | int > 0
+      - memory_guard_threshold_pct | int < 100
+    fail_msg: >-
+      memory_guard_threshold_pct is {{ memory_guard_threshold_pct }}; it must be
+      between 1 and 99.
+  when: memory_guard_enabled | bool
+
+- name: Install the guard script
+  ansible.builtin.template:
+    src: tmp-guard.j2
+    dest: /usr/local/bin/tmp-guard
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  when: memory_guard_enabled | bool
+
+- name: Install the guard service
+  ansible.builtin.template:
+    src: tmp-guard.service.j2
+    dest: /etc/systemd/system/tmp-guard.service
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  when: memory_guard_enabled | bool
+
+- name: Install the guard timer
+  ansible.builtin.template:
+    src: tmp-guard.timer.j2
+    dest: /etc/systemd/system/tmp-guard.timer
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  notify: Reload systemd
+  when: memory_guard_enabled | bool
+
+- name: Enable the guard timer
+  ansible.builtin.systemd:
+    name: tmp-guard.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+  become: true
+  when: memory_guard_enabled | bool
+
+- name: Disable the guard when the flag is off
+  ansible.builtin.systemd:
+    name: tmp-guard.timer
+    enabled: false
+    state: stopped
+  become: true
+  failed_when: false
+  when: not (memory_guard_enabled | bool)

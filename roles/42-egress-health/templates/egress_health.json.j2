@@ -1,0 +1,13 @@
+{
+ "interfaces": {{ (egress_health_interfaces | default([])) | to_json }},
+ "exclude_prefixes": {{ (egress_health_exclude_prefixes | default(['docker', 'br-', 'veth', 'virbr', 'loomtap', 'vnet', 'fips', 'tun-', 'wt0', 'lo', 'p2p-'])) | to_json }},
+ "providers": {{ egress_health_providers | to_json }},
+ "tls_timeout_s": {{ egress_health_tls_timeout_s | default(8) }},
+ "ping_wait_s": 2,
+ "min_ok_providers": {{ egress_health_min_ok_providers | default(1) }},
+ "enforce": {{ egress_health_enforce | default(true) | bool | to_json }},
+ "preferred_metric": {{ egress_health_preferred_metric | default(100) }},
+ "metered_interfaces": {{ (egress_health_metered_interfaces | default([])) | to_json }},
+ "preferred_interfaces": {{ (egress_health_preferred_interfaces | default([])) | to_json }},
+ "alert_cmd": {{ (egress_health_alert_cmd | default('')) | to_json }}
+}

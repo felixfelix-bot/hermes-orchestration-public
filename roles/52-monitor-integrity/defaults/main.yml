@@ -1,0 +1,52 @@
+---
+# 52-monitor-integrity defaults (PLAN-router-monitor-integrity-2026-09-27, Layer 1).
+#
+# The monitors-of-monitors role: it installs the registry, the hygiene invariant
+# check, the registry reconciler and the vacuous-green gate linter, repairs the
+# dark monitors at their source, and converges the live cron store to the registry.
+
+# Delivery target for every monitor this role registers. PLAN §2.5: a monitor
+# delivers to the OPERATOR, never `local` — a monitor with no reader is exactly
+# how `Pricing health monitor` died 15 times unnoticed.
+#
+# `monitor_operator_deliver` is defined once in inventory [all:vars] (the Signal
+# group the fleet already uses for operator alerts: fleet-load-imbalance,
+# pricing-profitability-review). Define it there and every monitor on every node
+# inherits one reader; a node that must differ overrides it per host.
+monitor_operator_deliver: "{{ monitor_operator_deliver_fleet | default('origin') }}"
+
+# The hygiene check is the cheapest possible alarm: a pure arithmetic invariant
+# over (registry × executions.db), no LLM, zero tokens. Every 15 minutes so a
+# monitor that dies is visible inside the hour, and so this check's own first
+# completed run lands quickly on a fresh machine (its registry row declares the
+# same cadence, and the staleness invariant tolerates 3x it).
+monitor_hygiene_schedule: "*/15 * * * *"
+
+# Staleness tolerance is 3x a monitor's declared cadence (monitor_hygiene_check.py).
+# Kept here as documentation of the contract; the check hard-codes the factor.
+monitor_hygiene_stale_multiplier: 3
+
+# Scripts this role installs into the cron home + the manager profile mirror.
+# (The scheduler resolves a job's relative `script:` under the scripts dir of the
+# home that OWNS the job — see role 11's note on t_d2138f4f.)
+monitor_integrity_scripts:
+  - monitor_hygiene_check.py
+  - monitor_registry_reconcile.py
+  - lane_capacity_staleness.py
+  - lane_capacity_refresh.py
+
+# The alert-noise repairs this role installs at their source. Each entry is a
+# version-controlled script in state/manager/scripts/ (the state-sync mirror of
+# the live manager scripts dir) that must match the copy the cron actually runs.
+#
+# NOTE the name is `monitor_integrity_repaired_scripts` (not "..._the_"): the
+# contract test tests/test_role52_monitor_integrity.py and the tasks file both
+# reference this exact key, so renaming it silently unwires the install.
+monitor_integrity_repaired_scripts:
+  - pricing-health-check.py   # stale live copy asserted dead *_QUOTA_PRESSURE_ENABLED gates
+  - kalman-retune.sh          # benign "nothing to tune" no-op reported as FAILED
+  - pcb-flight-board-progress.py  # PCB/E80 progress reporter
+  - dispatch-health-monitor.py   # dispatch health signals and NEWS-gated queue pressure
+  - vision_health_check.py    # VISION_DISABLED hack made the watchdog always exit 0 (masked real vision failures)
+  - rp5_shadow_health.py      # was tracked but installed by NO role (live-only): its REPO pointed at a
+                              # symlink onto the node-b sshfs mount, so a dead remote read as a routing ERROR

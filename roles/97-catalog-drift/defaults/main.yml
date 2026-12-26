@@ -1,0 +1,22 @@
+---
+# 97-catalog-drift — schedule for the CATALOG DRIFT monitor.
+#
+# The monitor script is shipped by 23-state-sync from
+# scripts/engine/src/catalog_drift_check.py. This role owns the SCHEDULE only,
+# because the schedule used to live as a hand-edited crontab line on a single
+# node: no converge restored it, no review covered it, and it could not be
+# reproduced on a rebuilt host.
+#
+# Cadence rationale (2026-10-29): six-hourly produced four pings a day, almost
+# all of them supply-side counts nobody could act on. Drift is slow-moving and
+# a real phantom is a registry-hygiene item the runtime guard already withholds,
+# so once a day is enough for the alert to be worth reading.
+catalog_drift_enabled: false
+catalog_drift_cron_name: catalog-drift-check
+catalog_drift_minute: "10"
+catalog_drift_hour: "6"
+catalog_drift_script: "{{ bot_dir }}/src/catalog_drift_check.py"
+catalog_drift_log: "{{ bot_dir }}/catalog_drift.log"
+# Serialises with the other bulk jobs on the node (memory/IO guard).
+catalog_drift_bulk_serial: "{{ scripts_dir }}/bulk-serial.sh"
+catalog_drift_python: "{{ hermes_bin | dirname }}/python"

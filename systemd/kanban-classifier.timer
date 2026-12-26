@@ -1,0 +1,12 @@
+[Unit]
+Description=Classify kanban cards asynchronously every 60s (WS5A)
+
+[Timer]
+OnBootSec=90
+OnUnitActiveSec=60
+AccuracySec=15
+RandomizedDelaySec=10
+Persistent=true
+
+[Install]
+WantedBy=timers.target

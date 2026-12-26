@@ -1,0 +1,9 @@
+[Unit]
+Description=Archive stale batch cards after their grace period
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env python3 %h/.hermes/scripts/stale_batch.py archive --manifest %h/hermes-orchestration/state/fleet/stale_batches/generated-20261029.json --apply
+Nice=10
+StandardOutput=journal
+StandardError=journal

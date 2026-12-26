@@ -1,0 +1,21 @@
+[Unit]
+Description=Periodically refresh OpenBao-derived env files (ADR-020)
+Documentation=file://%h/hermes-orchestration/docs/PLAN-secret-consolidation.md
+# If OpenBao is transiently unreachable when openbao-env.service first runs (a
+# FIPS route drop at boot), the keys are never materialized and zai-proxy starts
+# keyless (the optional EnvironmentFile then makes every DeepSeek-class lane
+# 402/503 silently). This timer re-materializes them; openbao-env.service's
+# ExecStartPost reloads zai-proxy (non-blocking) only when the file changed.
+#
+# deadlock-2026-10-08: this timer used to be live-only (never in the repo), so a
+# rebuilt node lost the refresh entirely and the hand-edited live unit carried
+# the synchronous restart that wedged the router. It is now tracked here and
+# deployed by role 29-live-router.
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

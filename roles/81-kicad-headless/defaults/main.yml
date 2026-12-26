@@ -1,0 +1,23 @@
+---
+# KiCad 9 headless toolchain. The Debian/Ubuntu `kicad` package provides
+# /usr/bin/kicad-cli and the pcbnew Python bindings; do not install the GUI-only
+# application separately or pull floating upstream archives.
+kicad_package: kicad
+kicad_major_version: 9
+kicad_python: /usr/bin/python3
+kicad_cli: /usr/bin/kicad-cli
+
+# freerouting -- OPTIONAL alternative router (Specctra DSN). Installed as a pinned
+# jar: the native freerouting-cli build crashes on this board size with a GraalVM
+# serialization error (ComponentOutline). See tasks/freerouting.yml.
+#
+# /opt, NOT a user home. This installs a root-owned tool invoked from /usr/local/bin;
+# putting it under /home/<user>/opt means it breaks for any other account and for a
+# converge run as a different user, and it puts a system binary inside a directory
+# that is routinely wiped or re-owned.
+freerouting_version: "2.5.0"
+freerouting_root: "/opt/freerouting"
+freerouting_jar_url: >-
+  https://github.com/freerouting/freerouting/releases/download/v{{ freerouting_version }}/freerouting-{{ freerouting_version }}.jar
+freerouting_jar_sha256: "f6f51bb02245e8e717f9359bd260cc9c5c0b1bc0acc8b7cb2cd5b8ffeb5de3c7"
+freerouting_enabled: true

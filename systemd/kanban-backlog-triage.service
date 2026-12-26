@@ -1,0 +1,17 @@
+[Unit]
+Description=Backlog triage report (read-only, chain-aware)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=300
+ExecStart=%h/.hermes/scripts/backlog_triage.py --report %h/.hermes/bot/backlog_triage_report.json
+ExecStart=%h/.hermes/scripts/needs_input_triage.py --report %h/.hermes/bot/backlog_triage_report.json --out %h/.hermes/bot/needs_input_triage.md
+Environment=HOME=%h
+Environment=PATH=%h/.hermes/hermes-agent/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Nice=19
+CPUWeight=10
+IOWeight=10
+MemoryMax=512M
+CPUQuota=40%

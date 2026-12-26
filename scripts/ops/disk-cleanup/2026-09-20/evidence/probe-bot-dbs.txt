@@ -1,0 +1,40 @@
+===== /home/fleet/.hermes/bot/burn_attribution.db
+  size 3.00 GB  mtime 2026-09-20 18:23
+  page_size 4096  page_count 732114  freelist 0  => free 0.00 GB of 3.00 GB (0.0% free pages)
+    attribution: 13296419 rows
+    sqlite_sequence: 1 rows
+    task_cost_rollup: 1482208 rows
+===== /home/fleet/.hermes/bot/zai_usage.db
+  size 0.87 GB  mtime 2026-09-20 20:28
+  page_size 4096  page_count 211722  freelist 0  => free 0.00 GB of 0.87 GB (0.0% free pages)
+    anomaly_events: 370264 rows
+    api_calls: 315821 rows
+    api_calls_cost_inflated_pre_rewrite: 0 rows
+    circuit_breaker_events: 389 rows
+    daily_spend: 193 rows
+    daily_spend_inflated_pre_rewrite: 4 rows
+    deepinfra_balance: 1 rows
+    demand_forecast_shadow: 438 rows
+    flat_router_shadow_decisions: 488995 rows
+    kalman_samples: 5151 rows
+    key_decisions: 2034383 rows
+    key_health: 16 rows
+    measured_rates: 58 rows
+    model_decisions: 2729 rows
+===== /home/fleet/.local/share/opencode/opencode.db
+  size 2.92 GB  mtime 2026-09-20 18:44
+  page_size 4096  page_count 713702  freelist 517953  => free 2.12 GB of 2.92 GB (72.6% free pages)
+    __drizzle_migrations: 21 rows
+    account: 0 rows
+    account_state: 0 rows
+    control_account: 0 rows
+    credential: 0 rows
+    data_migration: 2 rows
+    event: 308084 rows
+    event_sequence: 78 rows
+    message: 22988 rows
+    migration: 38 rows
+    part: 88738 rows
+    permission: 0 rows
+    project: 38 rows
+    project_directory: 51 rows

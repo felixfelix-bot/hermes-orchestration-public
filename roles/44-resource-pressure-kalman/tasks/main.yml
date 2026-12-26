@@ -1,0 +1,88 @@
+---
+# 44-resource-pressure-kalman — install the Kalman resource-pressure predictor
+# engine and its helpers (ADR-003). See docs/PLAN-kalman-all-nodes.md.
+#
+# The predictor consumes the `resource_metrics` history that role
+# 23-state-health's `fleet-resource-collector.timer` writes every 5 min, and is
+# imported by `burn_predictor.py`. This role installs the CODE only and
+# deliberately registers no cron of its own: sampling cadence belongs to the
+# collector timer. The previous `system-resource-collect` job pointed at a
+# script (`system-resource-collect.py`) that exists nowhere, so every tick that
+# job ran failed with "Script not found" (masked by `failed_when: false`).
+- name: Ensure the script target directories exist
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+
+- name: Install the resource-pressure predictor and helpers
+  copy:
+    src: "{{ repo_dir }}/scripts/{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "0755"
+  loop:
+    - { src: "engine/multi_resource_kalman.py", dest: "{{ hermes_home }}/scripts/multi_resource_kalman.py" }
+    - { src: "fleet/fleet_usage.py", dest: "{{ hermes_home }}/scripts/fleet_usage.py" }
+    - { src: "fleet/pressure.py", dest: "{{ hermes_home }}/scripts/pressure.py" }
+    - { src: "fleet/pressure.py", dest: "{{ hermes_home }}/profiles/manager/scripts/pressure.py" }
+
+- name: Stat the predictor engine at its import path
+  stat:
+    path: "{{ hermes_home }}/scripts/multi_resource_kalman.py"
+  register: rp_engine
+
+# Fail loudly, not silently: burn_predictor.py imports this module and falls
+# back to a "module missing" path without it, so a swallowed copy failure
+# disables burn prediction with no visible error (t_c33719b8 class).
+# Verify only when applying. In --check mode the copy above is simulated, so the
+# file legitimately does not exist yet and these probes would false-fail.
+- name: Fail when the predictor engine is missing after install
+  assert:
+    that:
+      - rp_engine.stat.exists
+    fail_msg: >-
+      {{ hermes_home }}/scripts/multi_resource_kalman.py is missing after install.
+      burn_predictor.py imports it; ensure
+      {{ repo_dir }}/scripts/engine/multi_resource_kalman.py exists.
+  when: not ansible_check_mode
+
+# Prove the import under the FORK VENV — the interpreter the gateway actually
+# runs on, and the one that owns numpy (the predictor's dependency). The system
+# python3 has no numpy, so probing it produced a false "cannot import".
+- name: Prove the predictor engine imports (fork venv; numpy required)
+  command: "{{ hermes_home }}/hermes-agent/venv/bin/python -c 'import numpy, multi_resource_kalman'"
+  args:
+    chdir: "{{ hermes_home }}/scripts"
+  register: rp_import
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+# Fail loudly: the smart dispatcher is required. A warning here let node-f serve
+# dispatch without the Kalman predictor ("resource Kalman unavailable") and
+# silently degrade placement.
+- name: Fail when the predictor engine cannot import
+  assert:
+    that:
+      - rp_import.rc | default(1) == 0
+    fail_msg: >-
+      multi_resource_kalman did not import on {{ inventory_hostname }}
+      ({{ rp_import.stderr | default('') | trim }}). The resource-aware
+      dispatcher requires it; ensure the fork venv has numpy and the engine is
+      installed.
+  when:
+    - not ansible_check_mode
+    - kalman_dispatch_required | bool
+
+- name: Warn when the predictor cannot import and the requirement is waived
+  debug:
+    msg: >-
+      WARNING: multi_resource_kalman did not import ({{ rp_import.stderr | default('') | trim }}).
+      burn prediction stays disabled on {{ inventory_hostname }} until this loads.
+  when:
+    - not ansible_check_mode
+    - rp_import.rc | default(0) != 0
+    - not (kalman_dispatch_required | bool)

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the disk meter every {{ disk_meter_interval }}
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec={{ disk_meter_interval }}
+AccuracySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

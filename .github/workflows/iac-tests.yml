@@ -1,0 +1,48 @@
+name: iac-tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test deps
+        run: pip install pytest pyyaml ansible-core numpy
+      - name: Provider config check/apply regression (isolated loopback)
+        run: pytest -q tests/test_providers_config_as_code.py
+      - name: Unit ordering, disk guard, backup, opencode parity
+        run: |
+          pytest -q \
+            tests/test_systemd_units.py \
+            tests/test_disk_guard_config.py \
+            tests/test_state_db_backup.py \
+            tests/test_opencode_peer_default.py
+      - name: Workhorse entitlement and dispatch contracts (offline)
+        run: |
+          pytest -q \
+            tests/test_workhorse_multilane_alias.py \
+            scripts/engine/test_dispatch_deliverability.py \
+            tests/test_probe_canary_entitlement.py
+      # Ansible targeting and inventory contracts. Static, offline, sub-second:
+      # they parse inventory*.ini and playbook*.yml and assert every `hosts:`
+      # pattern resolves to a real group or host. Without this, a play whose
+      # group does not exist — or exists but excludes the node it was written
+      # for — matches ZERO hosts while ansible-playbook exits 0, so the converge
+      # reports green having deployed nothing (rc=0 is not success).
+      #
+      # These belong here rather than in a separate workflow because a
+      # hardcoded step list in THIS workflow is what let a broken playbook ship:
+      # tests/test_tbmg_runner_role.py was RED on master for seven weeks while
+      # iac-tests stayed green, because nothing executed it.
+      - name: Ansible host targeting + inventory contracts (offline)
+        run: |
+          pytest -q \
+            tests/test_playbook_host_groups.py \
+            tests/test_tbmg_runner_role.py \
+            tests/test_build_runner_role.py

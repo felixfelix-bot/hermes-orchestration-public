@@ -1,0 +1,168 @@
+---
+# 71-wifi-uplink-guard — WiFi autoconnect policy + failback watchdog + shared
+# profile replication. Self-gating: on a host with neither opt-in flag set every
+# task is skipped, so it is safe to run against the whole fleet.
+- name: Does this host need the wifi guard?
+  ansible.builtin.set_fact:
+    _wifi_guard_active: >-
+      {{ (wifi_uplink_guard_enabled | bool) or (wifi_sync_shared_profiles | bool) }}
+
+- name: WiFi guard
+  when: _wifi_guard_active | bool
+  block:
+    - name: Ensure the hermes scripts dir exists
+      ansible.builtin.file:
+        path: "{{ hermes_home }}/scripts"
+        state: directory
+        mode: "0755"
+
+    - name: Install the wifi guard scripts
+      ansible.builtin.copy:
+        src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+        dest: "{{ hermes_home }}/scripts/{{ item }}"
+        mode: "0755"
+      loop:
+        - wifi_netplan_policy.py
+        - wifi_uplink_guard.py
+        - wifi_profiles_apply.py
+        - wifi_profiles_export.py
+        - seed_wifi_profiles.py
+        - fleet_secret.py
+      loop_control:
+        label: "{{ item }}"
+      notify: wifi-guard-reload
+
+    - name: Install the NM open-hotspot auto-join guard
+      become: true
+      ansible.builtin.copy:
+        src: "{{ repo_dir }}/state/networkmanager/no-tollgate-auto.conf"
+        dest: /etc/NetworkManager/conf.d/no-tollgate-auto.conf
+        mode: "0644"
+        backup: true
+      notify: wifi-guard-reload-nm
+
+- name: WiFi autoconnect policy
+  when: wifi_uplink_guard_enabled | bool
+  block:
+    - name: Render the wifi guard config
+      ansible.builtin.template:
+        src: wifi_uplink_guard.json.j2
+        dest: "{{ bot_dir }}/wifi_uplink_guard.json"
+        mode: "0644"
+      notify: wifi-guard-reload
+
+    - name: Apply the policy to NetworkManager + netplan
+      become: true
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ hermes_home }}/scripts/wifi_netplan_policy.py"
+          - --apply
+          - --reload
+          - --from-config
+          - "{{ bot_dir }}/wifi_uplink_guard.json"
+          - --json
+      register: _wifi_policy
+      changed_when: false
+      failed_when: false
+
+    - name: Report the applied policy
+      ansible.builtin.debug:
+        msg: "{{ (_wifi_policy.stdout_lines | default([])) | join(' ') }}"
+
+    - name: Install the wifi guard systemd user units
+      ansible.builtin.template:
+        src: "{{ item }}.j2"
+        dest: "{{ wifi_guard_systemd_dir }}/{{ item }}"
+        mode: "0644"
+      loop:
+        - wifi-uplink-guard.service
+        - wifi-uplink-guard.timer
+      notify: wifi-guard-reload
+
+    - name: Enable + start the wifi guard timer
+      ansible.builtin.command: systemctl --user enable --now wifi-uplink-guard.timer
+      changed_when: false
+      failed_when: false
+
+- name: Shared WiFi profile replication
+  when: wifi_sync_shared_profiles | bool
+  block:
+    - name: Fetch the shared wifi profile set from OpenBao (in-memory)
+      ansible.builtin.command:
+        argv:
+          - "{{ hermes_home }}/scripts/fleet_secret.py"
+          - get
+          - "{{ wifi_shared_secret_name }}"
+          - --field
+          - "{{ wifi_shared_secret_field }}"
+      register: _wifi_secret
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Whether the shared set is available
+      ansible.builtin.set_fact:
+        _wifi_secret_ok: >-
+          {{ (_wifi_secret.rc | default(1)) == 0
+             and ((_wifi_secret.stdout | default('')) | length) > 2 }}
+
+    - name: Detect NetworkManager on the target
+      ansible.builtin.command: which nmcli
+      register: _wifi_nmcli
+      changed_when: false
+      failed_when: false
+
+    # The fleet's laptops do not all run NetworkManager: node-a does, but
+    # node-e/node-g/node-f are netplan + systemd-networkd (see t_e7c5d5534f00). Pick
+    # the renderer that matches the host.
+    - name: Apply the shared wifi profiles (NetworkManager)
+      become: true
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ hermes_home }}/scripts/wifi_profiles_apply.py"
+          - --renderer
+          - nm
+          - --netplan-dir
+          - /etc/netplan
+          - --reload
+          - --trusted-priority
+          - "{{ wifi_trusted_priority | string }}"
+      args:
+        stdin: "{{ _wifi_secret.stdout }}"
+      when:
+        - _wifi_secret_ok | bool
+        - (_wifi_nmcli.rc | default(1)) == 0
+      register: _wifi_profiles_apply_nm
+      changed_when: false
+      no_log: true
+
+    - name: Apply the shared wifi profiles (systemd-networkd netplan)
+      become: true
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ hermes_home }}/scripts/wifi_profiles_apply.py"
+          - --renderer
+          - networkd
+          - --netplan-dir
+          - /etc/netplan
+          - --reload
+      args:
+        stdin: "{{ _wifi_secret.stdout }}"
+      when:
+        - _wifi_secret_ok | bool
+        - (_wifi_nmcli.rc | default(1)) != 0
+      register: _wifi_profiles_apply_netd
+      changed_when: false
+      no_log: true
+
+    - name: Note when the shared set is not seeded yet
+      ansible.builtin.debug:
+        msg: >-
+          wifi-profiles secret not available from OpenBao; skipped profile sync.
+          Seed it with: sudo python3 {{ hermes_home }}/scripts/wifi_profiles_export.py
+          | bao kv put secret/fleet/{{ wifi_shared_secret_name }}
+          {{ wifi_shared_secret_field }}=@-
+      when: not (_wifi_secret_ok | bool)

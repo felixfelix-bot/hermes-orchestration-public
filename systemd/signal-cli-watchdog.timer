@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the signal-cli/gateway watchdog every 3min (D-135)
+
+[Timer]
+OnBootSec=120
+OnUnitActiveSec=180
+AccuracySec=15
+Persistent=true
+
+[Install]
+WantedBy=timers.target

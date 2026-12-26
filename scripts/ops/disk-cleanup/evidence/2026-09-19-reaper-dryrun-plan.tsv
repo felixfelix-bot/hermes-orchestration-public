@@ -1,0 +1,85 @@
+SKIP	1050	1785138842	/home/fleet/plebeian-market-pr/node_modules	needs-decision:dirty-worktree(1 path(s))	project
+DELETE	979	1789116936	/home/fleet/wt-applesauce-6-2/node_modules	project	project
+SKIP	646	1783247421	/home/fleet/MeshCore/.pio	needs-decision:dirty-worktree(5 path(s))	project
+SKIP	519	1784794202	/home/fleet/rana/target	needs-decision:dirty-worktree(1 path(s))	project
+SKIP	504	1775520135	/home/fleet/sx1280-ethernet-adapter/target	needs-decision:unpushed-commits(3)	project
+SKIP	392	1783873003	/home/fleet/fips/target	needs-decision:dirty-worktree(8 path(s))	project
+DELETE	284	1779989136	/home/fleet/esp-miner-nerdqaxeplus/build	project	project
+SKIP	238	1785087024	/home/fleet/repos/amber-desktop/desktop/build	needs-decision:unpushed-commits(22)	project
+SKIP	232	1786628436	/home/fleet/routstrd/node_modules	needs-decision:board-text-ref(admin:t_bf54190a(blocked))	project
+SKIP	206	1779094510	/home/fleet/esp-miner/build	needs-decision:unpushed-commits(1260)	project
+SKIP	184	1783276993	/home/fleet/axepool/target	needs-decision:unpushed-commits(15)	project
+SKIP	177	1781696210	/home/fleet/esp32-tollgate/build	needs-decision:dirty-worktree(1 path(s))	project
+SKIP	166	1779136625	/home/fleet/esp32-tollgate-relay/build	needs-decision:not-a-git-repo	project
+SKIP	118	1788290181	/home/fleet/configurationwizzard/node_modules	needs-decision:dirty-worktree(28 path(s))	project
+SKIP	100	1789116960	/home/fleet/repos/cvm-kalman-server/node_modules	needs-decision:dirty-worktree(1 path(s))	project
+SKIP	73	1784731107	/home/fleet/awesome-tollgate-napplet/node_modules	needs-decision:not-a-git-repo	project
+SKIP	73	1784729903	/home/fleet/my-napplet/node_modules	needs-decision:not-a-git-repo	project
+SKIP	72	1783086986	/home/fleet/tollgate-captive-portal-site/node_modules	needs-decision:dirty-worktree(7 path(s))	project
+SKIP	46	1781877952	/home/fleet/openrouter-automation/node_modules	small(<50M)	project
+SKIP	45	1786627607	/home/fleet/repos/amber/app/build	small(<50M)	project
+SKIP	44	1781784771	/home/fleet/openrouter-temp/node_modules	small(<50M)	project
+SKIP	41	1783005706	/home/fleet/nostr-e2e/node_modules	small(<50M)	project
+SKIP	32	1785344188	/home/fleet/repos/tollgate-module-basic-go/build	small(<50M)	project
+SKIP	27	1783621831	/home/fleet/torii-continuum/node_modules	small(<50M)	project
+SKIP	18	1779789168	/home/fleet/auditable-voting-tests/node_modules	small(<50M)	project
+SKIP	18	1779136676	/home/fleet/esp32-tollgate/node_modules	small(<50M)	project
+SKIP	18	1778602672	/home/fleet/physical-router-test-automation/node_modules	small(<50M)	project
+SKIP	18	1779619813	/home/fleet/plebeian-market-e2e-infra/node_modules	small(<50M)	project
+SKIP	18	1783444486	/home/fleet/tollgate-rs-hermes-spilman/node_modules	small(<50M)	project
+SKIP	11	1779004256	/home/fleet/tollgate-infrastructure-kit/node_modules	small(<50M)	project
+SKIP	8	1783234610	/home/fleet/tollgate-slides/node_modules	small(<50M)	project
+SKIP	6	1784673879	/home/fleet/repos/RadioLib-test/.pio	small(<50M)	project
+SKIP	6	1785087016	/home/fleet/repos/amber/desktop/build	small(<50M)	project
+SKIP	5	1788972809	/home/fleet/esp-miner-tollgate/build	small(<50M)	project
+SKIP	5	1785087027	/home/fleet/repos/amber/build	small(<50M)	project
+SKIP	2	1783857565	/home/fleet/net4sats-feed/build	small(<50M)	project
+SKIP	2	1783881462	/home/fleet/repos/rp2040-usb-alive/.pio	small(<50M)	project
+SKIP	1	1785536350	/home/fleet/.hermes/kanban/boards/tollgate/workspaces/t_91dc691a/build	small(<50M)	blocked
+SKIP	1	1785087134	/home/fleet/repos/amber-desktop/build	small(<50M)	project
+SKIP	1	1784214842	/home/fleet/repos/net4sats-captive-portal-site/build	small(<50M)	project
+SKIP	1	1783293523	/home/fleet/repos/tollgate-android/android/build	small(<50M)	project
+SKIP	1	1783871101	/home/fleet/repos/tollgate-captive-portal-site/build	small(<50M)	project
+SKIP	1	1783105462	/home/fleet/tollgate-captive-portal-site/build	small(<50M)	project
+SKIP	0	1788519904	/home/fleet/.hermes/.worktrees/t_e862c509/.pio	blocked-fresh(<30d)	blocked
+SKIP	0	1787853647	/home/fleet/.hermes/kanban/boards/tollgate-module-basic-go/workspaces/t_65a51acd/node_modules	blocked-fresh(<30d)	blocked
+SKIP	0	1789769256	/home/fleet/baseline-gonuts/build	fresh(<48h)	project
+SKIP	0	0	/home/fleet/plebeian-market-auctionfix/node_modules	symlink	project
+SKIP	0	1789474621	/home/fleet/pow-bench/node_modules	fresh(<7d)	project
+SKIP	0	1789247110	/home/fleet/rc-lab/build	fresh(<7d)	project
+SKIP	0	1789308490	/home/fleet/repos/nucula-consult/src/build	fresh(<7d)	project
+SKIP	0	0	/home/fleet/worktrees/auctions-publish-seam/node_modules	symlink	orphan
+SKIP	0	0	/home/fleet/worktrees/auctions-scoped/node_modules	symlink	orphan
+SKIP	0	1789581237	/home/fleet/worktrees/authority-reads-ci/node_modules	fresh(<7d)	orphan
+SKIP	0	1789720572	/home/fleet/worktrees/coco-493-op-id/node_modules	fresh(<48h)	orphan
+SKIP	0	1789728729	/home/fleet/worktrees/coco-494-merge/node_modules	fresh(<48h)	orphan
+SKIP	0	1789727110	/home/fleet/worktrees/coco-496/node_modules	fresh(<48h)	orphan
+SKIP	0	1789723221	/home/fleet/worktrees/coco-base497/node_modules	fresh(<48h)	orphan
+SKIP	0	1789732554	/home/fleet/worktrees/coco-pr494/node_modules	fresh(<48h)	orphan
+SKIP	0	1789726433	/home/fleet/worktrees/coco-pr496/node_modules	fresh(<48h)	orphan
+SKIP	0	1789722676	/home/fleet/worktrees/coco-pr497/node_modules	fresh(<48h)	orphan
+SKIP	0	0	/home/fleet/worktrees/market-1285-fix/node_modules	symlink	orphan
+SKIP	0	0	/home/fleet/worktrees/market-1285-review/node_modules	symlink	orphan
+SKIP	0	1789577873	/home/fleet/worktrees/market-loaders/node_modules	fresh(<7d)	orphan
+SKIP	0	0	/home/fleet/worktrees/ngit-ci-verify/node_modules	symlink	orphan
+SKIP	0	1789626632	/home/fleet/worktrees/nostrhackday-e2e/node_modules	fresh(<48h)	orphan
+SKIP	0	0	/home/fleet/worktrees/pr-1267/node_modules	symlink	orphan
+SKIP	0	1789624486	/home/fleet/worktrees/pr1266-review/node_modules	fresh(<48h)	orphan
+SKIP	0	0	/home/fleet/worktrees/pr1280-rework/node_modules	symlink	orphan
+SKIP	0	0	/home/fleet/worktrees/pr1290-rebase/node_modules	symlink	orphan
+SKIP	0	1789736749	/home/fleet/worktrees/pr481-verify/node_modules	fresh(<48h)	orphan
+SKIP	0	1789742189	/home/fleet/worktrees/pr495-verify/node_modules	fresh(<48h)	orphan
+SKIP	0	1789717603	/home/fleet/worktrees/preview-check-relay/node_modules	fresh(<48h)	orphan
+SKIP	0	1789677920	/home/fleet/worktrees/preview-ci-build/node_modules	fresh(<48h)	orphan
+SKIP	0	1789681140	/home/fleet/worktrees/preview-compose-ansible/node_modules	fresh(<48h)	orphan
+SKIP	0	1789720199	/home/fleet/worktrees/preview-green-docs/node_modules	fresh(<48h)	orphan
+SKIP	0	1789718363	/home/fleet/worktrees/preview-prove-commit/node_modules	fresh(<48h)	orphan
+SKIP	0	1789717773	/home/fleet/worktrees/preview-role-hygiene/node_modules	fresh(<48h)	orphan
+SKIP	0	0	/home/fleet/worktrees/preview-seed-relay/node_modules	symlink	orphan
+SKIP	0	0	/home/fleet/worktrees/t_64990f11/prta-main/node_modules	skip:protected(/home/fleet/worktrees/t_64990f11)	skip:protected(/home/fleet/worktrees/t_64990f11)
+SKIP	0	0	/home/fleet/worktrees/t_a0905f6d/pr1330/node_modules	skip:blocked-ws(/home/fleet/worktrees/t_a0905f6d)	skip:blocked-ws(/home/fleet/worktrees/t_a0905f6d)
+SKIP	0	0	/home/fleet/worktrees/t_a0905f6d/pr1334/node_modules	skip:blocked-ws(/home/fleet/worktrees/t_a0905f6d)	skip:blocked-ws(/home/fleet/worktrees/t_a0905f6d)
+SKIP	0	1789736788	/home/fleet/worktrees/t_a888bdd0/node_modules	fresh(<48h)	blocked
+SKIP	0	1789572462	/home/fleet/worktrees/t_a9f9f6d2-fix/node_modules	fresh(<7d)	orphan
+SKIP	0	0	/home/fleet/worktrees/t_af37c6c9/web/node_modules	skip:protected(/home/fleet/worktrees/t_af37c6c9)	skip:protected(/home/fleet/worktrees/t_af37c6c9)
+SKIP	0	1789564606	/home/fleet/worktrees/t_c01f5871/node_modules	fresh(<7d)	terminal:done

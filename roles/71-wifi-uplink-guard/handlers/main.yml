@@ -1,0 +1,19 @@
+---
+- name: Reload user systemd
+  ansible.builtin.command: systemctl --user daemon-reload
+  listen: wifi-guard-reload
+  changed_when: false
+  failed_when: false
+
+- name: Restart the wifi guard timer
+  ansible.builtin.command: systemctl --user restart wifi-uplink-guard.timer
+  listen: wifi-guard-reload
+  changed_when: false
+  failed_when: false
+
+- name: Reload NetworkManager config
+  become: true
+  ansible.builtin.command: nmcli general reload
+  listen: wifi-guard-reload-nm
+  changed_when: false
+  failed_when: false

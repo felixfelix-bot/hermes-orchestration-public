@@ -1,0 +1,16 @@
+[Unit]
+Description=Fleet pull-based work scheduler
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u %h/.hermes/scripts/fleet_scheduler.py --interval 120
+Environment=HOME=%h
+Environment=FLEET_OFFLOAD_MAX=2
+Environment=FLEET_ADVERTISE_PER_TICK=50
+Restart=on-failure
+RestartSec=20
+
+[Install]
+WantedBy=default.target

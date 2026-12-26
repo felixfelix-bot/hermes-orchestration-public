@@ -1,0 +1,91 @@
+---
+# 52-opencode-config — deploy the OpenCode CLI config from the repo (authority=repo).
+#
+# The repo (state/opencode/) is the source of truth for the provider registry,
+# subagent definitions, voice-notify rule, and the voice plugin. NEVER touches
+# ~/.config/opencode/secrets/ (authority=exempt) or node_modules/.
+#
+# Also installs the OpenCode CLI (self-contained official installer) on
+# [opencode_nodes] hosts that do not already have a binary, so a fresh node can
+# be onboarded entirely by this playbook.
+- name: Check for an existing opencode CLI
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ home_dir }}/.opencode/bin/opencode"
+    - /usr/bin/opencode
+    - /usr/local/bin/opencode
+    - "{{ home_dir }}/.local/bin/opencode"
+  register: opencode_bins
+  become: false
+
+- name: Install opencode CLI (self-contained official installer)
+  ansible.builtin.shell:
+    cmd: curl -fsSL https://opencode.ai/install | bash
+    creates: "{{ home_dir }}/.opencode/bin/opencode"
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ home_dir }}"
+  become: false
+  when: opencode_bins.results | selectattr('stat.exists') | list | length == 0
+
+- name: Ensure opencode config dirs
+  file: { path: "{{ item }}", state: directory, mode: "0755" }
+  loop:
+    - "{{ home_dir }}/.config/opencode"
+    - "{{ home_dir }}/.config/opencode/agents"
+    - "{{ home_dir }}/.config/opencode/plugin"
+
+- name: Deploy top-level opencode config
+  copy:
+    src: "{{ repo_dir }}/state/opencode/{{ item }}"
+    dest: "{{ home_dir }}/.config/opencode/{{ item }}"
+    mode: "0644"
+  loop:
+    - opencode.json
+    - opencode.jsonc
+    - voice-notify.md
+    - telnyx-models.json
+    - package.json
+
+- name: Override routstr baseURL per node (nodes without a local routstrd)
+  lineinfile:
+    path: "{{ home_dir }}/.config/opencode/opencode.json"
+    regexp: '"baseURL": "http://localhost:8008/"'
+    line: '        "baseURL": "{{ opencode_routstr_baseurl }}",'
+  when: opencode_routstr_baseurl is defined
+  failed_when: false
+
+- name: Deploy opencode agents
+  copy:
+    src: "{{ repo_dir }}/state/opencode/agents/"
+    dest: "{{ home_dir }}/.config/opencode/agents/"
+    mode: "0644"
+
+- name: Deploy opencode plugins
+  copy:
+    src: "{{ repo_dir }}/state/opencode/plugin/"
+    dest: "{{ home_dir }}/.config/opencode/plugin/"
+    mode: "0644"
+
+# Pre-install the provider package the custom `zaiproxy` provider declares
+# (`npm: @ai-sdk/openai-compatible`). opencode also installs it lazily on first
+# use, but doing it here means "the router is reachable" is true immediately.
+# Idempotent: no-op once present; never touches other deps' versions.
+- name: Ensure the openai-compatible provider package is installed
+  ansible.builtin.shell: |
+    set -u
+    cd "{{ home_dir }}/.config/opencode"
+    [ -e node_modules/@ai-sdk/openai-compatible/package.json ] && exit 0
+    BUN="$(command -v bun 2>/dev/null || true)"
+    [ -z "$BUN" ] && [ -x "$HOME/.bun/bin/bun" ] && BUN="$HOME/.bun/bin/bun"
+    if [ -n "$BUN" ] && "$BUN" add @ai-sdk/openai-compatible@^3.0.68; then exit 0; fi
+    if command -v npm >/dev/null 2>&1 && npm install --no-audit --no-fund @ai-sdk/openai-compatible@^3.0.68; then exit 0; fi
+    echo "no bun/npm on $(hostname): opencode installs the provider package on first use"
+    exit 0
+  args: { executable: /bin/bash }
+  changed_when: false
+  failed_when: false
+  become: false
+  when: not ansible_check_mode

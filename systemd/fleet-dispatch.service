@@ -1,0 +1,13 @@
+[Unit]
+Description=Gated fleet dispatch tick (one kanban dispatcher pass)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/hermes-orchestration/scripts/fleet/fleet_dispatch_tick.sh
+Environment=HOME=%h
+Environment=FLEET_BOARDS=admin
+Environment=PATH=%h/.hermes/hermes-agent/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+StandardOutput=journal
+StandardError=journal

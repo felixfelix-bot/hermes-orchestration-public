@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly repo consolidation tag-first reap
+
+[Timer]
+OnCalendar={{ repo_consolidation_reap_schedule }}
+Persistent=true
+RandomizedDelaySec={{ repo_consolidation_timer_jitter | default(600) }}
+
+[Install]
+WantedBy=timers.target

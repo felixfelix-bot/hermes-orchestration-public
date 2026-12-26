@@ -1,0 +1,430 @@
+---
+# 91-fleet-relay — per-node nostr relay over the fleet FIPS mesh (P1).
+
+- name: Require Debian or Ubuntu for the nginx edge
+  # Fail CLOSED (R1 review): no `when` guard — an undefined ansible_os_family
+  # must abort the play, not skip the assert and proceed to apt on an
+  # unsupported OS. gather_facts is on, but do not rely on that forever.
+  ansible.builtin.assert:
+    that:
+      - ansible_os_family is defined
+      - ansible_os_family == "Debian"
+    fail_msg: >-
+      91-fleet-relay supports Debian/Ubuntu only
+      (got ansible_os_family={{ ansible_os_family | default('undefined') }}).
+
+- name: Discover the mesh address on {{ relay_fips_iface }}
+  # Option A: the relay rides the node's EXISTING mesh (role 03-fips-mesh). No
+  # address on fips0 means no private place to bind, so we fail closed rather
+  # than ever falling back to a wildcard bind.
+  ansible.builtin.command: "ip -6 -o addr show dev {{ relay_fips_iface }} scope global"
+  register: relay_fips_addr_out
+  changed_when: false
+  # Read-only, but a bare `command` is skipped under --check; deploy.sh runs a
+  # mandatory --check pre-flight, and without this the address (and every
+  # template that needs it) would be undefined and the whole role would abort.
+  check_mode: false
+  become: true
+  when: relay_enabled | bool
+
+- name: Assert the node has exactly one global mesh address
+  ansible.builtin.assert:
+    that:
+      - relay_fips_addr_out.stdout | trim | length > 0
+    fail_msg: >-
+      no global IPv6 address on {{ relay_fips_iface }} — run 03-fips-mesh first
+      (the relay has no public bind by design).
+  when: relay_enabled | bool
+
+- name: Read the node's existing fleet FIPS identity
+  ansible.builtin.command: cat /etc/fips/fips.pub
+  register: relay_fips_pub
+  changed_when: false
+  check_mode: false   # read-only; see the address-discovery note above
+  become: true
+  when: relay_enabled | bool
+
+- name: Record the relay mesh address and npub
+  ansible.builtin.set_fact:
+    relay_fips_addr: "{{ relay_fips_addr_out.stdout.split()[3].split('/')[0] }}"
+    relay_npub: "{{ relay_fips_pub.stdout | trim }}"
+  when: relay_enabled | bool
+
+- name: Install the relay prerequisites
+  ansible.builtin.apt:
+    name:
+      - nginx
+      - curl
+      - ca-certificates
+    state: present
+    update_cache: true
+    cache_valid_time: 86400
+  become: true
+  when: relay_enabled | bool
+
+- name: Ensure nftables is present (the FIPS firewall uses nft)
+  # update_cache off — some nodes carry a broken third-party apt repo.
+  ansible.builtin.apt:
+    name: nftables
+    state: present
+    update_cache: false
+  become: true
+  failed_when: false
+  when: relay_enabled | bool
+
+- name: Ensure the relay service account exists
+  ansible.builtin.user:
+    name: "{{ relay_user }}"
+    system: true
+    shell: /usr/sbin/nologin
+    create_home: false
+  become: true
+  when: relay_enabled | bool
+
+- name: Ensure the relay directories exist
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ relay_data_dir }}", owner: "{{ relay_user }}", group: "{{ relay_user }}", mode: "0750" }
+    - { path: "{{ relay_conf_dir }}", owner: root, group: root, mode: "0755" }
+  become: true
+  when: relay_enabled | bool
+
+- name: Install the strfry build dependencies
+  # strfry ships no release binaries, so the engine is compiled here, from a
+  # pinned tag, using its documented Debian/Ubuntu dependency list (no host
+  # Rust toolchain is needed).
+  ansible.builtin.apt:
+    name: "{{ relay_strfry_build_deps + ['build-essential', 'curl', 'ca-certificates'] }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 86400
+  become: true
+  when: relay_enabled | bool
+
+- name: Ensure the strfry source parent dir exists
+  ansible.builtin.file:
+    path: "{{ relay_strfry_src | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  when: relay_enabled | bool
+
+- name: Clone the pinned strfry tag
+  ansible.builtin.command:
+    cmd: >-
+      git clone --depth 1 --branch {{ relay_strfry_version }}
+      {{ relay_strfry_repo }} {{ relay_strfry_src }}
+    creates: "{{ relay_strfry_src }}/Makefile"
+  become: true
+  when: relay_enabled | bool
+
+- name: Build and install strfry from source
+  # `creates:` the stamp is what keeps this idempotent — the build only runs
+  # when the pinned version has not been built yet (the `state: present` trap
+  # that bit role 81: a no-op that reports ok and installs the wrong version).
+  ansible.builtin.shell:
+    cmd: |
+      set -eu
+      cd {{ relay_strfry_src }}
+      git submodule update --init
+      make setup-golpe
+      make -j{{ relay_build_jobs }}
+      install -m 0755 strfry {{ relay_strfry_bin }}
+      install -D /dev/null {{ relay_strfry_stamp }}
+    creates: "{{ relay_strfry_stamp }}"
+  become: true
+  notify: Restart relay strfry
+  when: relay_enabled | bool
+
+- name: Render the strfry config (loopback-only engine)
+  ansible.builtin.template:
+    src: strfry.conf.j2
+    dest: "{{ relay_conf }}"
+    owner: root
+    group: "{{ relay_user }}"
+    mode: "0640"
+  become: true
+  notify: Restart relay strfry
+  when: relay_enabled | bool
+
+- name: Install the strfry systemd unit
+  ansible.builtin.template:
+    src: strfry.service.j2
+    dest: "/etc/systemd/system/{{ relay_strfry_unit }}.service"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  notify: Restart relay strfry
+  when: relay_enabled | bool
+
+- name: Render the mesh-only nginx site
+  # Binds ONLY [{{ relay_fips_addr }}]:{{ relay_http_port }}. There is no other
+  # listener, which is what keeps the relay off the LAN and the WAN.
+  ansible.builtin.template:
+    src: nginx.conf.j2
+    dest: "{{ relay_nginx_site }}"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  notify: Restart nginx
+  when: relay_enabled | bool
+
+- name: Enable the mesh-only relay site
+  ansible.builtin.file:
+    src: "{{ relay_nginx_site }}"
+    dest: "{{ relay_nginx_site_link }}"
+    state: link
+  become: true
+  notify: Restart nginx
+  when: relay_enabled | bool
+
+- name: Disable the stock nginx default site
+  # The default site listens on the IPv4 wildcard :80; removing it is what keeps
+  # the relay off every non-mesh interface.
+  ansible.builtin.file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  become: true
+  notify: Restart nginx
+  when: relay_enabled | bool
+
+- name: Ensure the FIPS firewall drop-in dir exists
+  ansible.builtin.file:
+    path: "{{ relay_fips_dir }}/fips.d"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  when: relay_enabled | bool
+
+- name: Open the relay port on the mesh interface only
+  # The relay's nginx binds ONLY the fips0 address, so this accept is not what
+  # keeps it private — it is what lets peers through the FIPS firewall's
+  # default-deny. Nothing else listens on the port, so no drop is needed.
+  ansible.builtin.template:
+    src: relay.nft.j2
+    dest: "{{ relay_fips_dir }}/fips.d/hermes-relay.nft"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  notify: Reload fips firewall
+  when: relay_enabled | bool
+
+- name: Order nginx after the FIPS daemon
+  # nginx binds the fips0 address; the interface is created by fips.service.
+  # Without this drop-in a boot can start nginx before fips0 exists and the
+  # bind fails (the relay silently never comes up).
+  ansible.builtin.file:
+    path: /etc/systemd/system/nginx.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  when: relay_enabled | bool
+
+- name: Install the nginx-after-fips drop-in
+  ansible.builtin.template:
+    src: nginx-fips-wait.conf.j2
+    dest: /etc/systemd/system/nginx.service.d/fips-wait.conf
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  notify: Restart nginx
+  when: relay_enabled | bool
+
+- name: Ensure the relay services are running
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+  loop:
+    - "{{ relay_strfry_unit }}"
+    - nginx
+  become: true
+  when: relay_enabled | bool
+
+- name: Flush handlers before publishing
+  # nginx/strfry are reconfigured by handlers, which ansible otherwise runs at
+  # the END of the play — i.e. AFTER the outbox publication below. Without this
+  # flush the publish talks to the pre-role nginx (the stock wildcard default
+  # site, engine down) and silently publishes nothing. Caught by gate 6
+  # (node-e, 2026-10-13).
+  ansible.builtin.meta: flush_handlers
+  when: relay_enabled | bool
+
+- name: Wait for the relay engine to accept connections
+  ansible.builtin.wait_for:
+    host: "{{ relay_strfry_bind }}"
+    port: "{{ relay_strfry_port }}"
+    timeout: 30
+  become: false
+  when: relay_enabled | bool
+
+- name: Inspect the edge's listeners
+  # Self-heal: a failed play (or a pre-existing nginx) can leave the edge on the
+  # wildcard without any file changing, so no handler fires on the next run.
+  ansible.builtin.command: ss -tlnH
+  register: relay_ss
+  changed_when: false
+  check_mode: false
+  when: relay_enabled | bool
+
+- name: Restart nginx when the mesh listener is not the edge
+  ansible.builtin.systemd:
+    name: nginx
+    state: restarted
+    daemon_reload: true
+  become: true
+  when:
+    - relay_enabled | bool
+    - ("[" ~ relay_fips_addr ~ "]:" ~ (relay_http_port | string)) not in relay_ss.stdout
+
+# --- outbox publication ---------------------------------------------------- #
+# The relay serves the node's own events; publishing its kind 10002 (NIP-65
+# outbox relay list) and kind 0 profile makes the node addressable in the mesh
+# without any third-party relay. Signed with the node's OWN fleet identity.
+- name: Stat the node's fleet identity key
+  # `is exists` evaluates on the CONTROLLER, so it would test the wrong host's
+  # filesystem (the controller holds no per-node nsec). Stat on the target.
+  ansible.builtin.stat:
+    path: "{{ relay_nsec_path }}"
+  register: relay_nsec_stat
+  become: false
+  when:
+    - relay_enabled | bool
+    - relay_publish_events | bool
+
+- name: Install the pinned nak release binary
+  ansible.builtin.get_url:
+    url: "{{ relay_nak_url }}"
+    dest: "{{ relay_nak_bin }}"
+    mode: "0755"
+    force: false
+  become: true
+  when:
+    - relay_enabled | bool
+    - relay_publish_events | bool
+
+- name: Derive the SIGNING npub from the ops key
+  # The node has TWO identities: the MESH identity (/etc/fips/fips.pub — how
+  # peers reach the node, ws://<mesh-npub>.fips) and the NOSTR SIGNING identity
+  # (hermes-ops nsec — who signs the events this relay serves). They are
+  # DIFFERENT keys (node-e live: mesh 336b4d1e.. vs ops 9c111c92..). Events are
+  # published under the signing key, so the readback author filter MUST be the
+  # npub derived from the nsec — filtering by the mesh npub returns nothing
+  # (observed live: 'connecting... ok' + empty stdout, 12 retries, on node-e).
+  ansible.builtin.shell:
+    cmd: "{{ relay_nak_bin }} key public \"$(cat {{ relay_nsec_path }})\""
+    executable: /bin/bash
+  register: relay_signing_pub
+  changed_when: false
+  no_log: true
+  when:
+    - relay_enabled | bool
+    - relay_nsec_stat.stat.exists
+
+- name: Record the signing npub
+  ansible.builtin.set_fact:
+    relay_signing_npub: "{{ relay_signing_pub.stdout | trim }}"
+  when:
+    - relay_enabled | bool
+    - relay_nsec_stat.stat.exists
+
+- name: Publish the node's outbox relay list (kind 10002)
+  ansible.builtin.shell:
+    cmd: |
+      set -eu
+      sec="$(cat {{ relay_nsec_path }})"
+      {{ relay_nak_bin }} event -k 10002 \
+      -t "relay=ws://{{ relay_npub }}.fips:{{ relay_http_port }}" \
+      --sec "$sec" \
+      "ws://[{{ relay_fips_addr }}]:{{ relay_http_port }}" < /dev/null
+  args:
+    executable: /bin/bash
+  register: relay_publish_outbox
+  # kind 10002 is replaceable (NIP-65): republishing is state-idempotent even
+  # though each run mints a fresh created_at.
+  changed_when: "'published' in (relay_publish_outbox.stdout ~ relay_publish_outbox.stderr) | lower"
+  retries: 5
+  delay: 3
+  until: relay_publish_outbox.rc == 0
+  no_log: true
+  become: true
+  when:
+    - relay_enabled | bool
+    - relay_publish_events | bool
+    - relay_nsec_stat.stat.exists
+
+- name: Publish the node's kind 0 profile
+  ansible.builtin.shell:
+    cmd: |
+      set -eu
+      sec="$(cat {{ relay_nsec_path }})"
+      {{ relay_nak_bin }} event -k 0 \
+      -c '{"name":"{{ relay_node_id }}","about":"hermes fleet node — relay over FIPS at ws://{{ relay_npub }}.fips:{{ relay_http_port }}","nip05":"{{ relay_node_id }}@fips"}' \
+      --sec "$sec" \
+      "ws://[{{ relay_fips_addr }}]:{{ relay_http_port }}" < /dev/null
+  args:
+    executable: /bin/bash
+  register: relay_publish_profile
+  changed_when: "'published' in (relay_publish_profile.stdout ~ relay_publish_profile.stderr) | lower"
+  retries: 5
+  delay: 3
+  until: relay_publish_profile.rc == 0
+  no_log: true
+  become: true
+  when:
+    - relay_enabled | bool
+    - relay_publish_events | bool
+    - relay_nsec_stat.stat.exists
+
+- name: Read back the relay's own kind 10002 (proof the edge serves)
+  # The authoritative check: nak only returns an event if the relay STORED it,
+  # so this fails closed if the mesh edge is not actually serving.
+  # SHELL, matching the publish tasks. The identical argv under the `command`
+  # module returned EMPTY stdout for an event that the relay demonstrably holds
+  # (verified: same args interactively and as root both print the event; the
+  # play's command module did not) — command runs the argv directly with no
+  # shell, and nak's stdout was lost. shell + explicit /dev/null redirect is the
+  # form proven to work here.
+  ansible.builtin.shell:
+    cmd: >-
+      {{ relay_nak_bin }} req -k 10002 -a {{ relay_signing_npub }} -l 1
+      "ws://[{{ relay_fips_addr }}]:{{ relay_http_port }}" < /dev/null
+    executable: /bin/bash
+  register: relay_readback
+  changed_when: false
+  retries: 12
+  delay: 5
+  until: relay_readback.rc == 0 and relay_readback.stdout | length > 0
+  become: true
+  when:
+    - relay_enabled | bool
+    - relay_publish_events | bool
+    - relay_nsec_stat.stat.exists
+    # In --check the publish (a shell task) SKIPS, so no event exists yet and
+    # this readback would fail 12 retries against an empty relay. The readback
+    # verifies the APPLY, not the dry run — skip it in check mode.
+    - not ansible_check_mode
+
+- name: Relay report
+  ansible.builtin.debug:
+    msg: >-
+      91-fleet-relay: {{ relay_name }} serving at
+      ws://{{ relay_npub }}.fips:{{ relay_http_port }} (engine {{ relay_strfry_bin }},
+      edge nginx@[{{ relay_fips_addr }}]:{{ relay_http_port }})
+  when: relay_enabled | bool

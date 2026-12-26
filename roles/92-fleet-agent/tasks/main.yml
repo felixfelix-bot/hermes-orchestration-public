@@ -1,0 +1,162 @@
+---
+# 92-fleet-agent — per-node telemetry + heartbeat publisher (P2).
+#
+# Publishes (a) the node's telemetry and (b) a heartbeat, as addressable
+# kind-30078 events on the node's OWN relay. Collection is NOT rebuilt here:
+# ExecStartPre refreshes the canonical collector, the agent only publishes it.
+
+- name: Require Debian or Ubuntu for the systemd user units
+  # Fail CLOSED (R1 review precedent): no `when` guard — an undefined
+  # ansible_os_family must abort the play, not skip the check and proceed. A
+  # `when: fleet_agent_enabled` here would make the assert SKIP (not fail),
+  # which is exactly the vacuous-green trap role 91's review removed.
+  ansible.builtin.assert:
+    that:
+      - ansible_os_family is defined
+      - ansible_os_family == "Debian"
+    fail_msg: >-
+      92-fleet-agent supports Debian/Ubuntu only
+      (got ansible_os_family={{ ansible_os_family | default('undefined') }}).
+
+- name: Ensure the agent script and systemd user directories exist
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ hermes_operator_user }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ scripts_dir }}", mode: "0755" }
+    - { path: "{{ bot_dir }}", mode: "0755" }
+    - { path: "{{ home_dir }}/.config/systemd/user", mode: "0755" }
+  when: fleet_agent_enabled | bool
+
+- name: Install the canonical collector and the agent
+  # fleet_health.py is the SAME canonical collector the rest of the fleet runs
+  # (roles 23/59/64); this role ships the P2-extended copy (swap-thrash rate +
+  # metered drain) so the node's telemetry carries the operator's two signals.
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ scripts_dir }}/{{ item }}"
+    owner: "{{ hermes_operator_user }}"
+    mode: "0755"
+  loop:
+    - "{{ fleet_agent_collector }}"
+    - "{{ fleet_agent_script }}"
+  when: fleet_agent_enabled | bool
+
+- name: Stat the pinned nak binary
+  # nak is installed by 91-fleet-relay; the publish and the readback both need
+  # it. Stat on the TARGET (a controller-side `is exists` would test the
+  # controller's filesystem).
+  ansible.builtin.stat:
+    path: "{{ fleet_agent_nak_bin }}"
+  register: fleet_agent_nak_stat
+  when: fleet_agent_enabled | bool
+
+- name: Require nak before enabling the publisher
+  ansible.builtin.assert:
+    that:
+      - fleet_agent_nak_stat.stat.exists | default(false)
+    fail_msg: >-
+      nak is missing at {{ fleet_agent_nak_bin }} — converge 91-fleet-relay
+      first; it installs the pinned nak the publish and the readback need.
+  when: fleet_agent_enabled | bool
+
+- name: Discover the node's mesh address
+  # Runs BEFORE the units render: the address is templated into the service
+  # unit's FLEET_RELAY_URL, and a node cannot resolve its OWN `<npub>.fips` name
+  # (measured on node-e: the local stub resolver answers `server misbehaving` and
+  # nak exits 3). check_mode: false on purpose — `command` would SKIP under
+  # --check and the unit would render an empty URL.
+  ansible.builtin.command: "ip -6 -o addr show dev fips0 scope global"
+  register: fleet_agent_fips_out
+  changed_when: false
+  check_mode: false
+  when: fleet_agent_enabled | bool
+
+- name: Record the mesh address
+  ansible.builtin.set_fact:
+    fleet_agent_fips_addr: "{{ fleet_agent_fips_out.stdout.split()[3].split('/')[0] }}"
+  when: fleet_agent_enabled | bool
+
+- name: Render the fleet-agent unit files
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    owner: "{{ hermes_operator_user }}"
+    mode: "0644"
+  loop:
+    - "{{ fleet_agent_service }}"
+    - "{{ fleet_agent_timer }}"
+  when: fleet_agent_enabled | bool
+  notify: Reload fleet-agent units
+
+- name: Flush handlers so the timer starts from the freshly rendered units
+  ansible.builtin.meta: flush_handlers
+  when: fleet_agent_enabled | bool
+
+- name: Enable and start the fleet-agent timer
+  ansible.builtin.systemd:
+    name: "{{ fleet_agent_timer }}"
+    enabled: true
+    state: started
+    scope: user
+    daemon_reload: true
+  when:
+    - fleet_agent_enabled | bool
+    # In --check the template above is not written, so the unit does not exist
+    # yet and the module fails with "Could not find the requested service".
+    # deploy.sh runs a MANDATORY --check pre-flight, so start it only on apply.
+    - not ansible_check_mode
+
+# --- converge-time verification (gate 6) ------------------------------------
+# Execute against the real node, then read the post-state back FROM THE RELAY.
+# Never trust the play's own report.
+- name: Publish one tick now (proves the wiring end to end)
+  # argv, not a shell string: no shell is involved, so nothing to quote and no
+  # chance of the IPv6 brackets being eaten. The relay is passed explicitly
+  # (=the raw fips0 address) because the timer's unit sets the same URL via
+  # Environment= and this tick does not inherit the unit's environment.
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - "{{ scripts_dir }}/{{ fleet_agent_script }}"
+      - --json
+      - --relay
+      - "ws://[{{ fleet_agent_fips_addr }}]:{{ fleet_agent_relay_port }}"
+  register: fleet_agent_first
+  changed_when: true
+  when:
+    - fleet_agent_enabled | bool
+    # a `command` task SKIPS under --check; the readback below verifies the
+    # APPLY, so both are gated out of the dry run
+    - not ansible_check_mode
+
+- name: Read the node's OWN status event back from its relay
+  # The authoritative check: nak only returns the event if the relay STORED it,
+  # so this fails closed if the mesh edge is not serving. Filter by the `d`
+  # coordinate (kind + d = the addressable event identity).
+  ansible.builtin.shell:
+    cmd: >-
+      {{ fleet_agent_nak_bin }} req -k {{ fleet_agent_event_kind }}
+      --tag d={{ fleet_agent_status_d }} -l 1
+      ws://[{{ fleet_agent_fips_addr }}]:{{ fleet_agent_relay_port }} < /dev/null
+    executable: /bin/bash
+  register: fleet_agent_readback
+  changed_when: false
+  retries: "{{ fleet_agent_readback_retries }}"
+  delay: "{{ fleet_agent_readback_delay }}"
+  until: fleet_agent_readback.rc == 0 and fleet_agent_readback.stdout | length > 0
+  when:
+    - fleet_agent_enabled | bool
+    - fleet_agent_verify | bool
+    - not ansible_check_mode
+
+- name: Fleet-agent report
+  ansible.builtin.debug:
+    msg: >-
+      92-fleet-agent: {{ fleet_agent_node_id }} publishes
+      d={{ fleet_agent_status_d }} + d=fleet/heartbeat/{{ fleet_agent_node_id }}
+      every {{ fleet_agent_interval_s }}s to
+      ws://[{{ fleet_agent_fips_addr }}]:{{ fleet_agent_relay_port }}
+  when: fleet_agent_enabled | bool

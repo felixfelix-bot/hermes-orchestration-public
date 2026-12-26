@@ -1,0 +1,6 @@
+---
+- name: Reload the user systemd daemon
+  ansible.builtin.command: systemctl --user daemon-reload
+  listen: fleet-component-reload
+  changed_when: false
+  failed_when: false

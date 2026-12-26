@@ -1,0 +1,13 @@
+[Unit]
+Description=Hermes state.db offline swap (runs outside the gateway)
+Documentation=file://%h/hermes-orchestration/docs/RUNBOOK-state-db-corruption-recovery.md
+# Triggered by `state_db_swap.sh --arm <recovered-db>` + `systemctl --user start
+# hermes-state-swap`. Running as a unit puts this outside the gateway cgroup, so
+# it survives stopping hermes-gateway (the manual swap could not).
+
+[Service]
+Type=oneshot
+Environment=HOME=%h
+ExecStart=%h/.hermes/scripts/state_db_swap.sh --pending
+TimeoutStartSec=1800
+RemainAfterExit=no

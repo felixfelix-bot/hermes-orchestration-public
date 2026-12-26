@@ -1,0 +1,7 @@
+[Unit]
+Description=Pick the fastest healthy egress path (D-136)
+
+[Service]
+Type=oneshot
+Environment=HOME=%h
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/egress_health.py

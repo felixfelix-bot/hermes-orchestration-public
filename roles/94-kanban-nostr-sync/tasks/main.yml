@@ -1,0 +1,109 @@
+# ── role 94-kanban-nostr-sync — schedule the bidirectional kanban↔Nostr sync ──
+#
+# Card infra t_36ca6f0f (node-b-M2a). The replication engine
+# (`kanban-nostr-replicate.py`, kind 38010) already did BOTH directions, but
+# nothing ever ran it on the worker node:
+#
+#   * no outbound cron job existed anywhere in the fleet, so nothing published;
+#   * the inbound job was present but disabled, and each of its 9536 runs exited
+#     0 printing "No Nostr key configured" because it sourced one hardcoded
+#     path (~/nostr-glasses/secrets/.env) that does not exist there.
+#
+# So the fix is scheduling + key wiring, expressed here as IaC rather than by
+# hand-creating a job (a hand-made job is what drifted out of the store).
+#
+# ONE job, `--sync` mode: the engine publishes local changes AND applies the
+# peer's in a single invocation. Two half-jobs is precisely the shape that
+# produced "inbound scheduled, outbound never created".
+#
+# Registration goes through `ensure_cron.py` (not a bare `hermes cron create`)
+# so the target home is explicit and the job stays single-instance.
+
+- name: Resolve the manager profile home that owns the sync scripts
+  set_fact:
+    kanban_nostr_profiles_home: "{{ hermes_home }}/profiles/manager"
+  when: hermes_home is defined
+
+- name: Install the bidirectional replicator engine
+  copy:
+    src: "{{ repo_dir }}/state/manager/scripts/kanban-nostr-replicate.py"
+    dest: "{{ kanban_nostr_profiles_home }}/scripts/kanban-nostr-replicate.py"
+    mode: "0755"
+  when: kanban_nostr_profiles_home is defined
+
+- name: Install the kanban sync wrappers (both directions)
+  copy:
+    src: "{{ repo_dir }}/state/manager/scripts/{{ item }}"
+    dest: "{{ kanban_nostr_profiles_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop:
+    - nostr-kanban-sync.sh
+    - nostr-kanban-inbound-sync.sh
+  when: kanban_nostr_profiles_home is defined
+
+# The engine resolves $NOSTR_SECRET_KEY, then $KANBAN_NOSTR_KEY_FILE, then a
+# list of candidate files. Wire the per-host key file so a node whose key lives
+# somewhere other than the primary's default path still syncs.
+- name: Install the per-host Nostr key file when one is configured
+  copy:
+    src: "{{ kanban_nostr_key_file }}"
+    dest: "{{ kanban_nostr_profiles_home }}/secrets/nostr.env"
+    mode: "0600"
+  when:
+    - kanban_nostr_profiles_home is defined
+    - kanban_nostr_key_file is defined
+
+# ONE job, both directions. `--deliver local`: a data-sync job's value is the
+# side effect, not a message; paging the operator every 15 minutes would be
+# noise. A failure is surfaced by the non-zero exit (the engine exits 2 with a
+# named reason when no key resolves, 1 on a partial sync) and is picked up by
+# the anomaly digest.
+- name: Register the bidirectional kanban nostr sync cron (every 15m)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name nostr-kanban-sync
+    --script nostr-kanban-sync.sh --schedule '*/15 * * * *' --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: kanban_nostr_cron
+  changed_when: "'created' in (kanban_nostr_cron.stdout | default('')) or 'removed' in (kanban_nostr_cron.stdout | default(''))"
+  failed_when: >-
+    (kanban_nostr_cron.rc | default(1)) != 0
+    or 'WARN script' in (kanban_nostr_cron.stderr | default('', true))
+
+- name: Register the inbound-only kanban nostr cron (every 15m)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name nostr-kanban-inbound
+    --script nostr-kanban-inbound-sync.sh --schedule '*/15 * * * *' --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: kanban_nostr_inbound_cron
+  changed_when: "'created' in (kanban_nostr_inbound_cron.stdout | default('')) or 'removed' in (kanban_nostr_inbound_cron.stdout | default(''))"
+  failed_when: >-
+    (kanban_nostr_inbound_cron.rc | default(1)) != 0
+    or 'WARN script' in (kanban_nostr_inbound_cron.stderr | default('', true))
+
+# Post-condition read back FROM THE NODE: the job must exist, be unique and be
+# enabled. A `created` line in the playbook's own output is the playbook's
+# self-report, not evidence (AGENTS.md IaC gate 6).
+- name: "VERIFY — the sync job exists and is enabled in the live store"
+  shell: |
+    set -euo pipefail
+    python3 - <<'PY'
+    import json, os, sys
+    home = os.path.expanduser("{{ cron_hermes_home }}")
+    p = os.path.join(home, "cron", "jobs.json")
+    d = json.load(open(p))
+    jobs = d if isinstance(d, list) else d.get("jobs", [])
+    if isinstance(jobs, dict):
+        jobs = list(jobs.values())
+    hits = [j for j in jobs if j.get("name") == "nostr-kanban-sync"]
+    if not hits:
+        print("FAIL: no nostr-kanban-sync job in %s" % p); sys.exit(1)
+    if len(hits) > 1:
+        print("FAIL: %d duplicate nostr-kanban-sync jobs" % len(hits)); sys.exit(1)
+    j = hits[0]
+    if not j.get("enabled", True):
+        print("FAIL: nostr-kanban-sync present but disabled"); sys.exit(1)
+    print("OK: %s enabled=%s script=%s" % (j.get("id"), j.get("enabled"), j.get("script")))
+    PY
+  register: kanban_nostr_verify
+  changed_when: false
+  failed_when: kanban_nostr_verify.rc != 0

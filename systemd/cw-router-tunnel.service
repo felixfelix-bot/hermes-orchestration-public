@@ -1,0 +1,16 @@
+[Unit]
+Description=Forward node-b:9099 to node-a live router (LAN primary, NetBird fallback)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=%h/.hermes/scripts/cw-router-tunnel.sh
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

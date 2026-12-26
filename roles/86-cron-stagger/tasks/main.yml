@@ -1,0 +1,116 @@
+---
+# 86-cron-stagger — reconcile scheduled-job START TIMES (cron fire-time IaC).
+#
+# THE BUG THIS ROLE FIXES IS THE SCHEDULE, NOT A HOG.
+# Crontab has no jitter primitive. On node-a (4 cores / 7 GiB) ~28 entries
+# shared `*/5`, `*/10`, `*/15`, `*/30` and `0 * * * *`, so every 5-minute
+# boundary forked all of them in the same second. Nothing was individually
+# broken; the measured result (2026-10-10 18:56) was load 25-38 on 4 cores,
+# swap 7.8/19 GiB and `/proc/pressure/io` `full avg10=21.4` — 21% of the time
+# EVERY task was stalled on IO.
+#
+# WHAT THIS DOES
+# The crontab is projected through `cron_staggerize.py --mode phase`, which
+# rewrites the MINUTE FIELD of each hourly-or-faster periodic entry from `*/N`
+# to `<phase>-59/N`:
+#
+#   */5 * * * * /path/job.py   ->   3-59/5 * * * * /path/job.py
+#
+# `<start>-59/<step>` is plain Vixie/cronie syntax, fires every N minutes
+# exactly as before, and costs **zero extra processes** — the fork itself is
+# moved, not just the payload.
+#
+# WHY NOT A `sleep` SHIM (iteration 1, kept only as `--mode window`)
+# Iteration 1 wrapped each command in `stagger.sh` (`sleep N; exec cmd`).
+# Measured on node-a 2026-10-11 it removed the 12-way `bulk-serial.sh`
+# flock convoy but RAISED the boundary fork count 65 -> 80, because the shim's
+# own `bash`+`sleep` forks in the boundary second. Phase mode fixes that, and
+# phase 0 is a no-op (`*/5` == `0-59/5`), so jobs that already sit on a free
+# phase are left byte-identical.
+#
+# WHY A PROJECTION RATHER THAN 30 EDITS
+# The crontab is authored piecemeal (ansible `cron:` modules in roles 10/23/46/51
+# plus hand-added entries). A projection is idempotent, covers entries no role
+# owns, and cannot drift: converging again re-phases anything a hand-edit added.
+# The pristine pre-change crontab is kept as a rollback point.
+#
+# ORDERING: run this AFTER any role that registers cron entries (it projects the
+# live crontab). Re-running is safe — a converged node reports changed=0.
+
+- name: Install the stagger shim + crontab applier
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [stagger.sh, cron_staggerize.py]
+  when: cron_stagger_enabled | bool
+
+- name: Snapshot the live crontab once (permanent rollback point)
+  shell: crontab -l > "{{ cron_stagger_snapshot }}" 2>/dev/null || true
+  args:
+    executable: /bin/bash
+    creates: "{{ cron_stagger_snapshot }}"
+  changed_when: false
+  when: cron_stagger_enabled | bool
+
+# Writers run under /bin/sh; stagger.sh is POSIX-sh compatible and needs only
+# sha256sum/cut/sleep, all present on the fleet's Debian/Ubuntu nodes.
+- name: Reconcile crontab fire times (idempotent projection)
+  shell: |
+    set -u
+    tmp="$(mktemp)"; cur="$(mktemp)"
+    trap 'rm -f "$tmp" "$cur"' EXIT
+    crontab -l >"$cur" 2>/dev/null || : >"$cur"
+    python3 "{{ hermes_home }}/scripts/cron_staggerize.py" \
+        --mode phase \
+        --in "$cur" --out "$tmp"
+    if cmp -s "$cur" "$tmp"; then
+        echo "crontab already staggered"
+        exit 0
+    fi
+    crontab "$tmp"
+    echo "crontab re-staggered"
+  args:
+    executable: /bin/bash
+  register: cron_stagger_apply
+  changed_when: "'crontab re-staggered' in cron_stagger_apply.stdout"
+  when: cron_stagger_enabled | bool
+
+# Read-back from the node, not from the task's own report: the row above can
+# print "re-staggered" and still leave the cron daemon's copy untouched.
+- name: Read back the phased entries from the live crontab
+  shell: crontab -l | grep -cE '^[0-9]+-59/[0-9]+ ' || true
+  args:
+    executable: /bin/bash
+  register: cron_stagger_readback
+  changed_when: false
+  when: cron_stagger_enabled | bool
+
+- name: Read back any leftover iteration-1 shim wrappers
+  shell: crontab -l | grep -c -- 'stagger\.sh --name' || true
+  args:
+    executable: /bin/bash
+  register: cron_stagger_shim_left
+  changed_when: false
+  when: cron_stagger_enabled | bool
+
+- name: Assert the live crontab carries phased entries and no shim wrappers
+  assert:
+    that:
+      - cron_stagger_readback.stdout | int > 0
+      - cron_stagger_shim_left.stdout | int == 0
+    fail_msg: >-
+      crontab projection reported success but the live `crontab -l` shows
+      {{ cron_stagger_readback.stdout }} phased field(s) (want >0) and
+      {{ cron_stagger_shim_left.stdout }} leftover `stagger.sh` wrapper(s)
+      (want 0) — the change did not land, or phase mode did not unwrap
+      iteration 1.
+  when: cron_stagger_enabled | bool
+
+- name: Cron stagger status
+  debug:
+    msg: >-
+      {{ cron_stagger_readback.stdout }} phased entr(ies) live,
+      {{ cron_stagger_shim_left.stdout }} shim wrapper(s);
+      rollback point {{ cron_stagger_snapshot }}.
+  when: cron_stagger_enabled | bool

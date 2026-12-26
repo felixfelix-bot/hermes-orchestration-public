@@ -1,0 +1,184 @@
+---
+# 85-proteomics-runner — reproducible R/Bioconductor + pytest/LaTeX toolchain.
+#
+# Measured 2026-10-09: TRIP4/ASCC (115 R scripts, ~120 make targets, 44 pytest
+# files, LaTeX posters) runs on node-a (4 cores / 7 GiB), load average
+# 10.19/11.44/11.63. Heavy figure renders, pytest subprocesses, and pdflatex
+# are CPU/RAM bound and belong on dedicated fleet runners.
+
+proteomics_bioc_version: "3.23"  # Pin the Bioconductor release, not a moving repo.
+                                  # Pairing (bioconductor.org/config.yaml, read 2026-10-09):
+                                  #   release_version 3.23 <-> R 4.6 (devel 3.24 <-> R 4.6.0)
+                                  #   3.22 <-> R 4.5 (the dev box's pairing)
+                                  # 4.6 also matches the collaborator's Windows R 4.6.1,
+                                  # so a runner and her box run the same series.
+proteomics_pytest_version: "8.3.5"
+proteomics_pillow_version: "10.4.0"
+
+# Union of R/00_install_packages.R and ms/install_r_deps.R (including names used
+# via pkg::fun or bare calls). The post-install probe checks every entry.
+proteomics_r_packages:
+  - BiocManager
+  - ggplot2
+  - ggrepel
+  - scales
+  - RColorBrewer
+  - ggVennDiagram
+  - VennDiagram
+  - UpSetR
+  - dplyr
+  - readr
+  - tibble
+  - tidyr
+  - stringr
+  - gprofiler2
+  - config
+  - here
+  - openxlsx
+  - EnhancedVolcano
+  - clusterProfiler
+  - org.Hs.eg.db
+  - enrichplot
+  - DOSE
+  - STRINGdb
+  - rrvgo
+  - ComplexHeatmap
+  - GGally
+  - limma
+  - tidyverse
+  - pcaMethods
+  - missRanger
+  - ggcorrplot
+  - factoextra
+  - reshape2
+  - gridExtra
+  - grid
+  - vsn
+  - impute
+  - pbapply
+  - cowplot
+  - ggplotify
+  - Rtsne
+  - magick
+  - AnnotationDbi
+  - Biostrings
+  - imputeLCMD
+  - ggpubr
+  - rstudioapi
+
+# GitHub-only dependencies. Measured 2026-10-09: `"IceR" %in% rownames(
+# available.packages())` is FALSE, so handing it to BiocManager::install() fails
+# and the fail-closed load probe then aborts EVERY converge. IceR supplies
+# LIMMA_analysis(), the differential-analysis core of ms/ms_expert_pipeline.R,
+# and it is called as a bare name, so no `pkg::` scan finds the dependency.
+#
+# Pinned by TAG, never a floating default branch. The dev box carries 0.9.16 (an
+# untagged HEAD install); the runner pins the newest tagged release 1.3.0, so a
+# version divergence is visible here in one place rather than discovered as a
+# silent difference between runs.
+proteomics_r_github_packages:
+  IceR: "mathiaskalxdorf/IceR@1.3.0"
+
+# R itself is installed from the CRAN apt repo, not the distribution's: measured
+# 2026-10-09 the hosts disagreed (node-f R 4.3.3, node-b R 4.5.1), and Bioconductor
+# 3.20 requires R >= 4.4 — so on node-f's stock R the declared Bioc release is
+# simply uninstallable. The series is declared and enforced fail-closed.
+proteomics_r_series: "4.6"
+proteomics_r_apt_keyring: /etc/apt/keyrings
+proteomics_r_apt_key: /etc/apt/keyrings/cran.asc
+proteomics_r_apt_key_url: "https://cloud.r-project.org/bin/linux/ubuntu/marutter_pubkey.asc"
+proteomics_r_apt_repo: >-
+  deb [signed-by={{ proteomics_r_apt_key }}]
+  https://cloud.r-project.org/bin/linux/ubuntu
+  {{ ansible_facts['distribution_release'] }}-cran40/
+
+proteomics_install_latex: true  # TeX Live costs ~1.5-2 GiB; set false on small disks.
+
+# ── the controller side: offload is the DEFAULT path, declared as code ───────
+# The dispatcher runs on the controller, so the play must render from something:
+# these two are the declaration of record and are mirrored into the play's vars
+# (role defaults do not cross plays). A pin that exists only as an env var in one
+# operator's shell is not infrastructure — invisible, undiffable, and gone by the
+# next session.
+proteomics_offload_env_file: "{{ hermes_home }}/proteomics-offload.env"
+proteomics_offload_default_runner: ""  # empty = first-fit over [proteomics_runners]
+
+proteomics_root: /srv/hermes-proteomics
+proteomics_prefix: /usr/local
+proteomics_venv: /srv/hermes-proteomics/venv
+proteomics_r_version: ""
+# This is deliberately rendered from the R-detected version in tasks/main.yml.
+proteomics_r_lib_root: "{{ proteomics_root }}/r-libs/{{ proteomics_r_version }}"
+proteomics_lock_root: /srv/hermes-proteomics
+proteomics_lock_file: /srv/hermes-proteomics/.lock
+proteomics_runner_user: "{{ hermes_operator_user | default('root') }}"
+proteomics_lock_wait: 1800
+proteomics_nice: 15
+
+# System layer. Includes R's cairo/X11 graphics devices (libcairo2-dev,
+# libxt-dev) — they draw the SVG/PNG figures, and the pipeline's own
+# bootstrap.sh installs them: this role must not be thinner than the dev box it
+# replaces.
+proteomics_system_packages:
+  - r-base
+  - r-base-dev
+  - build-essential
+  - libcurl4-openssl-dev
+  - libssl-dev
+  - libxml2-dev
+  - libfontconfig1-dev
+  - libfreetype6-dev
+  - libpng-dev
+  - libjpeg-dev
+  - libharfbuzz-dev
+  - libfribidi-dev
+  - libgit2-dev
+  - libicu-dev
+  - libmagick++-dev
+  - libuv1-dev
+  - libcairo2-dev
+  - libxt-dev
+  - libtiff-dev
+  - libbz2-dev
+  - liblzma-dev
+  - libzstd-dev
+  - libssh2-1-dev
+  - libudunits2-dev
+  - libglpk-dev
+  - libgmp-dev
+  - libmpfr-dev
+  - libgsl-dev
+  - libgdal-dev
+  - libgeos-dev
+  - libproj-dev
+  - libsqlite3-dev
+  - poppler-utils
+  - qpdf
+  - make
+  - git
+  - rsync
+  - python3
+  - python3-venv
+  - python3-dev
+  - unzip
+  - xz-utils
+  - libmagickwand-dev
+
+# DELIBERATELY NO `proteomics_r_packages_apt`.
+#
+# Ubuntu's r-cran-*/r-bioc-* binaries are built against the DISTRO's r-base-core.
+# The moment R itself comes from the CRAN apt repository (which it must — the
+# distro's R is too old for the pinned Bioconductor release), installing those
+# binaries breaks apt: measured on the node-f canary 2026-10-09, the apply died with
+#   r-cran-magick : Depends: r-graphics-engine-16
+# after the R upgrade, before anything else ran. ONE SOURCE ONLY: R from the CRAN
+# repo, every R package from CRAN/Bioconductor into the versioned library. The
+# cost is compile time on the first converge; the payoff is that the fail-closed
+# load probe verifies exactly one package universe.
+proteomics_latex_packages:
+  - texlive-latex-base
+  - texlive-latex-extra
+  - texlive-fonts-recommended
+  - texlive-fonts-extra
+  - texlive-science
+  - latexmk

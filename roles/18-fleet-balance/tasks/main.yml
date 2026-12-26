@@ -1,0 +1,533 @@
+---
+# 18-fleet-balance — capacity, single-dispatcher invariant, shared telemetry (D-128 Phase 8).
+- name: Install fleet_usage module
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/fleet_usage.py"
+    dest: "{{ hermes_home }}/scripts/fleet_usage.py"
+    mode: "0755"
+
+- name: Install fleet_heartbeat (telemetry push)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/fleet_heartbeat.py"
+    dest: "{{ hermes_home }}/scripts/fleet_heartbeat.py"
+    mode: "0755"
+
+- name: Install fleet_scheduler + fleet_ownership (live cap + pid-safe locks)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [fleet_scheduler.py, fleet_ownership.py, fleet_queue.py, fleet_deps.py, fleet_relief.py, fleet_digest.py, fleet_fit_build.py, fleet_scheduler_liveness.py]
+
+# Scheduler helpers: task_sizing is imported by fleet_scheduler (advisory
+# cap-out warning); last_mile_salvage is the manager's cap-out recovery tool.
+- name: Install scheduler helpers (sizing + last-mile salvage)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [task_sizing.py, last_mile_salvage.py]
+
+- name: Install last-mile salvage for the manager
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/last_mile_salvage.py"
+    dest: "{{ hermes_home }}/profiles/manager/scripts/last_mile_salvage.py"
+    mode: "0755"
+  failed_when: false
+
+# Phase V6.2 — the node's disk reserve + preferred classes. Consumed by
+# fleet_fit_build (reserve) and fleet_queue.route (disk_fit/disk_defer).
+- name: Write the per-node disk policy
+  copy:
+    dest: "{{ bot_dir }}/disk_policy.json"
+    mode: "0644"
+    content: |
+      {"reserve_gb": {{ fleet_disk_reserve_gb | default(10) }},
+       "prefer_classes": {{ fleet_disk_prefer | default('') | split(',') | select | map('trim') | list | to_json }}}
+
+# Config-as-code (F): the canonical board->repo map is version-controlled and
+# applied idempotently, so offload fit resolution is reproducible instead of
+# relying on live board.json edits + a daily state-sync snapshot.
+- name: Install board-repo applier script
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/apply_board_repos.py"
+    dest: "{{ hermes_home }}/scripts/apply_board_repos.py"
+    mode: "0755"
+
+- name: Install canonical board_repos.json
+  copy:
+    src: "{{ repo_dir }}/state/fleet/board_repos.json"
+    dest: "{{ bot_dir }}/board_repos.json"
+    mode: "0644"
+    backup: yes
+
+- name: Apply canonical board->repo map to live board.json (idempotent)
+  command: >-
+    python3 {{ hermes_home }}/scripts/apply_board_repos.py
+    --map {{ bot_dir }}/board_repos.json
+  register: abr
+  changed_when: "'applied=0' not in (abr.stdout | default(''))"
+  failed_when: false
+
+# Config-in-code for gateway tooling knobs that were previously live-only edits
+# (2026-09-17): disable the node-b_monitor MCP while node-b is unreachable (it only
+# spawns a watchdog+child to report a dead host), and bound concurrent LSP
+# servers per worker (the code fix lives in the hermes-agent fork; this pins
+# the knob). Idempotent via `hermes config set`.
+- name: Disable node-b_monitor MCP (node-b unreachable; useless server pair)
+  command: "{{ hermes_bin }} config set mcp_servers.node-b_monitor.enabled false"
+  register: mcpdq
+  changed_when: "'Set' in (mcpdq.stdout | default(''))"
+  failed_when: false
+
+- name: Pin LSP concurrency cap (bound language servers per worker)
+  command: "{{ hermes_bin }} config set lsp.max_clients 4"
+  register: lspcap
+  changed_when: "'Set' in (lspcap.stdout | default(''))"
+  failed_when: false
+
+# Config-as-code (Phase I): board-level flags the dispatcher reads from
+# board.json (e.g. no_llm_dispatch for deterministic-tooling boards like the PCB).
+- name: Install board-flags applier
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/apply_board_flags.py"
+    dest: "{{ hermes_home }}/scripts/apply_board_flags.py"
+    mode: "0755"
+  failed_when: false
+
+- name: Ensure worker bin directory
+  ansible.builtin.file:
+    path: "{{ home_dir }}/.hermes/bin"
+    state: directory
+    mode: "0755"
+
+- name: Install PR side-effect gate
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/pr_side_effect_gate.py"
+    dest: "{{ hermes_home }}/scripts/pr_side_effect_gate.py"
+    mode: "0755"
+    backup: yes
+
+- name: Install worker-scoped gh wrapper
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/gh"
+    dest: "{{ home_dir }}/.hermes/bin/gh"
+    mode: "0755"
+    backup: yes
+
+- name: Install canonical board_flags.json
+  copy:
+    src: "{{ repo_dir }}/state/fleet/board_flags.json"
+    dest: "{{ bot_dir }}/board_flags.json"
+    mode: "0644"
+    backup: yes
+  failed_when: false
+
+- name: Apply canonical board flags (idempotent)
+  command: >-
+    python3 {{ hermes_home }}/scripts/apply_board_flags.py
+    --map {{ bot_dir }}/board_flags.json
+  register: abf
+  changed_when: "'applied=0' not in (abf.stdout | default(''))"
+  failed_when: false
+
+- name: Seed fleet_balance.json (live knobs; never overwrite operator edits)
+  copy:
+    dest: "{{ bot_dir }}/fleet_balance.json"
+    force: no
+    mode: "0644"
+    content: |
+      {
+        "task_mem_max": "2G",
+        "task_mem_high": "1500M",
+        "task_swap_max": "1G",
+        "mem_floor_mb": 1024,
+        "mem_step_mb": 512,
+        "relief_enable": false,
+        "root_offload_max": {{ root_offload_max | default(0) }},
+        "task_cpu_weight": {{ task_cpu_weight | default(50) }}
+      }
+
+- name: Ensure fleet-usage state dir
+  file: { path: "{{ hermes_home }}/state/fleet-usage", state: directory, mode: "0755" }
+
+- name: Seed a usage sample (so peers have telemetry immediately)
+  command: "python3 {{ hermes_home }}/scripts/fleet_usage.py sample --write"
+  register: us
+  changed_when: false
+  failed_when: false
+
+- name: Set live offload cap (file; read each tick — no restart)
+  copy:
+    dest: "{{ bot_dir }}/fleet_offload_max"
+    mode: "0644"
+    content: "{{ fleet_offload_max | default(3) }}\n"
+  register: cap
+  failed_when: false
+
+- name: Render fleet.json peer list from inventory (D-129; force:no keeps edits)
+  template:
+    src: fleet.json.j2
+    dest: "{{ bot_dir }}/fleet.json"
+    force: "{{ fleet_manage_fleet_json | default(false) | bool }}"
+    mode: "0644"
+  failed_when: false
+
+- name: "Install fleet-scheduler unit (D-130 advertise budget in repo)"
+  copy:
+    src: "{{ repo_dir }}/systemd/fleet-scheduler.service"
+    dest: "{{ home_dir }}/.config/systemd/user/fleet-scheduler.service"
+    mode: "0644"
+  notify: fleet-reload
+
+# hold=true parks a local non-review card for a peer (`fleet_scheduler
+# .apply_holds`); review cards are exempt. On 2026-09-28 that starved every
+# code board for hours while the intended peer (node-b) was itself throttled:
+# work was held for a node that couldn't take it. Default is now false —
+# dispatch locally and let D-130/D-131 yield only when a peer is demonstrably
+# more idle (it never holds). Set `-e fleet_hold=true` to restore the old
+# fleet-wide offload-hold behaviour.
+- name: Ensure fleet_boards.json (advertise all; hold off by default)
+  copy:
+    dest: "{{ bot_dir }}/fleet_boards.json"
+    force: "{{ fleet_manage_boards | default(true) | bool }}"
+    mode: "0644"
+    content: |
+      {"boards":"all","exclude":{{ (fleet_board_exclude | default(['fleet', 'market', 'market-v4v', 'plebeian', 'plebeian-adr', 'plebeian-market-e2e-infra', 'plebeian-my-prs', 'plebeian-pr-reviews', 'plebeian-salvage-prs', 'plebeian-testing-nsite-actions', 'fork-pr-steward'])) | to_json }},"hold":{{ (fleet_hold | default(false) | bool) | to_json }}}
+
+# Phase W2.6 — per-node governor caps overlay (make build/relay VPSes strict).
+- name: Install the node-caps overlay tool
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/apply_node_caps.py"
+    dest: "{{ hermes_home }}/scripts/apply_node_caps.py"
+    mode: "0755"
+
+- name: Apply per-node governor caps (strict on build/relay hosts)
+  ansible.builtin.command: >-
+    {{ hermes_home }}/scripts/apply_node_caps.py
+    --fleet-json {{ bot_dir }}/fleet.json --node {{ fleet_node }}
+    {{ ('--static-cap ' ~ fleet_static_cap) if (fleet_static_cap is defined) else '' }}
+    {{ ('--max-workers ' ~ fleet_max_workers) if (fleet_max_workers is defined) else '' }}
+  register: caps_overlay
+  changed_when: "'changed' in caps_overlay.stdout"
+  failed_when: false
+  when: (fleet_static_cap is defined) or (fleet_max_workers is defined)
+
+# Phase W2.6b — boost build/relay services above dispatched workers (workers run
+# at CPUWeight=50 via fleet_scheduler._wrap_cgroup).
+- name: Boost protected (build/relay) services
+  when: (fleet_protected_services | default('')) | length > 0
+  block:
+    - name: Ensure protected-service drop-in dirs
+      ansible.builtin.file:
+        path: "{{ home_dir }}/.config/systemd/user/{{ item }}.d"
+        state: directory
+        mode: "0755"
+      loop: "{{ fleet_protected_services | split(',') | select | map('trim') | list }}"
+    - name: Deploy protected-service priority drop-ins
+      ansible.builtin.template:
+        src: protect.service.d.conf.j2
+        dest: "{{ home_dir }}/.config/systemd/user/{{ item }}.d/00-hermes-protect.conf"
+        mode: "0644"
+      loop: "{{ fleet_protected_services | split(',') | select | map('trim') | list }}"
+      register: fleet_prot_dropins
+    - name: Reload user systemd (protected drop-ins)
+      ansible.builtin.systemd: { daemon_reload: true, scope: user }
+      when: fleet_prot_dropins.changed | default(false)
+    - name: Apply live weights (no restart)
+      ansible.builtin.command: >-
+        systemctl --user set-property {{ item }}
+        CPUWeight={{ fleet_protect_cpu_weight }} IOWeight={{ fleet_protect_io_weight }}
+      loop: "{{ fleet_protected_services | split(',') | select | map('trim') | list }}"
+      changed_when: false
+      failed_when: false
+
+# Phase W2 — the visibility maps (config-as-code). The scheduler advertises a
+# board to the PUBLIC bus only if it is in public_boards.json (operator
+# allowlist), to the PRIVATE fleet ledger only if opted in via
+# private_offload_boards.json, and never if in local_only_boards.json. Every
+# other board is node-local. Shipping these on every node is what lets fresh
+# nodes participate instead of failing closed.
+- name: Ensure the fleet_map dir exists
+  ansible.builtin.file:
+    path: "{{ bot_dir }}/fleet_map"
+    state: directory
+    mode: "0755"
+
+- name: Render the fleet visibility maps
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/{{ item }}"
+    dest: "{{ bot_dir }}/fleet_map/{{ item }}"
+    mode: "0644"
+  loop:
+    - public_boards.json
+    - private_offload_boards.json
+    - local_only_boards.json
+
+- name: Retire the old fleet scheduler (the coordinator owns placement)
+  # The pull-based scheduler competed with the lease placer for the same
+  # cards and fed the loop guard. Local dispatch now covers only the ops
+  # boards (dispatch_policy.json); everything else is leased by the coordinator.
+  ansible.builtin.systemd:
+    name: fleet-scheduler.service
+    enabled: false
+    state: stopped
+    scope: user
+  failed_when: false
+
+# ── converge queue (pr/converge-queue): coalesce deploy requests ─────────────
+# One owner drains queued converge requests; callers use converge_request.sh
+# instead of running deploy.sh directly, so N concurrent requests collapse into
+# ~1 converge instead of a serial stampede on the shared deploy lock.
+- name: Install converge-queue scripts (request + single-owner drain)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ scripts_dir }}/{{ item }}"
+    mode: "0755"
+  loop: [converge_request.sh, converge_drain.sh]
+
+- name: Ensure converge-queue state dirs (requests, results, idempotence stamps)
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ home_dir }}/.hermes/state/converge-queue"
+    - "{{ home_dir }}/.hermes/state/converge-queue/results"
+    - "{{ home_dir }}/.hermes/state/converge-stamp"
+
+- name: Install converge-queue units (debounce timer + drain service)
+  copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop: [converge-queue.service, converge-queue.timer]
+
+- name: Reload user systemd (converge-queue units)
+  command: systemctl --user daemon-reload
+  changed_when: false
+  failed_when: false
+
+- name: Enable + start the converge-queue debounce timer
+  command: systemctl --user enable --now converge-queue.timer
+  changed_when: false
+  failed_when: false
+
+- name: Single-dispatcher invariant (report)
+  shell: |
+    set -o pipefail
+    sched=$(systemctl --user is-active fleet-scheduler.service 2>/dev/null || true)
+    gw=$(systemctl --user is-active hermes-gateway.service 2>/dev/null || true)
+    dig=$(grep -RhoE 'dispatch_in_gateway:[[:space:]]*(true|false)' {{ hermes_home }}/config.yaml 2>/dev/null | head -1 || true)
+    echo "fleet-scheduler=$sched gateway=$gw $dig"
+  register: inv
+  changed_when: false
+  failed_when: false
+
+# ── D-128 §13/§14: operator decision + load-balance automation ────────────────
+# Load-imbalance detector/rebalancer, decision digest/responder, reaper and
+# root-cause guard. Manager-scripts copies exist so `hermes cron --script`
+# resolves inside the scripts dir; fleet-scripts copies are for manual/peer use.
+- name: Install operator/load-balance fleet scripts
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop:
+    - fleet_load_imbalance.py
+    - fleet_rebalance.py
+    - fleet_visibility_check.py
+    - fleet_home_repo_guard.py
+    - decisions_digest.py
+    - decisions_responder.py
+    - guarded_reaper.py
+    - fleet_rootcause_guard.py
+    - fleet_freeze_guard.py
+    - alert_research_dispatch.py
+    - pr_rereview_request.py
+    - triage_sweep.py
+    - digest_plots.py
+    - maintenance_window.py
+
+# The fleet-arbiter timer runs ~/.hermes/scripts/fleet_arbiter.py --apply, which
+# calls fleet_remediate.py. These were previously only present by hand/drill, so
+# the deployed arbiter drifted (a stale pre-D-133 copy sat in bot/). Deploy both
+# canonically next to the timer's ExecStart.
+- name: Install arbiter + remediator (canonical, timer ExecStart target)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [fleet_arbiter.py, fleet_remediate.py]
+
+- name: Install the freeze-lifecycle policy (canonical)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/freeze_policy.json"
+    dest: "{{ bot_dir }}/freeze_policy.json"
+    mode: "0644"
+  failed_when: false
+
+- name: Install triage-sweep units (weekly stalled-backlog report)
+  copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - triage-sweep.service
+    - triage-sweep.timer
+  register: triage_units
+  failed_when: false
+
+- name: Enable triage-sweep timer
+  systemd:
+    name: triage-sweep.timer
+    enabled: true
+    state: started
+    scope: user
+  failed_when: false
+
+- name: Install maintenance-window units (weekend scheduler)
+  copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop: [maintenance-window.service, maintenance-window.timer]
+  failed_when: false
+
+- name: Install the maintenance config (canonical)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/maintenance.json"
+    dest: "{{ bot_dir }}/maintenance.json"
+    mode: "0644"
+  failed_when: false
+
+- name: Enable maintenance-window timer
+  systemd:
+    name: maintenance-window.timer
+    enabled: true
+    state: started
+    scope: user
+  failed_when: false
+
+- name: Install operator/load-balance scripts to the manager scripts dir (cron)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/profiles/manager/scripts/{{ item }}"
+    mode: "0755"
+  loop:
+    - fleet_load_imbalance.py
+    - fleet_visibility_check.py
+    - fleet_home_repo_guard.py
+    - decisions_digest.py
+    - decisions_responder.py
+    - fleet_freeze_guard.py
+    - alert_research_dispatch.py
+    - pr_rereview_request.py
+    # Registered as a cron below (fleet-scheduler-liveness, */10). All cron
+    # `--script` names are resolved RELATIVE to this dir, so a missing entry here
+    # means the job fails every tick with "Script not found" (2026-10-09: this
+    # entry was absent and the operator was paged every 10 min).
+    - fleet_scheduler_liveness.py
+
+- name: Seed operator channel configs (never overwrite live ids)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/{{ item }}"
+    dest: "{{ bot_dir }}/{{ item }}"
+    force: no
+    mode: "0644"
+  loop:
+    - decisions_channel.json
+    - alerts_channel.json
+
+- name: Install decisions-responder unit
+  copy:
+    src: "{{ repo_dir }}/systemd/decisions-responder.service"
+    dest: "{{ home_dir }}/.config/systemd/user/decisions-responder.service"
+    mode: "0644"
+  register: dr_unit
+
+- name: Reload user systemd (after unit install)
+  command: systemctl --user daemon-reload
+  when: dr_unit.changed
+  changed_when: false
+  failed_when: false
+
+- name: Ensure decisions-responder service is enabled + running
+  command: systemctl --user enable --now decisions-responder.service
+  changed_when: false
+  failed_when: false
+
+- name: Converge D-128 + monitor crons (idempotent; dedupes by name)
+  # Card t_75227fa9: this block used to scrape the job listing and fall back to a
+  # raw CLI create, which APPENDS a duplicate whenever the scrape misses an
+  # existing job. Measured on node-a 2026-10-09: 251 jobs, 17 duplicate live
+  # crons across 6 names (alert-research x6, freeze-guard x5,
+  # operator-decisions-digest x4, fleet-load-imbalance x4, pr-rereview-request x2,
+  # fleet-visibility x2), re-created in bursts on EVERY converge run.
+  # Aggravating factor: the cron-failure-breaker pauses a looping job by DISABLING
+  # it (keyed by job id); a disabled job is absent from the default listing, so
+  # the next converge resurrected it under a NEW id and orphaned the breaker state.
+  # ensure_cron.py reads jobs.json directly (no CLI text scraping), matches by
+  # NAME, keeps the best of >1 and removes the rest BY ID, and converges
+  # schedule/script/no_agent in place. Roles 06-graphify and 29-live-router
+  # already use it; this was the last raw-create caller.
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py
+    --name {{ item.name }} --script {{ item.script }} --schedule '{{ item.schedule }}'
+    --deliver {{ item.deliver }} --create-if-missing
+    --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  loop:
+    - {name: fleet-load-imbalance, script: fleet_load_imbalance.py, schedule: '*/5 * * * *', deliver: local}
+    - {name: operator-decisions-digest, script: decisions_digest.py, schedule: '*/30 * * * *', deliver: local}
+    - {name: freeze-guard, script: fleet_freeze_guard.py, schedule: '*/5 * * * *', deliver: local}
+    - {name: alert-research, script: alert_research_dispatch.py, schedule: '*/15 * * * *', deliver: local}
+    - {name: pr-rereview-request, script: pr_rereview_request.py, schedule: '0 */6 * * *', deliver: local}
+  register: cron_converge_local
+  changed_when: "'created' in cron_converge_local.stdout or 'removed' in cron_converge_local.stdout"
+  failed_when: false
+
+- name: Converge monitor crons that deliver to the operator channel
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py
+    --name {{ item.name }} --script {{ item.script }} --schedule '{{ item.schedule }}'
+    --deliver {{ monitor_operator_deliver_fleet | default('local') }} --create-if-missing
+    --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  loop:
+    - {name: fleet-visibility, script: fleet_visibility_check.py, schedule: '*/15 * * * *'}
+    - {name: home-repo-guard, script: fleet_home_repo_guard.py, schedule: '*/30 * * * *'}
+    - {name: fleet-scheduler-liveness, script: fleet_scheduler_liveness.py, schedule: '*/10 * * * *'}
+  register: cron_converge_operator
+  changed_when: "'created' in cron_converge_operator.stdout or 'removed' in cron_converge_operator.stdout"
+  failed_when: false
+
+- name: Fleet-balance status
+  debug: { msg: "offload cap={{ fleet_offload_max | default(3) }}; {{ inv.stdout | default('') }}; crons={{ cron_converge_local.stdout | default('') }}" }
+
+# ── per-node capacity (config-as-code, 2026-09-28) ───────────────────────────
+# state/fleet/node_caps.json is the intended per-node dispatch ceiling. Assert
+# the live fleet_offload_max matches it so a node is never silently asked to run
+# more (or less) than its capacity. Report, do not fail the converge: the
+# operator tunes the map.
+- name: Intended dispatch cap for this node (from the committed map)
+  set_fact:
+    node_cap_want: >-
+      {{ (lookup('file', repo_dir + '/state/fleet/node_caps.json') | from_json)[inventory_hostname]
+         | default((lookup('file', repo_dir + '/state/fleet/node_caps.json') | from_json)['default'] | default(0)) }}
+  failed_when: false
+
+- name: Assert node dispatch cap matches the committed map
+  shell: |
+    set -e
+    want="{{ node_cap_want | default(0) }}"
+    got=$(cat "{{ bot_dir }}/fleet_offload_max" 2>/dev/null | tr -d '[:space:]' || echo '')
+    if [ -n "$want" ] && [ "$want" != "$got" ]; then
+      echo "DRIFT node={{ inventory_hostname }} want=$want got=$got (state/fleet/node_caps.json)"
+    else
+      echo "ok   node={{ inventory_hostname }} cap=$got"
+    fi
+  register: node_caps_check
+  changed_when: false
+  failed_when: false
+
+- name: Node capacity status
+  debug: { msg: "{{ node_caps_check.stdout | default('n/a') }}" }

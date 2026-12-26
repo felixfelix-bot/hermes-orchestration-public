@@ -1,0 +1,19 @@
+[Unit]
+Description=nosigner - NIP-46 remote signer (bunker, managed by role 47)
+Documentation=file://{{ repo_dir }}/docs/PLAN-secret-consolidation.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.nosigner
+Environment=HOME=%h
+EnvironmentFile=-%h/.nosigner/nosigner.env
+ExecStart={{ nosigner_python }} %h/.hermes/scripts/nosigner.py --sec-file %h/.nosigner/nosigner.nsec --daemon{% for r in nosigner_relays %} --relay {{ r }}{% endfor %} --secret ${NOSIGNER_SECRET}
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

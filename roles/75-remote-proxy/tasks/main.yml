@@ -1,0 +1,299 @@
+---
+# 75-remote-proxy — deploy the z.ai key-rotation proxy (zai_proxy.py) + resource
+# monitor onto worker machines. Idempotent.
+#
+# Design notes:
+#   * Keys are deployed to a LOCAL ~/.hermes/.env (only the two ZAI_* lines),
+#     NOT the SSHFS-mounted ~/.hermes/profiles/manager/.env. zai_proxy._load_keys()
+#     reads manager/.env first (present when the SSHFS mount is up) then falls back
+#     to ~/.hermes/.env — so the proxy keeps serving when the manager host sleeps
+#     and the mount returns EIO. This is what makes the worker SSHFS-independent.
+#   * systemctl is invoked via the `command` module (`systemctl --user ...`), not
+#     the `systemd` module. The systemd module opens a user D-Bus session over SSH
+#     which can hang indefinitely on some worker kernels; the CLI is synchronous
+#     and never blocks the task.
+#   * zai_proxy.py is pure stdlib, so the service runs under /usr/bin/python3 with
+#     no venv coupling.
+#
+# fleet P1 (t_d219612e): a node with remote_proxy_local_keys=false is a
+# ROUTER-SHARE CLIENT (role 84-router-lan-client) — it must NOT receive
+# duplicate upstream keys nor run its own proxy: that double-spends the
+# quota pools CW's market router is the single authority for. Keys/proxy
+# tasks are gated; bot scripts + resource monitor still deploy.
+
+# ── directories ──────────────────────────────────────────────────────────────
+- name: Ensure .hermes/bot directory exists on remote
+  file:
+    path: "{{ hermes_operator_home }}/.hermes/bot"
+    state: directory
+  when: "'workers' in group_names"
+
+- name: Ensure ~/scripts directory exists on remote
+  file:
+    path: "{{ hermes_operator_home }}/scripts"
+    state: directory
+  when: "'workers' in group_names"
+
+- name: Ensure systemd user directory exists
+  file:
+    path: "{{ hermes_operator_home }}/.config/systemd/user"
+    state: directory
+  when: "'workers' in group_names"
+
+# ── bot scripts (zai_proxy.py + burn_predictor / rate_limit_predictor deps) ──
+- name: Read local bot scripts list
+  delegate_to: localhost
+  find:
+    paths: "{{ lookup('env','HOME') }}/.hermes/bot"
+    patterns: ['*.py', '*.sh']
+  register: local_bot_scripts
+  when: "'workers' in group_names"
+
+- name: Deploy bot scripts to remote
+  copy:
+    src: "{{ item.path }}"
+    dest: "{{ hermes_operator_home }}/.hermes/bot/{{ item.path | basename }}"
+    mode: "0755"
+  loop: "{{ local_bot_scripts.files | default([]) }}"
+  when: "'workers' in group_names"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  notify: restart zai-proxy
+
+# ── Kev attribution + 1017 lane watch (node-f owns the live proxy DB) ─────────
+- name: Deploy Kev attribution + lane-watch scripts
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_operator_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [kev_attribution.py, model_lane_watch.py]
+  when: inventory_hostname == "node-f"
+
+- name: Ensure Kev attribution cron (node-f, hourly :20)
+  ansible.builtin.cron:
+    name: "kev-attribution"
+    minute: "20"
+    job: "cd {{ hermes_operator_home }}/.hermes/scripts && /usr/bin/python3 kev_attribution.py --hours 168 >> {{ hermes_operator_home }}/.hermes/bot/kev_attribution.log 2>&1"
+  when: inventory_hostname == "node-f"
+
+- name: Ensure 1017 lane watch cron (node-f, hourly :17)
+  ansible.builtin.cron:
+    name: "model-lane-watch"
+    minute: "17"
+    job: "cd {{ hermes_operator_home }}/.hermes/bot && /usr/bin/python3 model_lane_watch.py --hours 24 >> {{ hermes_operator_home }}/.hermes/bot/model_lane_watch.log 2>&1"
+  when: inventory_hostname == "node-f"
+
+# ── resource monitor ─────────────────────────────────────────────────────────
+- name: Deploy resource-monitor to remote
+  copy:
+    src: "{{ repo_dir }}/scripts/operator/resource-monitor.py"
+    dest: "{{ hermes_operator_home }}/scripts/resource-monitor.py"
+    mode: "0755"
+  when: "'workers' in group_names"
+  notify: restart resource-monitor
+
+# ── z.ai keys: LOCAL fallback (SSHFS-independent) ────────────────────────────
+# Extract ONLY the two z.ai key lines from the controller .env and write them to
+# a LOCAL ~/.hermes/.env on the worker. Never deploys the whole .env (minimises
+# secret exposure) and never writes through the SSHFS manager mount.
+- name: Slurp controller .env for z.ai keys
+  delegate_to: localhost
+  slurp:
+    src: "{{ lookup('env','HOME') }}/.hermes/profiles/manager/.env"
+  register: local_env
+  when: "'workers' in group_names"
+  no_log: true
+
+- name: Extract z.ai key lines (ZAI_API_KEY, ZAI_OUR_KEY)
+  set_fact:
+    zai_key_lines: >-
+      {{
+        (local_env.content | b64decode).splitlines()
+        | select('match', '^[# ]*(ZAI_API_KEY|ZAI_OUR_KEY)=')
+        | list
+      }}
+  when: "'workers' in group_names"
+  no_log: true
+
+- name: Fail loudly if z.ai keys are missing on the controller
+  assert:
+    that: zai_key_lines | length >= 1
+    fail_msg: >-
+      Expected at least one ZAI_* key in the controller .env; found
+      {{ zai_key_lines | length }} line(s). Refusing to deploy a proxy
+      with no keys.
+  when: "'workers' in group_names"
+
+- name: Deploy LOCAL z.ai keys to remote ~/.hermes/.env (SSHFS-independent)
+  copy:
+    content: "{{ zai_key_lines | join('\n') }}\n"
+    dest: "{{ hermes_operator_home }}/.hermes/.env"
+    mode: "0600"
+    backup: yes
+  # fleet P1 (t_d219612e): router-share clients hold ONLY the share token —
+  # deploying upstream keys here re-arms the double-spend.
+  when: "'workers' in group_names and remote_proxy_local_keys | default(true) | bool"
+  no_log: true
+  notify: restart zai-proxy
+
+# ── zai-proxy systemd user service ───────────────────────────────────────────
+- name: Deploy zai-proxy systemd service to remote
+  copy:
+    content: |
+      [Unit]
+      Description=z.ai key-rotation proxy (ContextVM pattern)
+      After=network-online.target
+      Wants=network-online.target
+      [Service]
+      Type=simple
+      ExecStart=/usr/bin/python3 %h/.hermes/bot/zai_proxy.py
+      Environment=HOME=%h
+      Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+      Restart=always
+      RestartSec=5
+      StandardOutput=journal
+      StandardError=journal
+      [Install]
+      WantedBy=default.target
+    dest: "{{ hermes_operator_home }}/.config/systemd/user/zai-proxy.service"
+  when: "'workers' in group_names"
+  notify: restart zai-proxy
+
+# ── resource-monitor systemd service ─────────────────────────────────────────
+- name: Deploy resource-monitor systemd service to remote
+  copy:
+    content: |
+      [Unit]
+      Description=Hermes Resource Monitor
+      After=network.target
+      [Service]
+      Type=simple
+      ExecStart=/usr/bin/python3 %h/scripts/resource-monitor.py serve
+      Environment=MONITOR_BIND=0.0.0.0
+      Environment=MONITOR_PORT=9100
+      Restart=on-failure
+      RestartSec=10
+      [Install]
+      WantedBy=default.target
+    dest: "{{ hermes_operator_home }}/.config/systemd/user/resource-monitor.service"
+  when: "'workers' in group_names"
+  notify: restart resource-monitor
+
+# ── linger + reload + enable ─────────────────────────────────────────────────
+- name: Enable lingering so user services survive SSH logout
+  command: "loginctl enable-linger {{ hermes_operator_user }}"
+  when: "'workers' in group_names"
+  changed_when: false
+
+- name: Reload systemd user manager on remote
+  command: systemctl --user daemon-reload
+  when: "'workers' in group_names"
+  changed_when: false
+
+- name: Enable zai-proxy service
+  command: systemctl --user enable zai-proxy.service
+  when: "'workers' in group_names and remote_proxy_local_keys | default(true) | bool"
+  changed_when: false
+
+- name: Enable resource-monitor service
+  command: systemctl --user enable resource-monitor.service
+  when: "'workers' in group_names"
+  changed_when: false
+
+# ── start (also flushes handlers → restart on changed unit/keys) ─────────────
+- name: Ensure zai-proxy is started
+  command: systemctl --user start zai-proxy.service
+  when: "'workers' in group_names and remote_proxy_local_keys | default(true) | bool"
+  changed_when: false
+
+- name: Ensure resource-monitor is started
+  command: systemctl --user start resource-monitor.service
+  when: "'workers' in group_names"
+  changed_when: false
+
+# Force handler flush so a key/unit change restarts the proxy before we verify.
+- meta: flush_handlers
+
+# ── independent usage DB ─────────────────────────────────────────────────────
+# Each worker tracks its own API usage in a LOCAL zai_usage.db (independent from
+# the manager's) so the dispatch rate-limit gate + burn predictor have data even
+# when the manager host sleeps. zai_proxy._usage_db() creates the schema lazily,
+# but only on the first proxied request and swallows creation errors — so we
+# pre-create it here, idempotently, using the proxy's OWN schema (always in sync
+# with the deployed code). `creates:` skips when the db already exists.
+- name: Initialize fresh zai_usage.db (worker-local usage tracking)
+  command: >-
+    /usr/bin/python3 -c
+    "import sys,time; sys.path.insert(0, '{{ hermes_operator_home }}/.hermes/bot');
+    import zai_proxy; db = zai_proxy._usage_db();
+    db.execute('INSERT INTO api_calls (ts, key_name, model, status_code, duration_ms) VALUES (?,?,?,?,?)',
+    (time.time(), 'deploy-init', 'bootstrap', 0, 0));
+    print('zai_usage.db initialized at', '{{ hermes_operator_home }}/.hermes/bot/zai_usage.db')"
+  args:
+    creates: "{{ hermes_operator_home }}/.hermes/bot/zai_usage.db"
+  when: "'workers' in group_names"
+  register: zai_usage_db_init
+  # A pre-existing db (e.g. created by the proxy on a prior request) is fine;
+  # only a genuine creation failure should fail the deploy.
+  failed_when: zai_usage_db_init.rc != 0
+
+# ── heavy-tier model routing (D-128 §14.15) ──────────────────────────────────
+# Heavy-class work must land on glm-5.3 (reviewers are pinned separately in
+# 14-reviewer-pool). Ensure the deployed proxy's tier map says so; a drift here
+# silently downgrades heavy work to glm-5.2.
+- name: Ensure heavy-tier maps to glm-5.3 in the deployed proxy
+  replace:
+    path: "{{ hermes_operator_home }}/.hermes/bot/zai_proxy.py"
+    regexp: '("heavy"\s*:\s*")glm-[0-9.]+(")'
+    replace: '\1{{ proxy_heavy_model | default("glm-5.3") }}\2'
+  when: "'workers' in group_names"
+  notify: restart zai-proxy
+
+- name: Report heavy-tier mapping
+  shell: "grep -nE '\"heavy\"\\s*:\\s*\"' {{ hermes_operator_home }}/.hermes/bot/zai_proxy.py | head -2"
+  register: tier_map
+  changed_when: false
+  failed_when: false
+  when: "'workers' in group_names"
+
+# NeuralWatt DeepSeek V4.1 Flash (private preview, enabled 2026-09-13). Verify
+# the deployed proxy maps the canonical deepseek flash to NW's native id so the
+# model stays reachable on any node that runs its own proxy.
+- name: Verify NeuralWatt deepseek-v4.1-flash mapping
+  shell: |
+    python3 - <<'PY'
+    import re
+    src = open("{{ hermes_operator_home }}/.hermes/bot/zai_proxy.py").read()
+    m = re.search(r'"neuralwatt":\s*\{(.*?)\}', src, re.S)
+    raw = m.group(1) if m else ""
+    print("neuralwatt_v41=" + ("ok" if "deepseek-v4.1-flash" in raw else "MISSING"))
+    PY
+  register: nw_v41
+  changed_when: false
+  failed_when: "'neuralwatt_v41=ok' not in (nw_v41.stdout | default(''))"
+  when: "'workers' in group_names"
+
+# ── verify ───────────────────────────────────────────────────────────────────
+- name: Wait for z.ai proxy to listen on 9099
+  wait_for:
+    port: 9099
+    timeout: 20
+  when: "'workers' in group_names"
+
+- name: Verify proxy /health endpoint
+  uri:
+    url: "http://localhost:9099/health"
+    return_content: yes
+    timeout: 5
+  register: proxy_health
+  when: "'workers' in group_names"
+  failed_when: "'ok' not in (proxy_health.content | default(''))"
+
+- name: Verify proxy /quota returns real usage (keys loaded + upstream reachable)
+  uri:
+    url: "http://localhost:9099/quota"
+    return_content: yes
+    timeout: 10
+  register: proxy_quota
+  when: "'workers' in group_names"
+  failed_when: "'windows' not in (proxy_quota.content | default(''))"

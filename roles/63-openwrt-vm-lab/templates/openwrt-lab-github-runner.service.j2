@@ -1,0 +1,16 @@
+[Unit]
+Description=OpenWrt VM lab — GitHub actions-runner (host thin orchestrator)
+After=network-online.target lxd.service
+Wants=network-online.target
+ConditionPathExists=/opt/openwrt-lab/actions-runner/run.sh
+
+[Service]
+Type=simple
+EnvironmentFile=/opt/openwrt-lab/github.env
+WorkingDirectory=/opt/openwrt-lab/actions-runner
+ExecStart=/opt/openwrt-lab/actions-runner/run.sh
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

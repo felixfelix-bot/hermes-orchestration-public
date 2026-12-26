@@ -1,0 +1,33 @@
+---
+# 90-treasurer — wallet ownership, ledger, balance watch (bookkeeping builds now; payouts gated on funding+Signal).
+- name: Install treasurer scripts
+  copy: { src: "{{ repo_dir }}/scripts/engine/{{ item }}", dest: "{{ bot_dir }}/{{ item }}", mode: "0755" }
+  loop: [treasurer_ledger.py, cashu_balance_watch.py]
+
+- name: Init ledger
+  command: "{{ home_dir }}/.hermes/hermes-agent/venv/bin/python {{ bot_dir }}/treasurer_ledger.py init"
+  register: led
+  changed_when: "'ready' in led.stdout"
+  failed_when: false
+
+- name: Create treasurer profile (cloned from worker-base) if missing
+  command: hermes profile create treasurer --clone-from worker-base --description "wallet & bookkeeping (openrouter Cashu); cap $10; profit sweep"
+  register: tr
+  changed_when: "'created' in (tr.stdout|lower) or 'Created' in tr.stdout"
+  failed_when: false
+
+- name: Register cashu-balance-watch cron (*/30, no-agent, idempotent)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name cashu-watch
+    --script {{ bot_dir }}/cashu_balance_watch.py --schedule '*/30 * * * *'
+    --deliver local --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: cw
+  changed_when: "'created' in cw.stdout or 'removed' in cw.stdout"
+  failed_when: false
+
+- name: Treasurer status
+  debug:
+    msg: |
+      Treasurer: ledger at {{ bot_dir }}/ledger.sqlite; profile 'treasurer'; cashu-watch registered.
+      Owns the 'openrouter' Cashu wallet. Bookkeeping live; payouts/nudges go live once wallet funded + Signal up.
+      Commands: treasurer_ledger.py {init|add|balance|export|price}

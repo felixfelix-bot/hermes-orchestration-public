@@ -1,0 +1,10 @@
+---
+# 52-operator-buzz (ADR-015): Buzz is the primary operator channel. Per-node npub
+# bridges + the responder election run on every [hermes] node; Signal is a
+# separate elected edge bridge retired only after the 2-week reliability gate.
+# Operator credential-burn decision 2026-12-26: BUZZ_PRIVATE_KEY was exposed
+# in retired private history. Leave all Buzz identity services disabled until a
+# new keypair is provisioned explicitly.
+buzz_responder_enabled: false
+buzz_relay_bridge_enabled: false
+buzz_reliability_window_days: 14

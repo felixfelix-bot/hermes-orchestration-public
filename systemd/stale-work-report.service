@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily stale-work report (report-only)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/scripts/stale_report.sh
+Nice=10
+StandardOutput=journal
+StandardError=journal

@@ -1,0 +1,260 @@
+---
+# 95-fleet-coordinator — thin control plane: headroom registry + chain leases.
+# The primary runs the HTTP service; every node runs the heartbeat client.
+- name: Ensure coordinator directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ scripts_dir }}"
+    - "{{ bot_dir }}"
+    - "{{ home_dir }}/.config/systemd/user"
+
+- name: Install coordinator service + client
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ scripts_dir }}/{{ item }}"
+    mode: "0755"
+  loop:
+    - fleet_coordinator.py
+    - coordinator_client.py
+    - coordinator_lease.sh
+  register: fc_scripts
+
+- name: Install coordinator policy + node network map
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/{{ item }}"
+    dest: "{{ bot_dir }}/{{ item }}"
+    mode: "0644"
+  loop:
+    - coordinator_policy.yaml
+    - node_network.yaml
+  register: fc_config
+
+- name: Install the primary coordinator unit
+  ansible.builtin.template:
+    src: "{{ repo_dir }}/systemd/fleet-coordinator.service.j2"
+    dest: "{{ home_dir }}/.config/systemd/user/fleet-coordinator.service"
+    mode: "0644"
+  register: fc_unit
+  when: fleet_coordinator_enabled | bool and fleet_coordinator_primary | bool
+
+- name: Reload user systemd (coordinator)
+  ansible.builtin.systemd: { daemon_reload: true, scope: user }
+  when: fc_unit.changed | default(false)
+
+- name: Enable + start the primary coordinator
+  ansible.builtin.systemd:
+    name: fleet-coordinator.service
+    enabled: true
+    state: started
+    scope: user
+  when: fleet_coordinator_enabled | bool and fleet_coordinator_primary | bool
+
+- name: Restart the coordinator after a code/config/unit change
+  ansible.builtin.systemd:
+    name: fleet-coordinator.service
+    state: restarted
+    scope: user
+  when:
+    - fleet_coordinator_enabled | bool
+    - fleet_coordinator_primary | bool
+    - (fc_unit.changed | default(false)) or (fc_scripts.changed | default(false)) or (fc_config.changed | default(false))
+
+- name: Install heartbeat service + timer
+  ansible.builtin.template:
+    src: "{{ repo_dir }}/systemd/fleet-coordinator-heartbeat.{{ item }}.j2"
+    dest: "{{ home_dir }}/.config/systemd/user/fleet-coordinator-heartbeat.{{ item }}"
+    mode: "0644"
+  loop: [service, timer]
+  register: fc_heartbeat
+
+- name: Reload user systemd (heartbeat)
+  ansible.builtin.systemd: { daemon_reload: true, scope: user }
+  when: fc_heartbeat.changed
+
+- name: Enable + start the heartbeat ingest timer (primary only)
+  ansible.builtin.systemd:
+    name: fleet-coordinator-heartbeat.timer
+    enabled: true
+    state: started
+    scope: user
+  when: fleet_coordinator_enabled | bool and fleet_coordinator_primary | bool
+
+- name: Seed the registry from existing peer heartbeats
+  ansible.builtin.command: "{{ scripts_dir }}/fleet_coordinator.py --ingest-peers"
+  changed_when: false
+  when: fleet_coordinator_enabled | bool and fleet_coordinator_primary | bool
+
+- name: Install coordinator backup script + policy
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/coordinator_backup.py"
+    dest: "{{ scripts_dir }}/coordinator_backup.py"
+    mode: "0755"
+
+- name: Install coordinator backup policy
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/coordinator_backup.yaml"
+    dest: "{{ bot_dir }}/coordinator_backup.yaml"
+    mode: "0644"
+
+- name: Install coordinator backup units
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - fleet-coordinator-backup.service
+    - fleet-coordinator-backup.timer
+  register: fcb_units
+
+- name: Reload user systemd (coordinator backup)
+  ansible.builtin.systemd: { daemon_reload: true, scope: user }
+  when: fcb_units.changed
+
+- name: Enable the coordinator backup timer (primary only)
+  ansible.builtin.systemd:
+    name: fleet-coordinator-backup.timer
+    enabled: true
+    state: started
+    scope: user
+  when: fleet_coordinator_enabled | bool and fleet_coordinator_primary | bool
+
+- name: Install coordinator replica relay script
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/coordinator_replica_relay.sh"
+    dest: "{{ scripts_dir }}/coordinator_replica_relay.sh"
+    mode: "0755"
+
+- name: Install coordinator replica relay units
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - fleet-coordinator-replica.service
+    - fleet-coordinator-replica.timer
+  register: fcr_units
+
+- name: Reload user systemd (coordinator replica relay)
+  ansible.builtin.systemd: { daemon_reload: true, scope: user }
+  when: fcr_units.changed
+
+- name: Enable the coordinator replica relay timer (relay host only)
+  ansible.builtin.systemd:
+    name: fleet-coordinator-replica.timer
+    enabled: true
+    state: started
+    scope: user
+  when: fleet_coordinator_enabled | bool and (fleet_coordinator_replica_relay | bool)
+
+- name: Stop the old HTTP heartbeat on non-primary nodes (peer push is the transport)
+  ansible.builtin.systemd:
+    name: fleet-coordinator-heartbeat.timer
+    enabled: false
+    state: stopped
+    scope: user
+  failed_when: false
+  when: not (fleet_coordinator_primary | bool)
+
+# ---------------------------------------------------------------------------
+# Lease -> remote work (coordinator_place + coordinator_execute).
+# ---------------------------------------------------------------------------
+- name: Install coordinator place + execute scripts
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ scripts_dir }}/{{ item }}"
+    mode: "0755"
+  loop:
+    - coordinator_place.py
+    - coordinator_execute.py
+
+- name: Install coordinator place policy (board owner)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/coordinator_place.yaml"
+    dest: "{{ bot_dir }}/coordinator_place.yaml"
+    mode: "0644"
+  when: inventory_hostname == fleet_coordinator_place_host
+
+- name: Install coordinator execute policy (executors)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/coordinator_execute.yaml"
+    dest: "{{ bot_dir }}/coordinator_execute.yaml"
+    mode: "0644"
+  when: fleet_coordinator_executor | bool
+
+- name: Apply the executor dry-run switch (smoke tests)
+  ansible.builtin.replace:
+    path: "{{ bot_dir }}/coordinator_execute.yaml"
+    regexp: '^dry_run_workers: .*'
+    replace: 'dry_run_workers: {{ fleet_coordinator_execute_dry_run | bool | lower }}'
+  register: fc_exec_dry
+  when: fleet_coordinator_executor | bool
+
+- name: Install coordinator place units
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - fleet-coordinator-place.service
+    - fleet-coordinator-place.timer
+  register: fc_place_units
+
+- name: Install coordinator execute units
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - fleet-coordinator-execute.service
+    - fleet-coordinator-execute.timer
+  register: fc_execute_units
+
+- name: Reload user systemd (place + execute)
+  ansible.builtin.systemd: { daemon_reload: true, scope: user }
+  when: (fc_place_units.changed | default(false)) or (fc_execute_units.changed | default(false))
+
+- name: Enable the placement timer (board owner only)
+  ansible.builtin.systemd:
+    name: fleet-coordinator-place.timer
+    enabled: true
+    state: started
+    scope: user
+  when: fleet_coordinator_enabled | bool and (fleet_coordinator_place_enabled | bool) and inventory_hostname == fleet_coordinator_place_host
+
+- name: Disable the placement timer elsewhere
+  ansible.builtin.systemd:
+    name: fleet-coordinator-place.timer
+    enabled: false
+    state: stopped
+    scope: user
+  failed_when: false
+  when: (not (fleet_coordinator_place_enabled | bool)) or inventory_hostname != fleet_coordinator_place_host
+
+- name: Enable the executor timer (executors only)
+  ansible.builtin.systemd:
+    name: fleet-coordinator-execute.timer
+    enabled: true
+    state: started
+    scope: user
+  when: fleet_coordinator_enabled | bool and (fleet_coordinator_execute_enabled | bool) and (fleet_coordinator_executor | bool)
+
+- name: Disable the executor timer elsewhere
+  ansible.builtin.systemd:
+    name: fleet-coordinator-execute.timer
+    enabled: false
+    state: stopped
+    scope: user
+  failed_when: false
+  when: (not (fleet_coordinator_execute_enabled | bool)) or not (fleet_coordinator_executor | bool)
+
+- name: Assert executor profiles route through the local shared proxy
+  # A profile that still points at a provider URL sends the offload to the
+  # provider with a stale key (the 2026-10-26 "not processed" 401). Fail the
+  # deploy instead of silently burning failed runs.
+  ansible.builtin.command:
+    cmd: "grep -q 'base_url: http://localhost:9099' {{ hermes_home }}/profiles/worker-base/config.yaml"
+  changed_when: false
+  when: fleet_coordinator_executor | bool

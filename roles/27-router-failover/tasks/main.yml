@@ -1,0 +1,76 @@
+---
+# 27-router-failover — D-125 Phase 3 passive router failover (node-b).
+- name: Install router failover watcher
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/router_failover_watch.py"
+    dest: "{{ hermes_home }}/scripts/router_failover_watch.py"
+    mode: "0755"
+  when: fleet_router_failover | default(false) | bool
+
+- name: Seed router failover env
+  copy:
+    dest: "{{ bot_dir }}/router_failover.env"
+    force: yes
+    mode: "0644"
+    content: |
+      FLEET_ROUTER_FAILOVER_ENABLE={{ fleet_router_failover_enable | default(1) }}
+      FLEET_CW_SSH={{ fleet_cw_ssh }}
+      FLEET_CW_SSH_KEY={{ fleet_cw_ssh_key }}
+      FLEET_ROUTER_FAIL_N={{ fleet_router_fail_n | default(4) }}
+      FLEET_ROUTER_RECOVER_N={{ fleet_router_recover_n | default(2) }}
+  when: fleet_router_failover | default(false) | bool
+
+- name: Install router failover unit
+  copy:
+    src: "{{ repo_dir }}/systemd/router-failover-watch.service"
+    dest: "{{ home_dir }}/.config/systemd/user/router-failover-watch.service"
+    mode: "0644"
+  when: fleet_router_failover | default(false) | bool
+
+- name: Reload user systemd
+  command: systemctl --user daemon-reload
+  when: fleet_router_failover | default(false) | bool
+  changed_when: false
+  failed_when: false
+
+- name: Enable + start router failover watcher
+  command: systemctl --user enable --now router-failover-watch.service
+  when: fleet_router_failover | default(false) | bool
+  changed_when: false
+  failed_when: false
+
+- name: Router failover status
+  command: systemctl --user is-active router-failover-watch.service
+  register: rfw
+  when: fleet_router_failover | default(false) | bool
+  changed_when: false
+  failed_when: false
+
+# D-136: the forward tunnel (node-b:9099 -> CW router) is a first-class unit too,
+# so the LAN host is no longer a hardcoded IP (DHCP moves it; mDNS + NetBird).
+- name: Install CW router tunnel script
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/cw-router-tunnel.sh"
+    dest: "{{ hermes_home }}/scripts/cw-router-tunnel.sh"
+    mode: "0755"
+  when: fleet_router_failover | default(false) | bool
+  notify: router-failover-reload
+
+- name: Install CW router tunnel unit
+  copy:
+    src: "{{ repo_dir }}/systemd/cw-router-tunnel.service"
+    dest: "{{ home_dir }}/.config/systemd/user/cw-router-tunnel.service"
+    mode: "0644"
+  when: fleet_router_failover | default(false) | bool
+  notify: router-failover-reload
+
+- name: Enable + start CW router tunnel
+  command: systemctl --user enable --now cw-router-tunnel.service
+  when: fleet_router_failover | default(false) | bool
+  changed_when: false
+  failed_when: false
+
+
+- name: Report
+  debug:
+    msg: "router-failover-watch={{ rfw.stdout | default('n/a') }} cw={{ fleet_cw_ssh }}"

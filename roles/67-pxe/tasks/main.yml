@@ -1,0 +1,114 @@
+---
+# 67-pxe tasks — all gated on pxe_enabled. Idempotent.
+# UEFI netboot uses the OFFICIAL Ubuntu netboot tree: MS-signed shim
+# (bootx64.efi) -> Canonical-signed grub (grubx64.efi) -> grub/grub.cfg ->
+# netboot linux/initrd, which fetch the live-server ISO (iso-url) and run the
+# autoinstall. This boots with Secure Boot ON.
+
+- name: Install dnsmasq + PXE bootloader packages
+  # update_cache is skipped: node-b's apt cache refresh is broken (see Phase H/H3);
+  # the packages are already present on the provisioning host.
+  apt: { name: [dnsmasq, syslinux-common, pxelinux], state: present, update_cache: false }
+  when: pxe_enabled | bool
+
+- name: Ensure the provisioning bridge exists on the USB adapter
+  shell: |
+    ip link show {{ pxe_bridge }} >/dev/null 2>&1 || {
+      nmcli dev set {{ pxe_provision_nic }} managed no 2>/dev/null || true
+      ip link add name {{ pxe_bridge }} type bridge
+      ip link set {{ pxe_provision_nic }} down || true
+      ip link set {{ pxe_provision_nic }} master {{ pxe_bridge }} || true
+      ip link set {{ pxe_bridge }} up; ip link set {{ pxe_provision_nic }} up || true
+    }
+  args: { executable: /bin/bash }
+  changed_when: false
+  when: pxe_enabled | bool
+
+- name: Assign the gateway IP to the bridge
+  command: "ip addr add {{ pxe_gateway_ip }}/24 dev {{ pxe_bridge }}"
+  failed_when: false
+  when: pxe_enabled | bool
+
+- name: Ensure netboot dirs exist
+  file: { path: "{{ pxe_root }}/{{ item }}", state: directory, mode: "0755" }
+  loop: [grub, pxelinux.cfg, .netboot-extract]
+  when: pxe_enabled | bool
+
+- name: Download the live-server ISO (for iso-url; data on the external drive)
+  get_url:
+    url: "{{ pxe_iso_url }}"
+    dest: "{{ pxe_root }}/{{ pxe_iso_name }}"
+    force: false
+    timeout: 300
+  when: pxe_enabled | bool
+
+- name: Download the official Ubuntu netboot tree
+  get_url:
+    url: "{{ pxe_netboot_url }}"
+    dest: "{{ pxe_netboot_tarball }}"
+    force: false
+    timeout: 300
+  when: pxe_enabled | bool
+
+- name: Extract the netboot tree (shim + signed grub + kernel/initrd)
+  unarchive:
+    src: "{{ pxe_netboot_tarball }}"
+    dest: "{{ pxe_root }}/.netboot-extract"
+    remote_src: true
+    creates: "{{ pxe_root }}/.netboot-extract/amd64/bootx64.efi"
+  when: pxe_enabled | bool
+
+- name: Install netboot files into the TFTP root
+  shell: "cp -f {{ pxe_root }}/.netboot-extract/amd64/{bootx64.efi,grubx64.efi,linux,initrd,pxelinux.0,ldlinux.c32} {{ pxe_root }}/"
+  args: { executable: /bin/bash }
+  when: pxe_enabled | bool
+
+- name: UEFI grub config (autoinstall)
+  template: { src: grub.cfg.j2, dest: "{{ pxe_root }}/grub/grub.cfg", mode: "0644" }
+  when: pxe_enabled | bool
+
+- name: Legacy pxelinux config (BIOS clients; UEFI ignores it)
+  template: { src: pxelinux.default.j2, dest: "{{ pxe_root }}/pxelinux.cfg/default", mode: "0644" }
+  when: pxe_enabled | bool
+
+- name: autoinstall user-data
+  template: { src: autoinstall-user-data.j2, dest: "{{ pxe_root }}/user-data", mode: "0644" }
+  when: pxe_enabled | bool
+
+- name: autoinstall meta-data
+  copy: { content: "instance-id: hermes-{{ provision_hostname }}\nlocal-hostname: {{ provision_hostname }}\n",
+          dest: "{{ pxe_root }}/meta-data", mode: "0644" }
+  when: pxe_enabled | bool
+
+- name: dnsmasq drop-in (DHCP + TFTP on the bridge)
+  template: { src: dnsmasq-hermes-pxe.conf.j2, dest: /etc/dnsmasq.d/hermes-pxe.conf, mode: "0644" }
+  when: pxe_enabled | bool
+  register: pxe_dnsmasq
+
+- name: HTTP server unit (autoinstall + ISO)
+  copy: { src: "{{ repo_dir }}/systemd/hermes-pxe-http.service", dest: /etc/systemd/system/hermes-pxe-http.service, mode: "0644" }
+  when: pxe_enabled | bool
+  register: pxe_http_unit
+
+- name: Enable IP forwarding + NAT (provisioning-only internet)
+  shell: |
+    sysctl -w net.ipv4.ip_forward=1
+    iptables -t nat -C POSTROUTING -s {{ pxe_gateway_ip }}/24 -o {{ pxe_upstream_iface }} -j MASQUERADE 2>/dev/null || \
+      iptables -t nat -A POSTROUTING -s {{ pxe_gateway_ip }}/24 -o {{ pxe_upstream_iface }} -j MASQUERADE
+    iptables -C FORWARD -i {{ pxe_bridge }} -o {{ pxe_upstream_iface }} -j ACCEPT 2>/dev/null || \
+      iptables -A FORWARD -i {{ pxe_bridge }} -o {{ pxe_upstream_iface }} -j ACCEPT
+    iptables -C FORWARD -i {{ pxe_upstream_iface }} -o {{ pxe_bridge }} -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+      iptables -A FORWARD -i {{ pxe_upstream_iface }} -o {{ pxe_bridge }} -m state --state RELATED,ESTABLISHED -j ACCEPT
+  args: { executable: /bin/bash }
+  changed_when: false
+  when: pxe_enabled | bool and (pxe_nat | default(true))
+
+- name: Reload + enable services
+  systemd: { name: "{{ item }}", enabled: true, state: restarted, daemon_reload: true }
+  loop: [dnsmasq, hermes-pxe-http]
+  when: pxe_enabled | bool
+
+- name: Report
+  debug:
+    msg: "PXE ready on {{ pxe_bridge }} ({{ pxe_gateway_ip }}): DHCP {{ pxe_dhcp_first }}-{{ pxe_dhcp_last }}, TFTP+HTTP from {{ pxe_root }} (UEFI shim {{ pxe_uefi_shim_name }})."
+  when: pxe_enabled | bool

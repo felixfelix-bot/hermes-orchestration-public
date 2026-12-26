@@ -1,0 +1,17 @@
+[Unit]
+Description=OpenWrt VM lab — ngit-ci act runner (host thin orchestrator)
+Documentation=https://github.com/OpenTollGate/physical-router-test-automation
+After=network-online.target lxd.service
+Wants=network-online.target
+ConditionPathExists=/opt/openwrt-lab/act_runner
+
+[Service]
+Type=simple
+EnvironmentFile=/opt/openwrt-lab/ngitci.env
+# Single-job concurrency on a small lab host (one lab at a time).
+ExecStart=/opt/openwrt-lab/act_runner daemon --labels "${LABEL}" --config /opt/openwrt-lab/act_runner.yaml
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

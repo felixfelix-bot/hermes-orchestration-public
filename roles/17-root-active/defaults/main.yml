@@ -1,0 +1,89 @@
+---
+# 17-root-active — the Hermes-root active role (Phase U).
+#
+# All Hermes nodes are interchangeable: each computes its hermes_node_id like a
+# FIPS node_addr (SHA-256(xonly ops pubkey)[:16]) and agrees on min() among fresh
+# heartbeats. The root serves the LLM proxy (shared on fips0) + the Buzz responder;
+# every other node forwards 127.0.0.1:9099 to the root. Any node can take over.
+root_active_role: true
+root_watch_interval_s: 10
+router_port: 9099
+# Fleet roster the mesh-ingress allowlist is derived from (config-as-code).
+root_active_nodes_file: "{{ repo_root | default((role_path | dirname | dirname)) }}/state/fleet/nodes.json"
+# Phase U4 — root resource policy (protect LLM traffic on the root).
+root_resource_policy: true
+# Units whose LLM traffic must win CPU/IO under contention (proxy + gateway +
+# mesh share + Buzz responder + dispatcher). Dispatched offload workers run at
+# CPUWeight/IOWeight=50 via fleet_scheduler, so this is ~20x in their favour.
+root_serving_units:
+  - zai-proxy.service
+  - hermes-gateway.service
+  - router-share-forward.service
+  - decisions-responder.service
+  - fleet-scheduler.service
+root_serving_cpu_weight: 1000
+root_serving_io_weight: 1000
+
+# Coordinator HTTP port exposed on fips0 (thin control plane).
+coordinator_port: 9110
+
+# ── Mesh ingress allowlist for the router + coordinator (audit 2026-12-04 C2/H3) ──
+# `40-router.nft` used to be two UNscoped lines, which exposed the LLM router
+# (:9099 — no inbound auth) and the placement coordinator (:9110 — unauth
+# POST /v1/promote) to every node in the mesh. Rules are rendered per source.
+#
+# Derived in tasks/main.yml from the fleet roster (state/fleet/nodes.json) via
+# hermes_node_id.py, the canonical npub -> FIPS-address rule. Left EMPTY here on
+# purpose: the role refuses to write a rule set from an empty list (see the
+# assert), so a node that fails to load the roster fails closed instead of
+# silently re-opening the port to the whole mesh.
+router_coordinator_allow_cidrs: []
+
+# ── Mesh router bearer token (audit 2026-12-04 C2: the authentication half) ──
+# The source-address rules above bound WHICH mesh hosts may open :9099. They are
+# not authentication: a compromised peer sources its own tunnel address. This
+# token is the control that actually decides WHO is answered.
+#
+# Delivered as a 0600 file, not an env line, so it never appears in `ps`, a unit
+# file, or argv, and so a follower can hold it without an OpenBao AppRole.
+# state/fleet/router.json already declares the intent:
+#     auth.token_ref = openbao:secret/fleet/router-token
+#     auth.token_env = DISPATCH_GATE_PROXY_TOKEN
+# zai_proxy.py reads the env var first and falls back to this file, so the same
+# secret works for both the env path (OpenBao/systemd) and the file path.
+#
+# ONE token, ONE authority. This must be the SAME secret on every node or the
+# mesh is dead: the leader's relay verifies it and each follower's relay injects
+# it, so a per-node random value 401s every follower. The leader (the router.json
+# pin) mints; every other node FETCHES. An earlier revision of this role minted
+# per node — seven nodes, seven tokens, a mesh that could not work, and a
+# converge that still looked green.
+root_active_router_token_file: "{{ hermes_home }}/bot/router_token"
+# The leader pin: the same config-as-code source root_watch.py / fleet_root.py read.
+root_active_router_json: "{{ repo_root | default((role_path | dirname | dirname)) }}/state/fleet/router.json"
+root_active_leader: "{{ (lookup('file', root_active_router_json) | from_json).active }}"
+# The leader's token path as seen from ANOTHER host. `delegate_to` does NOT switch
+# the variable context — a slurp delegated to the leader still resolves
+# `hermes_home` for the CALLING host (e.g. /home/fleet/.hermes for node-a),
+# so the read silently missed and every follower failed the fail-closed assert.
+# Built from the leader's own hostvars instead.
+root_active_leader_token_file: >-
+  {{ (hostvars[root_active_leader].hermes_home
+      | default((hostvars[root_active_leader].home_dir
+                 | default('/home/' ~ (hostvars[root_active_leader].hermes_operator_user
+                                       | default('fleet')))) ~ '/.hermes'))
+     ~ '/bot/router_token' }}
+# Operator-pinned value for reproducible rebuilds. This is a SHARED secret: set
+# the same value on every node. Empty ⇒ the leader mints one with
+# `openssl rand -hex 32` on the first converge and the followers copy it; nothing
+# is overwritten afterwards.
+# Rotate: delete the file on the leader, converge the leader, then the followers.
+root_active_router_token: ""
+
+# Whether the placement coordinator listens on THIS node (:9110). Mirrors
+# roles/95-fleet-coordinator's `fleet_coordinator_primary`. The ingress rule is
+# rendered only where the service exists; every other node used to accept :9110
+# on the mesh with nothing behind it.
+root_active_coordinator_here: "{{ inventory_hostname == 'node-f' }}"
+
+

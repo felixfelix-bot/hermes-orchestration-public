@@ -1,0 +1,9 @@
+---
+hermes_example_mode: true
+router_example_lanes:
+  local_stub:
+    enabled: false
+    base_url: "https://provider.example.invalid/v1"
+    model: "example/model"
+    api_key_env: "EXAMPLE_PROVIDER_API_KEY"
+openbao_example_path: "secret/data/example/hermes"

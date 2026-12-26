@@ -1,0 +1,37 @@
+---
+# 66-maas — headless MAAS provisioning controller for the isolated laptop bench.
+#
+# Runs on node-b (as-is, NO wipe): MAAS lives inside an LXD VM; only `lxd` is added
+# to the host. The USB-C->Ethernet adapter is macvlan-attached to the VM so MAAS
+# owns DHCP/PXE on the isolated switch. Image store + apt-cacher-ng cache live on
+# the external drive (data subdir; the drive is never reformatted).
+#
+# Safety: opt-in. Nothing happens unless `maas_enabled: true` is passed.
+# Rollback: `lxc delete maas --force` (removes MAAS entirely).
+maas_enabled: false
+maas_vm_name: maas
+maas_vm_image: "ubuntu:24.04"
+maas_vm_mem: "4GiB"
+maas_vm_cpu: 2
+maas_vm_disk: "60GiB"
+# VM-capable storage pool (dir can't host VMs). Create it from the external drive
+# with: truncate -> losetup -> pvcreate -> vgcreate -> `lxc storage create maas-vm lvm`.
+maas_storage_pool: "maas-vm"
+# Provisioning bridge on the USB-C->Ethernet adapter (bridge, NOT macvlan: MAAS
+# dhcpd/PXE does not work on a macvlan interface). LXD VM NIC attaches bridged.
+maas_provision_bridge: "br-maas"
+# Provisioning NIC: the USB-C->Ethernet adapter, by its systemd predictable name.
+maas_provision_nic: "enx00e04c390818"   # node-b USB-C->Eth (00:e0:4c:39:08:18)
+maas_net_cidr: "192.0.2.0.0/24"
+maas_net_gateway: "192.0.2.0.1"
+maas_dhcp_range: "192.0.2.0.100-192.0.2.0.200"
+maas_admin_user: "admin"
+maas_admin_email: "operator@example.com"
+# External-drive data (subdirs only — never reformat /mnt/lexar-node).
+maas_image_store: "/mnt/lexar-node/maas"
+aptcacherng_cache: "/mnt/lexar-node/apt-cacher-ng"
+aptcacherng_port: 3142
+# Fleet SSH key injected into every provisioned machine (public key of the fleet key).
+fleet_ssh_pubkey: "{{ lookup('file', hermes_operator_home + '/.ssh/id_node-b.pub', errors='ignore') }}"
+# Target identity for provisioned laptops (Phase Q0: new fleet uses fleet).
+provision_user: fleet

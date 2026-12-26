@@ -1,0 +1,10 @@
+[Unit]
+Description=Fleet auto router drift and live smoke guard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=%h
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/router_auto_guard.py --alert --remediate --smoke-url http://127.0.0.1:9099/v1/chat/completions
+TimeoutStartSec=90

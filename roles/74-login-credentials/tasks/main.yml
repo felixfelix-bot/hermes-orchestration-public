@@ -1,0 +1,79 @@
+---
+# 74-login-credentials — apply operator-owned login/root passwords.
+# Idempotent: the desired sha512 hash (stable salt) is compared against the
+# current /etc/shadow entry and only written when different.
+
+- name: Decrypt the logins authority (controller)
+  ansible.builtin.command: "{{ login_credentials_sops_bin }} -d {{ login_credentials_sops }}"
+  environment:
+    SOPS_AGE_KEY_FILE: "{{ login_credentials_sops_age_key }}"
+  delegate_to: localhost
+  become: false
+  register: _login_sops
+  changed_when: false
+  check_mode: false
+  no_log: true
+  when: login_credentials_enabled | bool
+
+- name: Resolve this node's login credentials
+  ansible.builtin.set_fact:
+    _login_node: >-
+      {{ (_login_sops.stdout | from_yaml).nodes.get(fleet_node | default(ansible_facts['user_id']), {}) }}
+  when: login_credentials_enabled | bool
+  no_log: true
+
+- name: Compute desired password hashes
+  ansible.builtin.set_fact:
+    _login_user_hash: "{{ _login_node.user_password | password_hash('sha512', _login_node.user_salt) }}"
+    _login_root_hash: "{{ _login_node.root_password | password_hash('sha512', _login_node.root_salt) }}"
+  when:
+    - login_credentials_enabled | bool
+    - _login_node.user_password is defined
+  no_log: true
+
+- name: Decide whether to apply on this node
+  ansible.builtin.set_fact:
+    _login_apply: >-
+      {{ login_credentials_enabled | bool
+         and (_login_node.user_password | default('') | length > 0)
+         and ((_login_node.tier | default('local')) != 'vps'
+              or (login_credentials_apply | bool)) }}
+  no_log: true
+
+- name: Read the current login-user shadow hash
+  ansible.builtin.command: "getent shadow {{ ansible_facts['user_id'] }}"
+  become: true
+  register: _login_cur_user
+  changed_when: false
+  check_mode: false
+  when: _login_apply | bool
+  no_log: true
+
+- name: Read the current root shadow hash
+  ansible.builtin.command: "getent shadow root"
+  become: true
+  register: _login_cur_root
+  changed_when: false
+  check_mode: false
+  when: _login_apply | bool
+  no_log: true
+
+- name: Set the login-user password (only when changed)
+  ansible.builtin.user:
+    name: "{{ ansible_facts['user_id'] }}"
+    password: "{{ _login_user_hash }}"
+  become: true
+  when:
+    - _login_apply | bool
+    - (_login_cur_user.stdout.split(':')[1] | default('')) != _login_user_hash
+  no_log: true
+
+- name: Set the root password (only when changed)
+  ansible.builtin.user:
+    name: root
+    password: "{{ _login_root_hash }}"
+  become: true
+  when:
+    - _login_apply | bool
+    - (_login_cur_root.stdout.split(':')[1] | default('')) != _login_root_hash
+  no_log: true

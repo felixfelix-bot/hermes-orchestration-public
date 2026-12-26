@@ -1,0 +1,123 @@
+---
+# 51-routstrd-lane defaults.
+#
+# WHY THIS ROLE EXISTS
+# --------------------
+# The routstrd "buy lane" (a local daemon on 127.0.0.1:8008 that the flat router
+# uses as a provider) was a STRAY process started by hand:
+#   * nothing started it again after a reboot,
+#   * nothing stopped a second instance from being started,
+#   * the funding guard that keeps its wallet funded was retired with the rest of
+#     routstr on 2026-09-20 and never came back.
+# Everything below is the config-as-code for those three gaps.
+#
+# SERVICE TYPE: USER systemd (`systemctl --user`), exactly like zai_proxy — role
+# 29 installs ~/.config/systemd/user/zai-proxy.service and role 30 enables
+# linger, so a user manager already runs on every node. No root, no
+# /etc/systemd/system, and `%h` keeps the unit correct on nodes whose HOME is
+# not fleet (node-c/node-d run as `debian`).
+#
+# HOME RESOLUTION: `home_dir`, i.e. the CONTROLLER's home — same
+# convention (and same caveat) as role 29, because playbook-live-router.yml runs
+# with `gather_facts: false` where `hermes_operator_home` is undefined. A node whose
+# home differs must override `routstrd_lane_home` (like the per-node
+# `hermes_home` / `bot_dir` overrides in inventory.ini).
+routstrd_lane_home: "{{ lookup('env', 'HOME') }}"
+
+# --- master switch / test gates ----------------------------------------------
+routstrd_lane_enabled: true
+# Where this host's USER systemd units live. Resolved from the CONTROLLER's
+# HOME, exactly like role 29's `proxy_user_systemd_dir` — do not switch this to
+# hermes_operator_home, playbook-live-router.yml runs with `gather_facts: false`
+# where it is undefined.
+routstrd_lane_user_systemd_dir: "{{ routstrd_lane_home }}/.config/systemd/user"
+# Mirror of role 23's `state_sync_manage_crontab`: the sandbox idempotency test
+# (tests/run_routstrd_lane_idempotency.sh) must not mutate the REAL user
+# crontab, and a sandbox must not poke the real user systemd manager.
+routstrd_lane_manage_service: true
+routstrd_lane_manage_crontab: true
+
+# --- the daemon --------------------------------------------------------------
+routstrd_lane_service: routstrd.service
+routstrd_lane_host: 127.0.0.1
+routstrd_lane_port: 8008
+routstrd_lane_restart_sec: 5
+# Restart=always is only useful when it cannot spin forever. The 2026-09-20 park
+# (state/fleet/routstr_parked.json) recorded a restart-loop counter of 27753 —
+# an unbounded Restart=always on a unit whose ExecStart could not succeed. These
+# bounds make a stuck lane stop retrying and go to `failed` instead.
+routstrd_lane_start_limit_interval_s: 300
+routstrd_lane_start_limit_burst: 5
+
+# --- the wallet (the bug this role pins shut) --------------------------------
+# routstrd resolves its wallet as:
+#   ROUTSTRD_WALLET_DIR || ROUTSTRD_DIR/wallet || ~/.routstrd/wallet
+# and the Cashu DB is <walletDir>/coco.db (dist/daemon/index.js: walletDir()).
+# The live wallet was migrated to ~/.routstrd/wallet; the LEGACY path
+# ~/.cocod/coco.db is now a 0-byte file. Both vars are pinned so a start can
+# never silently land on the legacy/empty DB.
+routstrd_lane_config_dir: "{{ routstrd_lane_home }}/.routstrd"
+routstrd_lane_wallet_dir: "{{ routstrd_lane_home }}/.routstrd/wallet"
+
+# --- the bun toolchain (lives on an external mount) --------------------------
+# ~/.bun is a symlink to /mnt/node-b-lexar/cw-offload/bun (autofs + sshfs), and
+# BOTH the bun binary and the routstrd package resolve INTO that mount. The unit
+# therefore must not start before the mount is up — starting early is how the
+# daemon lost its own entrypoint and then spun on Restart=always.
+#
+# These are resolved at converge time with `readlink -f` + `findmnt` (never
+# guessed); the _fallback values are used only when resolution fails.
+routstrd_lane_bun_home: "{{ routstrd_lane_home }}/.bun"
+routstrd_lane_bun_bin_fallback: "{{ routstrd_lane_home }}/.bun/bin/bun"
+routstrd_lane_daemon_entry_fallback: >-
+  {{ routstrd_lane_home }}/.bun/install/global/node_modules/routstrd/dist/daemon/index.js
+# Last resort ONLY (resolution failed entirely). Note the mount pin falls back to
+# the RESOLVED ~/.bun dir before it falls back to this, so a node whose toolchain
+# is not on its own mount gets a correct (walk-up) requirement rather than a
+# bogus one.
+routstrd_lane_mount_fallback: /mnt/node-b-lexar
+# Set by tasks/main.yml from the probe (declared here so the template can never
+# reference an undefined name).
+routstrd_lane_bun_real: "{{ routstrd_lane_bun_home }}"
+routstrd_lane_bun_mount: "{{ routstrd_lane_mount_fallback }}"
+routstrd_lane_bun_bin: "{{ routstrd_lane_bun_bin_fallback }}"
+routstrd_lane_daemon_entry: "{{ routstrd_lane_daemon_entry_fallback }}"
+
+# --- single-instance guard ---------------------------------------------------
+# Shipped from scripts/fleet/ into $HERMES_HOME/scripts and wired as ExecStartPre.
+routstrd_lane_guard_script: "{{ routstrd_lane_home }}/.hermes/scripts/routstrd_lane_guard.sh"
+# Opt-in (default OFF): let ExecStartPre RECLAIM a stray by killing it instead of
+# refusing to start. Killing is destructive and the operator owns that decision,
+# so the default is refuse-and-report-with-the-exact-remediation. The guard only
+# ever kills a process whose cmdline matches the routstrd daemon entry AND whose
+# cgroup is not this unit's.
+routstrd_lane_reclaim_stray: false
+
+# --- funding guard cron (restored config-as-code) ----------------------------
+# The guard script lives in ANOTHER repo (merchant-routing-engine). This role
+# only REFERENCES it — never copies, forks or duplicates it.
+routstrd_funding_guard_enabled: true
+routstrd_funding_guard_name: routstrd-funding-guard
+# HOME RESOLUTION: reuse `routstrd_lane_home` — the SAME controller-HOME
+# lookup every other path in this role already derives from (config dir, wallet,
+# .bun). It is deliberately NOT `hermes_operator_home` / `hermes_operator_user`: those are
+# FACTS and playbook-live-router.yml runs with `gather_facts: false`. Worse, Jinja
+# evaluates a filter's `default(...)` ARGUMENT eagerly, so the previous
+#   "{{ hermes_operator_home | default('/home/' + hermes_operator_user) }}"
+# raised "'hermes_operator_user' is undefined" before `default` could apply and
+# aborted the whole play — which, because these are the LAST tasks in the role,
+# silently skipped the funding-guard cron restore below. Never reintroduce that
+# shape. Regression: 37d6b55f ("target-user cleanup").
+routstrd_funding_guard_script: "{{ routstrd_lane_home }}/merchant-routing-engine/scripts/routstrd_funding_guard.py"
+routstrd_funding_guard_log: "{{ routstrd_lane_home }}/merchant-routing-engine/logs/routstrd_funding_guard.log"
+routstrd_funding_guard_schedule: "*/5 * * * *"
+
+# RETIRED, deliberately NOT restored (see README.md §"What stays retired"):
+#   routstr-balance-collector    -> routstr_balance_cron.sh
+#   routstrd-balance-collector   -> routstrd_balance_cron.sh
+# Both were retired on 2026-09-20 with the marker
+# 'RETIRED 2026-09-20 (parked routstr / dead node-b)'. Only the funding guard is
+# re-enabled, because it is the one that keeps the (now live) wallet funded.
+routstrd_retired_cron_collectors:
+  - routstr-balance-collector
+  - routstrd-balance-collector

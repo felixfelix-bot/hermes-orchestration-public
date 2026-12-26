@@ -1,0 +1,4 @@
+---
+# 76-remote-bootstrap defaults (ADR-013).
+# The legacy manager->worker kanban.db rsync is RETIRED (git-backed kanban now).
+kanban_db_rsync_enabled: false

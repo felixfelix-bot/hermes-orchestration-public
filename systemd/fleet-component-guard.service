@@ -1,0 +1,12 @@
+[Unit]
+Description=Hermes component health + repair guard (Phase S)
+Documentation=file://%h/hermes-orchestration/docs/PLAN-hotfix-to-iac-and-dispatch.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=%h
+Environment=PATH=%h/.hermes/hermes-agent/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Publish component health into fleet_health.json, then repair what is broken.
+ExecStart=/bin/bash -lc '%h/.hermes/scripts/fleet_component_health.py --merge >/dev/null 2>&1; %h/.hermes/scripts/fleet_component_guard.py --apply'

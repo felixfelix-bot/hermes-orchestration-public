@@ -1,0 +1,82 @@
+---
+# 88-net-priority — renderer-aware wired-uplink / stray-NIC policy.
+- name: Deploy net_priority scripts (nm + netplan)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ scripts_dir }}/{{ item }}"
+    mode: "0755"
+  loop: [net_priority.py, net_priority_netplan.py]
+  when: net_priority_enabled | bool
+
+- name: Render net_priority config (primary/secondary MACs)
+  ansible.builtin.template:
+    src: net_priority.json.j2
+    dest: "{{ bot_dir }}/net_priority.json"
+    mode: "0644"
+  when: net_priority_enabled | bool
+
+- name: Detect NetworkManager (nmcli)
+  ansible.builtin.command: which nmcli
+  register: _np_nmcli
+  changed_when: false
+  failed_when: false
+  when: net_priority_enabled | bool
+
+# ── NetworkManager hosts ─────────────────────────────────────────────────────
+- name: Apply net_priority (NetworkManager)
+  ansible.builtin.command: "{{ scripts_dir }}/net_priority.py --config {{ bot_dir }}/net_priority.json --apply"
+  become: true
+  changed_when: true
+  when:
+    - net_priority_enabled | bool
+    - net_priority_apply | bool
+    - (_np_nmcli.rc | default(1)) == 0
+
+# ── systemd-networkd hosts (netplan) ─────────────────────────────────────────
+- name: Render netplan net-priority fragment (networkd)
+  ansible.builtin.command: >-
+    {{ scripts_dir }}/net_priority_netplan.py --config {{ bot_dir }}/net_priority.json
+    --write /etc/netplan/60-net-priority.yaml
+  become: true
+  register: _np_netplan_render
+  changed_when: false
+  when:
+    - net_priority_enabled | bool
+    - (_np_nmcli.rc | default(1)) != 0
+
+- name: Validate + apply netplan (networkd)
+  ansible.builtin.shell: |
+    set -e
+    chmod 600 /etc/netplan/60-net-priority.yaml
+    netplan generate
+    netplan apply
+  become: true
+  changed_when: true
+  when:
+    - net_priority_enabled | bool
+    - net_priority_apply | bool
+    - (_np_nmcli.rc | default(1)) != 0
+
+# ── Multi-homed ARP-flux guard (both renderers) ──────────────────────────────
+- name: Persist ARP-flux sysctls (multi-homed hosts)
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/99-net-priority-arp.conf
+    mode: "0644"
+    content: |
+      # Managed by 88-net-priority: multiple NICs on one L2 -> prevent ARP flux
+      # (a host answering ARP for an address on the wrong interface).
+      net.ipv4.conf.all.arp_ignore = 1
+      net.ipv4.conf.all.arp_announce = 2
+      net.ipv4.conf.all.arp_filter = 1
+  become: true
+  when:
+    - net_priority_enabled | bool
+    - net_priority_arp_tuning | bool
+
+- name: Apply ARP-flux sysctls now
+  ansible.builtin.command: sysctl --system
+  become: true
+  changed_when: false
+  when:
+    - net_priority_enabled | bool
+    - net_priority_arp_tuning | bool

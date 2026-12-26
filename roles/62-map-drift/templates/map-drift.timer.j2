@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily fleet map drift scan
+
+[Timer]
+OnCalendar={{ map_drift_schedule }}
+Persistent=true
+AccuracySec=10min
+
+[Install]
+WantedBy=timers.target

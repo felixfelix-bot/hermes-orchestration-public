@@ -1,0 +1,84 @@
+---
+# 53-buzz-relay — deploy a federated strfry/NIP-29 relay (ADR-015).
+# Runs on the `relays` group (the two VPS). Idempotent; resource-light.
+
+- name: Assert a Debian-family host
+  assert:
+    that: ansible_os_family == "Debian"
+  when: ansible_os_family is defined
+
+- name: Install prerequisites
+  apt:
+    name: [curl, ca-certificates, jq]
+    state: present
+    update_cache: true
+  become: true
+
+- name: Create the strfry data dir
+  file: { path: "{{ relay_data_dir }}", state: directory, mode: "0750" }
+  become: true
+
+- name: Download the strfry release
+  get_url:
+    url: "https://github.com/hoytech/strfry/releases/download/{{ relay_version }}/strfry-linux-amd64"
+    dest: /usr/local/bin/strfry
+    mode: "0755"
+  become: true
+
+- name: Write the strfry config
+  template:
+    src: strfry.conf.j2
+    dest: "{{ relay_conf }}"
+    mode: "0644"
+  become: true
+  notify: restart strfry
+
+- name: Install the strfry systemd unit
+  copy:
+    dest: /etc/systemd/system/strfry.service
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=strfry Nostr relay (NIP-29 groups)
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      ExecStart=/usr/local/bin/strfry --config={{ relay_conf }} relay
+      Restart=on-failure
+      RestartSec=3
+      User=root
+      LimitNOFILE=65536
+
+      [Install]
+      WantedBy=multi-user.target
+  become: true
+  notify: restart strfry
+
+- name: Enable + start strfry
+  systemd: { name: strfry, enabled: true, state: started, daemon_reload: true }
+  become: true
+
+- name: Open the relay port on the mesh (public exposure via public_ports)
+  ufw:
+    rule: allow
+    port: "{{ relay_port }}"
+    proto: tcp
+  become: true
+  failed_when: false
+
+- name: Relay status
+  uri:
+    url: "http://127.0.0.1:{{ relay_port }}/"
+    method: GET
+    status_code: [200, 400, 426]
+  register: relay_health
+  retries: 5
+  delay: 2
+  until: relay_health.status is defined
+  failed_when: false
+  when: false   # strfry has no HTTP health route; kept inert for future probes
+
+- name: Relay report
+  debug:
+    msg: "53-buzz-relay: strfry {{ relay_version }} on {{ relay_bind }}:{{ relay_port }} (groups={{ relay_enable_groups }})"

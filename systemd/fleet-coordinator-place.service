@@ -1,0 +1,17 @@
+[Unit]
+Description=Fleet coordinator placement (lease ready cards to idle nodes)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Detached workers live in a new session; stopping the timer must not kill them.
+KillMode=process
+TimeoutStartSec=300
+ExecStart=%h/.hermes/scripts/coordinator_place.py --once
+Environment=HOME=%h
+Environment=PATH=%h/.hermes/hermes-agent/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Nice=10
+CPUWeight=20
+MemoryMax=512M
+CPUQuota=40%

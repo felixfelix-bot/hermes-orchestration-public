@@ -1,0 +1,363 @@
+---
+# 84-router-lan-client tasks (fleet P1, t_d219612e). See defaults for the design.
+# ORDER MATTERS: the key strip (step 5) must run BEFORE the share token is
+# written (step 6) — GLM_API_KEY is in the strip list, so a token written
+# first would be deleted by the strip.
+- name: Assert required client vars
+  ansible.builtin.assert:
+    that:
+      - router_lan_client_router_ssh | length > 0
+      - router_lan_client_router_fips | length > 0
+    fail_msg: >-
+      router_lan_client_enabled=true needs router_lan_client_router_ssh (LAN) and
+      router_lan_client_router_fips (mesh fallback). The NetBird variable is
+      deprecated: the fleet has no NetBird transport, so a fallback written as an
+      overlay address cannot answer.
+  when: router_lan_client_enabled | bool
+
+# ── 0. Scope: every config.yaml + .env this node can route with ─────────────
+# Discovered REMOTELY (find runs on the target). A control-node fileglob would
+# have resolved against the controller and silently skipped the profiles.
+- name: Discover client config + env files (home and every profile)
+  ansible.builtin.find:
+    paths:
+      - "{{ hermes_home }}"
+      - "{{ hermes_home }}/profiles"
+    patterns: ["config.yaml", ".env"]
+    recurse: true
+    depth: 2
+    file_type: file
+    # .env files are dotfiles: find skips hidden entries unless asked. Without
+    # this the discovery returns 0 env files and the strip/token steps no-op
+    # silently (observed in the 2026-10-11 check run).
+    hidden: yes
+  register: _client_files
+  when: router_lan_client_enabled | bool
+
+- name: Fix the discovered file lists
+  ansible.builtin.set_fact:
+    _client_config_files: >-
+      {{ _client_files.files | map(attribute='path')
+         | select('search', '^' ~ (hermes_home | regex_escape)
+                   ~ '/(profiles/[^/]+/)?config\.yaml$') | list }}
+    # Every config.yaml has a sibling .env; three profiles carry none today and
+    # would therefore have NO credential to present to the share front (the
+    # loopback-trusted proxy used to serve them for free). Union the profiles
+    # into the env list so the token step creates what is missing.
+    _client_env_files: >-
+      {{ (_client_files.files | map(attribute='path')
+          | select('search', '^' ~ (hermes_home | regex_escape)
+                    ~ '/(profiles/[^/]+/)?\.env$') | list)
+         | union(_client_files.files | map(attribute='path')
+                 | select('search', '^' ~ (hermes_home | regex_escape)
+                           ~ '/(profiles/[^/]+/)?config\.yaml$')
+                 | map('dirname') | map('regex_replace', '$', '/.env') | list) }}
+  when: router_lan_client_enabled | bool
+
+# ── 1. Pull the share token from CW (never in git, never in task output) ────
+# LAN (mDNS) first, then the NetBird overlay: mDNS has a stale window after a
+# DHCP/subnet move and that alone used to abort the whole client converge.
+# The overlay value must be IPv4 (198.51.100.101.9) — node-b's wt0 carries no IPv6,
+# so the ULA form could never dial (both observed live 2026-10-08).
+- name: Fetch the LAN share token from the router host (LAN, then FIPS)
+  ansible.builtin.shell: |
+    set -u
+    # The key path is relative to the TARGET home, not the controller's.
+    # `| expanduser` resolves on the controller, giving /home/fleet/.ssh/...
+    # which does not exist on node-b (home /home/fleet): ssh returned 255 for
+    # every host and the converge died with a censored no_log failure that read
+    # like a network fault. Same class as role 83's lookup('pipe') assert.
+    KEY="{{ router_lan_client_ssh_key }}"
+    for h in {{ router_lan_client_router_ssh }} {{ router_lan_client_router_fips }}; do
+      t=$(ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new \
+            -i "$KEY" "$h" \
+            cat {{ router_share_token_remote }} 2>/dev/null) || true
+      if [ -n "$t" ]; then printf '%s' "$t"; exit 0; fi
+    done
+    echo "no router host answered with a share token" >&2
+    exit 1
+  register: _share_token
+  changed_when: false
+  no_log: true
+  when: >-
+    router_lan_client_enabled | bool
+    and not ansible_check_mode
+
+- name: Assert the token looks sane
+  ansible.builtin.assert:
+    that: _share_token.stdout | trim | length >= 16
+    fail_msg: >-
+      Router share token missing/too short on CW — deploy the server side
+      (playbook-router-lan-share.yml) first.
+  when: >-
+    router_lan_client_enabled | bool
+    and not ansible_check_mode
+  no_log: true
+
+# ── 2. Tunnel: local 127.0.0.1:9099 -> CW:9098 (LAN primary, NetBird fallback)
+- name: Install the updated cw-router-tunnel script
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/cw-router-tunnel.sh"
+    dest: "{{ hermes_home }}/scripts/cw-router-tunnel.sh"
+    mode: "0755"
+  when: router_lan_client_enabled | bool
+
+- name: Seed the tunnel env (real NetBird fallback)
+  ansible.builtin.copy:
+    dest: "{{ hermes_home }}/scripts/cw-router-tunnel.env"
+    mode: "0600"
+    content: |
+      CW_ROUTER_SSH_KEY={{ router_lan_client_ssh_key }}
+      CW_ROUTER_LAN={{ router_lan_client_router_ssh.split('@')[1] | default('node-a.local') }}
+      CW_ROUTER_FIPS={{ router_lan_client_router_fips.split('@')[1] | default('node-a.fips') }}
+      CW_ROUTER_USER={{ router_lan_client_router_ssh.split('@')[0] | default('fleet') }}
+      CW_ROUTER_REMOTE_PORT={{ router_lan_client_remote_port }}
+  when: router_lan_client_enabled | bool
+
+- name: Install the tunnel systemd unit (with env file)
+  ansible.builtin.copy:
+    dest: "{{ home_dir }}/.config/systemd/user/cw-router-tunnel.service"
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Forward local :9099 to CW token-authed router share (LAN primary, NetBird fallback)
+      After=network-online.target
+      Wants=network-online.target
+      StartLimitIntervalSec=0
+
+      [Service]
+      Type=simple
+      EnvironmentFile=-{{ hermes_home }}/scripts/cw-router-tunnel.env
+      ExecStart=%h/.hermes/scripts/cw-router-tunnel.sh
+      Restart=always
+      RestartSec=5
+      StandardOutput=journal
+      StandardError=journal
+
+      [Install]
+      WantedBy=default.target
+  when: router_lan_client_enabled | bool
+
+- name: Reload user systemd + restart the tunnel
+  ansible.builtin.shell: |
+    systemctl --user daemon-reload
+    systemctl --user enable --now cw-router-tunnel.service
+    systemctl --user restart cw-router-tunnel.service
+  args: { executable: /bin/bash }
+  changed_when: false
+  when: router_lan_client_enabled | bool
+
+# ── 2b. NetBird overlay MTU: make the fallback path actually usable ─────────
+# MEASURED on node-b (t_d219612e): the overlay underlay path tops out around
+# 1030 bytes (`ping -M do` OK at 1000, FAIL at 1100 with the default MTU 1280).
+# At 1280 WireGuard sends packets the underlay silently drops, so every SSH
+# packet >~1028 vanishes: the fallback dial does connect and then dies with
+# "Connection closed by 198.51.100.101.9 port 22" / "Timeout before authentication".
+# That is why the pre-P1 fallback could never save a subnet move even once the
+# address was correct. Clamp the interface AND the NetBird profile (the profile
+# is what re-applies on reconnect). 0 = leave the host alone.
+- name: NetBird overlay MTU (clamp the fallback path to what the underlay carries)
+  # Only meaningful while an overlay still exists. With the fallback moved to
+  # FIPS there is no wt0 to clamp; the guard keeps an operator who sets a
+  # non-zero MTU from failing on a host with no NetBird installed.
+  when:
+    - router_lan_client_enabled | bool
+    - (router_lan_client_netbird_mtu | int) > 0
+    - router_lan_client_router_netbird | length > 0
+  block:
+    - name: Read the live NetBird interface MTU
+      ansible.builtin.command: ip -o link show {{ router_lan_client_netbird_iface }}
+      register: _nb_link
+      changed_when: false
+      failed_when: false
+
+    - name: Clamp + persist the overlay MTU (only when it is actually too big)
+      when: (" mtu " ~ (router_lan_client_netbird_mtu | int) ~ " ") not in (_nb_link.stdout | default(''))
+      block:
+        - name: Set the live overlay interface MTU
+          ansible.builtin.command: >-
+            ip link set dev {{ router_lan_client_netbird_iface }}
+            mtu {{ router_lan_client_netbird_mtu | int }}
+          become: true
+          changed_when: true
+
+        # `netbird up --mtu N` no-ops with "Already connected", so the value has
+        # to go into the profile file directly. Written by python (json stdlib)
+        # to keep the key order/perms of the NetBird-owned 0600 root file.
+        - name: Persist the overlay MTU in the NetBird profile
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -c
+              - |
+                import json, sys
+                path = "/var/lib/netbird/default.json"
+                with open(path) as fh:
+                    cfg = json.load(fh)
+                cfg["MTU"] = int(sys.argv[1])
+                with open(path, "w") as fh:
+                    json.dump(cfg, fh, indent=2)
+              - "{{ router_lan_client_netbird_mtu | int }}"
+          become: true
+          changed_when: true
+
+# ── 3. Repoint model.base_url at the local tunnel endpoint ──────────────────
+# Every profile, not just the manager: a profile left on `localhost:9099`
+# resolves to ::1 first on this stack and the tunnel only binds 127.0.0.1.
+- name: Repoint model.base_url to the local tunnel (127.0.0.1, IPv6-safe)
+  ansible.builtin.replace:
+    path: "{{ item }}"
+    regexp: 'base_url:\s*http://(localhost|127\.0\.0\.1):9099'
+    replace: 'base_url: http://127.0.0.1:9099'
+  loop: "{{ _client_config_files | default([]) }}"
+  when: router_lan_client_enabled | bool
+  failed_when: false
+
+# ── 4. Disarm the passive failover machinery (double-spend guard) ───────────
+- name: Disarm router-failover-watch (a local proxy would double-spend)
+  ansible.builtin.lineinfile:
+    # Use hermes_home, not bot_dir: bot_dir falls back to
+    # {{ lookup('env','HOME') }} in [all:vars], which is the CONTROLLER's home.
+    # On node-b (controller /home/fleet, target /home/fleet) that made this
+    # task try to create /home/fleet/.hermes/bot on the target and fail with
+    # EACCES. hermes_home is set per-host, so it cannot drift from the target.
+    path: "{{ hermes_home }}/bot/router_failover.env"
+    regexp: '^FLEET_ROUTER_FAILOVER_ENABLE='
+    line: 'FLEET_ROUTER_FAILOVER_ENABLE=0'
+    create: yes
+    mode: "0644"
+  when: router_lan_client_enabled | bool and router_lan_client_disarm_failover | bool
+
+- name: Stop + disable the failover watcher unit (no swap to a local proxy)
+  ansible.builtin.shell: >-
+    systemctl --user disable --now router-failover-watch.service 2>/dev/null; true
+  args: { executable: /bin/bash }
+  changed_when: false
+  failed_when: false
+  when: router_lan_client_enabled | bool and router_lan_client_disarm_failover | bool
+
+# The */5 proxy-watchdog reads this file: `mode=local` (the value a re-armed
+# watcher leaves behind) makes it try to start a LOCAL proxy in any tunnel gap.
+# Pin it to `tunnel` so the watchdog keeps declining — this node is a client of
+# the router share, never a router. See roles/29-live-router proxy_watchdog.sh
+# (F4.1) for the parse contract.
+- name: Pin the failover state to tunnel (proxy-watchdog must not manage :9099)
+  ansible.builtin.copy:
+    dest: "{{ hermes_home }}/bot/router_failover_state.json"
+    mode: "0644"
+    content: |
+      {"mode": "tunnel", "fail_run": 0, "ok_run": 0, "action": "lan-share-client"}
+  when: router_lan_client_enabled | bool and router_lan_client_disarm_failover | bool
+  failed_when: false
+
+- name: Stop + disable any locally-running zai-proxy (duplicate-key spend)
+  ansible.builtin.shell: >-
+    systemctl --user stop zai-proxy.service 2>/dev/null;
+    systemctl --user disable zai-proxy.service 2>/dev/null; true
+  args: { executable: /bin/bash }
+  changed_when: false
+  failed_when: false
+  when: router_lan_client_enabled | bool and router_lan_client_disarm_failover | bool
+
+# ── 5. Strip upstream provider keys (single quota authority) ────────────────
+- name: Back up env files before key strip
+  ansible.builtin.command: >-
+    cp {{ item }} {{ item }}.pre-lan-share-{{ lookup('pipe', 'date +%Y%m%d-%H%M%S') }}
+  loop: "{{ _client_env_files | default([]) }}"
+  when: router_lan_client_enabled | bool
+  changed_when: false
+  failed_when: false
+
+- name: Strip upstream provider keys from client envs
+  ansible.builtin.shell: >-
+    sed -i -E '/^({{ router_lan_client_key_prefixes | join('|') }})=/d' {{ item }}
+  loop: "{{ _client_env_files | default([]) }}"
+  when: router_lan_client_enabled | bool
+  changed_when: false
+  failed_when: false
+
+# ── 6. Write the share token (AFTER the strip — see order note at top) ──────
+# Home env AND every profile env: the share front authenticates every request,
+# so a profile with no credential would 401 where the loopback-trusted proxy
+# used to serve it for free.
+- name: Set GLM_API_KEY (share token) in every client env
+  ansible.builtin.lineinfile:
+    path: "{{ item }}"
+    regexp: '^GLM_API_KEY='
+    line: "GLM_API_KEY={{ _share_token.stdout | default('') | trim }}"
+    create: yes
+    mode: "0600"
+  loop: "{{ _client_env_files | default([]) }}"
+  no_log: true
+  when: >-
+    router_lan_client_enabled | bool
+    and not ansible_check_mode
+
+- name: Set GLM_BASE_URL (local tunnel endpoint) in every client env
+  ansible.builtin.lineinfile:
+    path: "{{ item }}"
+    regexp: '^GLM_BASE_URL='
+    line: 'GLM_BASE_URL=http://127.0.0.1:9099'
+    create: yes
+    mode: "0600"
+  loop: "{{ _client_env_files | default([]) }}"
+  when: >-
+    router_lan_client_enabled | bool
+    and not ansible_check_mode
+
+# ── 7. Verify: end-to-end through the tunnel with the share token ───────────
+- name: Wait for the tunnel to come up
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 9099
+    timeout: 20
+  when: router_lan_client_enabled | bool
+
+- name: Live probe — health through the tunnel
+  ansible.builtin.command: curl -sf -m 8 -o /dev/null -w %{http_code} http://127.0.0.1:9099/health
+  register: _client_health
+  changed_when: false
+  retries: 4
+  delay: 3
+  until: _client_health.stdout == '200'
+  when: >-
+    router_lan_client_enabled | bool
+    and not ansible_check_mode
+
+- name: Live probe — unauthenticated chat must 401 through the tunnel
+  ansible.builtin.command: >-
+    curl -s -m 8 -o /dev/null -w %{http_code}
+    -X POST http://127.0.0.1:9099/v1/chat/completions
+    -H 'Content-Type: application/json' -d '{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}'
+  register: _client_authz
+  changed_when: false
+  when: >-
+    router_lan_client_enabled | bool
+    and not ansible_check_mode
+  failed_when: _client_authz.stdout != '401'
+
+- name: Live probe — authed health of the real router (token accepted)
+  ansible.builtin.command: >-
+    curl -sf -m 10 -o /dev/null -w %{http_code}
+    -H 'Authorization: Bearer {{ _share_token.stdout | trim }}'
+    http://127.0.0.1:9099/quota
+  register: _client_quota
+  changed_when: false
+  no_log: true
+  retries: 3
+  delay: 3
+  until: _client_quota.stdout == '200'
+  when: >-
+    router_lan_client_enabled | bool
+    and not ansible_check_mode
+
+- name: Client repointed + locked down
+  ansible.builtin.debug:
+    msg: >-
+      tunnel-health={{ _client_health.stdout | default('n/a') }},
+      unauth={{ _client_authz.stdout | default('n/a') }} (expect 401),
+      quota-with-token={{ _client_quota.stdout | default('n/a') }},
+      configs={{ _client_config_files | default([]) | length }},
+      envs={{ _client_env_files | default([]) | length }},
+      failover disarmed + state pinned tunnel, upstream keys stripped
+  when: router_lan_client_enabled | bool

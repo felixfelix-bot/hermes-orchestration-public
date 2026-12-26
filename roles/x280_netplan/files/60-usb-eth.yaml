@@ -1,0 +1,56 @@
+# Managed by roles/node-f_netplan. Match adapters by MAC so USB re-enumeration
+# does not change the uplink name.
+#
+# 2026-11-04: the USB Ethernet must WIN the shared 192.0.2.2.0/24. If Wi-Fi
+# (metric 600) wins, inbound management replies to 192.0.2.2.201 leave via
+# wlp59s0 with source 192.0.2.2.5 and the TCP session dies (asymmetric).
+# The FIPS peer 192.0.2.2.4 exists only on the Wi-Fi L2, so node-f-route.service
+# pins that single /32 to wlp59s0 and node-f-net-watchdog re-heals it after a
+# flap. 192.0.2.50.1/32 keeps the MT6000 management address on the wired
+# gateway.
+#
+# 2026-12-05: the wired USB adapters are management-only. They must never
+# install a DHCP default route or DHCP DNS: 192.0.2.2.1 on this L2 is a TollGate
+# test router, and 192.0.2.63.1 is the bench link. If either supplies DNS or a
+# default, provider hostnames fail and the lab router blackholes internet.
+# The connected route and the static 192.0.2.50.1/32 stay.
+#
+# Do not reorder these metrics: Ethernet must stay below Wi-Fi.
+network:
+  version: 2
+  ethernets:
+    fleet-uplink:
+      match:
+        macaddress: "6c:6e:07:50:cd:79"
+      dhcp4: true
+      dhcp-identifier: mac
+      dhcp4-overrides:
+        route-metric: 100
+        use-routes: false
+        use-dns: false
+    fleet-uplink-alt:
+      match:
+        macaddress: "6c:6e:07:50:c3:3b"
+      dhcp4: true
+      dhcp-identifier: mac
+      dhcp4-overrides:
+        route-metric: 110
+        use-routes: false
+        use-dns: false
+      routes:
+        - to: 192.0.2.50.1/32
+          via: 192.0.2.2.1
+    lab-uplink:
+      match:
+        macaddress: "9c:69:d3:ca:3c:fe"
+      dhcp4: true
+      dhcp-identifier: mac
+      dhcp4-overrides:
+        use-routes: false
+        use-dns: false
+      optional: true
+    redundant-same-switch:
+      match:
+        macaddress: "00:e0:4c:36:04:3e"
+      dhcp4: false
+      optional: true

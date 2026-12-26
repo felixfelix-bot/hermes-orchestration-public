@@ -1,0 +1,12 @@
+[Unit]
+Description=Weekly worktree orphan audit (report only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/hermes-orchestration/scripts/fleet/worktree_orphan_audit.py --json
+Environment=HOME=%h
+WorkingDirectory=%h/hermes-orchestration
+StandardOutput=journal
+StandardError=journal

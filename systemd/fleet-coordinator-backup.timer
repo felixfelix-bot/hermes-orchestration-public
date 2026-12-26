@@ -1,0 +1,10 @@
+[Unit]
+Description=Coordinator DB snapshot every 5m
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=300
+AccuracySec=15
+RandomizedDelaySec=15
+Persistent=true
+[Install]
+WantedBy=timers.target

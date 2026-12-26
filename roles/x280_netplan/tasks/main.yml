@@ -1,0 +1,100 @@
+---
+# Install the MAC-matched USB netplan and persist the node-g /32 route.
+# NEVER run a blanket netplan apply: it reconfigures wlp59s0 and can cut the
+# only management/Signal path (observed 2026-11-02).
+- name: Install the node-f fleet uplink netplan
+  ansible.builtin.copy:
+    src: 60-usb-eth.yaml
+    dest: "{{ node-f_fleet_netplan }}"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  register: node-f_fleet_netplan
+
+- name: Install the node-f lab no-default netplan
+  ansible.builtin.copy:
+    src: 65-no-default-on-usb-lab.yaml
+    dest: "{{ node-f_lab_netplan }}"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  register: node-f_lab_netplan
+
+- name: Validate the netplan (generate only, no apply)
+  ansible.builtin.command: netplan generate
+  become: true
+  when: node-f_fleet_netplan.changed or node-f_lab_netplan.changed
+
+- name: Install the node-f /32 route unit
+  ansible.builtin.copy:
+    src: node-f-route.service
+    dest: "{{ node-f_route_unit }}"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+
+- name: Enable and start the node-f /32 route unit
+  ansible.builtin.systemd:
+    name: node-f-route.service
+    enabled: true
+    state: started
+    daemon_reload: true
+  become: true
+
+- name: Ensure the node-g /32 link route immediately
+  ansible.builtin.command: /usr/sbin/ip route replace 192.0.2.2.4/32 dev wlp59s0 scope link metric 50
+  become: true
+  changed_when: false
+
+- name: Show the current route
+  ansible.builtin.command: /usr/sbin/ip route show 192.0.2.2.4/32
+  register: node-f_route
+  changed_when: false
+
+- name: Print the current route
+  ansible.builtin.debug:
+    var: node-f_route.stdout
+
+# ── node-f network watchdog (2026-12-14 IaC reconciliation) ────────────────────
+# The script was live-only until now. Its 2026-11-04 §3 checked for a default
+# route on the management NIC, but 60-usb-eth.yaml sets use-routes=false, so the
+# check was permanently true and forced a DHCP reconfigure every 60 s. The
+# committed copy checks for a link with no IPv4 address instead.
+
+- name: Install the node-f network watchdog script
+  ansible.builtin.copy:
+    src: node-f-net-watchdog.sh
+    dest: "{{ node-f_net_watchdog_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+
+- name: Install the node-f network watchdog units
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - node-f-net-watchdog.service
+    - node-f-net-watchdog.timer
+  become: true
+  register: node-f_net_watchdog_units
+
+- name: Reload systemd for the node-f network watchdog
+  ansible.builtin.systemd:
+    daemon_reload: true
+  become: true
+  when: node-f_net_watchdog_units.changed
+
+- name: Enable and start the node-f network watchdog timer
+  ansible.builtin.systemd:
+    name: node-f-net-watchdog.timer
+    enabled: true
+    state: started
+  become: true

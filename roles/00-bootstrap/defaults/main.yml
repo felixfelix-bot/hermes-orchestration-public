@@ -1,0 +1,10 @@
+---
+# 00-bootstrap defaults.
+#
+# gateway_enabled — per-node switch for THIS node's Hermes gateway + its operator
+# "voices" (buzz-responder, decisions-responder). Exactly one node should own the
+# gateway/voice role in practice (node-f); a proxy/leader node (node-a) is set
+# false so it serves the shared LLM proxy without a second gateway or responder
+# (D-129 one voice). The unit + drop-ins are still installed; only enablement and
+# running state are gated, so a node can be flipped back with one inventory flag.
+gateway_enabled: true

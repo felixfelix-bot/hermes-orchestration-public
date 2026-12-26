@@ -1,0 +1,10 @@
+---
+# 68-laptop-power — keep a fleet laptop awake with the lid closed (Phase R).
+#
+# Guarded by `fleet_laptop` (per-node DATA, ADR-012): only laptops act; every
+# other node evaluates the role and no-ops. Set `fleet_laptop=true` on the host's
+# inventory.ini line (and `"laptop": true` in state/fleet/nodes.json).
+laptop_power_enabled: "{{ fleet_laptop | default(false) }}"
+# Lid handling: 'ignore' => never suspend on lid close (see systemd-logind(8)).
+# Applied on battery, external power, and when docked.
+laptop_lid_action: ignore

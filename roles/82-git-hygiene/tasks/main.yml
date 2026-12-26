@@ -1,0 +1,60 @@
+---
+# 82-git-hygiene — deploy git/worktree hygiene tooling fleet-wide (L8 follow-up).
+#
+# Why a role: the 2026-10-05 consolidation left the reaper/land-and-reap/
+# branch-retention scripts on the controller only (hand-installed cron). This
+# role makes them reproducible: every node that runs the live-router converge
+# gets the scripts and the two retention crons. On a node without a
+# ~/hermes-orchestration checkout the reaper is a no-op (it skips missing repos),
+# so `hosts: fleet` is safe.
+#
+# No handler here: nothing in this role restarts zai-proxy.
+
+- name: Ensure git-hygiene script dirs exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop: "{{ git_hygiene_dirs }}"
+  loop_control: { label: "{{ item }}" }
+  when: git_hygiene_enabled | bool
+
+- name: Install git-hygiene scripts (fleet + cron script dirs)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item[0] }}"
+    dest: "{{ item[1] }}/{{ item[0] }}"
+    mode: "0755"
+  loop: "{{ git_hygiene_scripts | product(git_hygiene_dirs) | list }}"
+  loop_control: { label: "{{ item[0] }} -> {{ item[1] }}" }
+  when: git_hygiene_enabled | bool
+
+# Reap merged worktrees daily (never touches unmerged work; see the script).
+- name: Register worktree-reaper cron (daily, idempotent)
+  ansible.builtin.script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name worktree-reaper
+    --script worktree-reaper.sh --schedule '30 4 * * *' --deliver local
+    --jitter 10 --create-if-missing --hermes-bin {{ hermes_bin }}
+    --hermes-home {{ cron_hermes_home }}
+  register: git_hygiene_wr
+  changed_when: "'created' in (git_hygiene_wr.stdout | default(''))"
+  failed_when: false
+  when: git_hygiene_enabled | bool
+
+# Cap repo_drift_check's backup/<host>/dirty-* branches daily.
+- name: Register branch-retention cron (daily, idempotent)
+  ansible.builtin.script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name branch-retention
+    --script branch-retention.sh --schedule '45 4 * * *' --deliver local
+    --jitter 10 --create-if-missing --hermes-bin {{ hermes_bin }}
+    --hermes-home {{ cron_hermes_home }}
+  register: git_hygiene_br
+  changed_when: "'created' in (git_hygiene_br.stdout | default(''))"
+  failed_when: false
+  when: git_hygiene_enabled | bool
+
+- name: Git-hygiene status
+  ansible.builtin.debug:
+    msg:
+      - "worktree-reaper: {{ git_hygiene_wr.stdout | default('skipped') }}"
+      - "branch-retention: {{ git_hygiene_br.stdout | default('skipped') }}"
+  when: git_hygiene_enabled | bool

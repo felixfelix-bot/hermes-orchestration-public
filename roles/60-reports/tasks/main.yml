@@ -1,0 +1,8 @@
+---
+# Role: 60-reports
+# Placeholder — report generation role not yet implemented.
+# TODO: Implement scheduled report generation (weekly summaries, metrics plots).
+- name: Reports role placeholder
+  ansible.builtin.debug:
+    msg: "60-reports role: not yet implemented (placeholder)"
+  changed_when: false

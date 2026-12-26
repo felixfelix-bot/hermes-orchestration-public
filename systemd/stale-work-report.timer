@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the stale-work report daily at 06:15
+
+[Timer]
+OnCalendar=*-*-* 06:15:00
+Persistent=true
+Unit=stale-work-report.service
+
+[Install]
+WantedBy=timers.target

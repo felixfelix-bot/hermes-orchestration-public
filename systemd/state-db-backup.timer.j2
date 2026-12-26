@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Hermes manager state.db compressed backup
+
+[Timer]
+OnCalendar={{ state_db_backup_schedule }}
+Persistent=true
+AccuracySec=15min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,21 @@
+---
+# 18-fleet-balance defaults — D-129 renders each node's peer list from inventory.
+fleet_manage_fleet_json: false
+fleet_caps_json: |
+  {"stale_after_s":120,"max_load_per_cpu":0.8,"min_mem_available_mb":1536,"min_disk_free_gb":15,"max_workers":{"node-a":1,"node-b":2,"node-f":4,"node-e":2,"node-g":2,"node-c":1,"node-d":2},"static_cap":3,"root_offload_max":0}
+# Phase U4 — root resource policy: the root reserves headroom for LLM traffic.
+# `root_offload_max` = dispatched-worker cap on the root when >=2 fresh peers
+# exist (else a lone root keeps 1). `task_cpu_weight` de-weights offload workers
+# relative to the serving set (root_serving_cpu_weight=1000 in role 17).
+root_offload_max: 0
+task_cpu_weight: 50
+# Phase V6.2 — per-node disk policy (reserve set from measured data via
+# disk_meter --suggest). prefer_classes empty = keep the role-based default.
+fleet_disk_reserve_gb: 10
+fleet_disk_prefer: ""
+# Phase W2.6b — services whose work must outrank dispatched workers on this node
+# (e.g. build/relay VPSes). Empty = none. Installed as *service.d drop-ins with a
+# high CPUWeight/IOWeight (workers run at 50).
+fleet_protected_services: ""
+fleet_protect_cpu_weight: 1000
+fleet_protect_io_weight: 1000

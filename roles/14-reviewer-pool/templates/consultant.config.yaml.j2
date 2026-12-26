@@ -1,0 +1,58 @@
+model:
+  default: {{ consultant_model }}
+  provider: zai
+  base_url: {{ consultant_base_url }}
+  # Spatial/figure work carries BIG artifacts (full-page SVGs, PCB renders,
+  # multi-panel figures). 1 MiB so a large figure is never truncated mid-read.
+  context_length: {{ consultant_context_length }}
+  # Generous output cap ON PURPOSE — do not lower it without re-measuring.
+  # Every live lane on this fleet is a verbose reasoner whose VISIBLE output IS
+  # its reasoning, so at the gateway default (4096) the completion ends
+  # `finish_reason=length` with no answer at all. Same rationale as
+  # templates/reviewer.config.yaml.j2; tests/test_reviewer_profile_max_tokens.py.
+  max_tokens: 20000
+toolsets:
+  # The consultant is a pinned-profile ONE-SHOT helper, not a reviewer: it gets
+  # the hermes CLI toolset (so it can read files/figures handed to it) and
+  # nothing chatty.
+  - hermes-cli
+agent:
+  # Prompt-budget floor (2026-10-07 fleet plan); vision stays ON.
+  disabled_toolsets:
+    - discord
+    - discord_admin
+    - feishu_doc
+    - feishu_drive
+    - homeassistant
+    - spotify
+    - yuanbao
+    - rl
+    - moa
+    - image_gen
+    - video
+    - video_gen
+    - tts
+    - stt
+    - x_search
+    - browser
+    - computer_use
+    - bfl
+  # Image input ENABLED. "auto" is hermes' canonical enabled mode
+  # (hermes-agent/agent/image_routing.py): images route to the model's native
+  # vision when the lane supports it, else the text fallback. The creating card
+  # said "on"; hermes' only valid modes are auto|native|text and an unknown value
+  # is coerced back to auto — pin the real value explicitly instead of relying on
+  # that coercion (and note YAML 1.1 would parse a bare `on` as boolean true).
+  image_input_mode: auto
+  environment_hint: >-
+    You are the fleet VISUAL CONSULTANT on OpenAI Astra 6 (gpt-6-astra). Your
+    value is spatial and visual reasoning: figure and plot layout, geometry, PCB
+    placement, enclosures, UI composition, diagram/schematic structure. Answer
+    with the cheapest decisive observation - measure pixels/SVG coordinates
+    instead of eyeballing - and say plainly when something is unverifiable from
+    the material provided.
+skills:
+  # Inherit the canonical fleet skills from the manager skill dir (same pattern
+  # as the reviewer pool) instead of a per-profile physical copy that drifts.
+  external_dirs:
+    - {{ consultant_skills_dir }}

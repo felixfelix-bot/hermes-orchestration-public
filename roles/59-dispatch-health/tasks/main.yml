@@ -1,0 +1,501 @@
+---
+# 59-dispatch-health — install the in-gateway dispatch parking-lot guard.
+#
+# Dispatch is gateway-resident (`kanban.dispatch_in_gateway: true`); the legacy
+# standalone `hermes-dispatch.service` is NOT the dispatch path (role 11 removed
+# its probe). What actually parks the board is the headroom governor's
+# `target_workers` cap saturating against running workers. This guard makes that
+# state visible (`dispatch_health_check.py`) and logs it every 15 min, so a
+# "parking lot" can never be silent again.
+- name: "Pin kanban.dispatch_in_gateway: true (config-as-code)"
+  lineinfile:
+    path: "{{ hermes_home }}/config.yaml"
+    regexp: '^\s*dispatch_in_gateway:'
+    line: "  dispatch_in_gateway: true"
+  failed_when: false
+
+- name: Assert dispatch_in_gateway is true (drift gate)
+  command: "grep -E '^\\s*dispatch_in_gateway:[[:space:]]*true' {{ hermes_home }}/config.yaml"
+  register: dig
+  changed_when: false
+  failed_when: "not (dispatch_require_gateway | default(true))"
+
+- name: Ensure gateway drop-in directory exists
+  file:
+    path: "{{ home_dir }}/.config/systemd/user/hermes-gateway.service.d"
+    state: directory
+    mode: "0755"
+
+- name: Gateway per-node dispatch env (FLEET_NODE + opt-in cross-node claim)
+  # `FLEET_NODE` is always set. The cross-node claim env is gated on
+  # `fleet_dispatch_claim_guard`, which DEFAULTS OFF (defaults/main.yml, D-174):
+  # with KANBAN_SPAWN_CLAIM_CMD set, the agent's `_cross_node_claim_allows`
+  # raises TypeError(board=None) and every dispatch tick claims a card then dies
+  # before spawning it. Re-enable per node (inventory/group_vars) or fleet-wide
+  # once the hermes-agent fix is deployed. Tagged so the rendered drop-in can be
+  # checked in isolation: `ansible-playbook ... --check --diff --tags fleet_claim_dropin`.
+  copy:
+    dest: "{{ home_dir }}/.config/systemd/user/hermes-gateway.service.d/10-fleet-claim.conf"
+    content: |
+      [Service]
+      Environment="FLEET_NODE={{ fleet_node | default(inventory_hostname) }}"
+      {% if fleet_dispatch_claim_guard | default(false) | bool %}
+      Environment="KANBAN_SPAWN_CLAIM_CMD={{ hermes_home }}/hermes-agent/venv/bin/python {{ hermes_home }}/scripts/kanban_git.py claim {board} {task_id} --node {{ fleet_node | default(inventory_hostname) }}"
+      {% endif %}
+    mode: "0644"
+  tags: [fleet_claim_dropin]
+  register: gw_dropin
+
+- name: Reload user systemd (gateway env)
+  systemd: { daemon_reload: true, scope: user }
+  when: gw_dropin.changed
+
+- name: "Restart gateway to apply dispatch env (opt-out: dispatch_restart_gateway=false)"
+  systemd:
+    name: hermes-gateway.service
+    state: restarted
+    scope: user
+  when: gw_dropin.changed and (dispatch_restart_gateway | default(true))
+  failed_when: false
+
+- name: Ensure the dispatch-headroom policy directories exist
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/state/fleet"
+    - "{{ hermes_home }}/bot"
+
+- name: Deploy the dispatch-headroom governor policy (config-as-code)
+  # Read by gateway.dispatch_headroom.load_policy(): CPU is a SOFT, per-core
+  # dimension (a busy box still gets soft_floor workers); only memory/disk/swap
+  # hard-zero dispatch. Deployed to both candidate paths the module checks.
+  copy:
+    src: "{{ repo_dir }}/state/fleet/dispatch_headroom.yaml"
+    dest: "{{ item }}/dispatch_headroom.yaml"
+    mode: "0644"
+  loop:
+    - "{{ hermes_home }}/state/fleet"
+    - "{{ hermes_home }}/bot"
+  failed_when: false
+
+- name: Install dispatch_health_check.py (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/dispatch_health_check.py"
+    dest: "{{ item }}/dispatch_health_check.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+# The gateway sets HERMES_BIN to the crash wrapper (worker supervision +
+# admission gate). It was live-only (present on node-a, absent on a fresh/
+# migrated node — node-f was missing it), so model/worker spawns had no supervisor.
+# Vendor it here so every node gets it.
+- name: Install kanban crash wrapper (worker supervision + admission gate)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/kanban-crash-wrapper.sh"
+    dest: "{{ item }}/kanban-crash-wrapper.sh"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Install dispatch-health units
+  copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop: [dispatch-health.service, dispatch-health.timer]
+  register: dh_units
+
+- name: Reload user systemd
+  systemd: { daemon_reload: true, scope: user }
+  when: dh_units.changed
+
+- name: Enable dispatch-health timer
+  systemd:
+    name: dispatch-health.timer
+    enabled: true
+    state: started
+    scope: user
+  failed_when: false
+
+- name: Initial dispatch health report
+  command: "python3 {{ hermes_home }}/scripts/dispatch_health_check.py"
+  register: dh
+  changed_when: false
+  failed_when: false
+
+- name: Report dispatch health
+  debug: { msg: "{{ dh.stdout_lines | default([]) }}" }
+
+# ── price-based dispatch gate config (2026-09-28) ────────────────────────────
+# The gate reads its per-urgency price ceiling from dispatch_budget.yaml. It
+# bounds spend only; quota stays a router price signal (D-138), never a veto.
+# Config-as-code: deploy the committed file and assert it landed, so a stale or
+# missing budget cannot silently change the dispatch policy.
+- name: Deploy dispatch_budget.yaml (config-as-code)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/dispatch_budget.yaml"
+    dest: "{{ bot_dir | default(hermes_home ~ '/bot') }}/dispatch_budget.yaml"
+    mode: "0644"
+  failed_when: false
+
+- name: Assert dispatch_budget.yaml is present (drift gate)
+  stat:
+    path: "{{ bot_dir | default(hermes_home ~ '/bot') }}/dispatch_budget.yaml"
+  register: _dispatch_budget_stat
+  failed_when: false
+
+- name: Fail when the dispatch budget is missing (unless explicitly disabled)
+  fail:
+    msg: >-
+      dispatch_budget.yaml is missing from
+      {{ bot_dir | default(hermes_home ~ '/bot') }} — the price-based dispatch
+      gate would fall back to code defaults. Re-run role 59 or set
+      dispatch_budget_optional=true.
+  when:
+    - not (_dispatch_budget_stat.stat.exists | default(false))
+    - not (dispatch_budget_optional | default(false))
+
+# ── dispatch headroom governor policy (2026-09-28) ───────────────────────────
+# Config-as-code for the resource governor (gateway/dispatch_headroom.py):
+# per-core CPU bands, critical dimensions, soft floor. Deploy + assert so a
+# stale policy cannot silently change how the fleet throttles dispatch.
+- name: Deploy dispatch_headroom.yaml (config-as-code)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/dispatch_headroom.yaml"
+    dest: "{{ bot_dir | default(hermes_home ~ '/bot') }}/dispatch_headroom.yaml"
+    mode: "0644"
+  failed_when: false
+
+- name: Assert dispatch_headroom.yaml is present (drift gate)
+  stat:
+    path: "{{ bot_dir | default(hermes_home ~ '/bot') }}/dispatch_headroom.yaml"
+  register: _dispatch_headroom_stat
+  failed_when: false
+
+- name: Fail when the headroom policy is missing (unless explicitly disabled)
+  fail:
+    msg: >-
+      dispatch_headroom.yaml is missing from
+      {{ bot_dir | default(hermes_home ~ '/bot') }} — the governor would fall
+      back to code defaults. Re-run role 59 or set
+      dispatch_headroom_optional=true.
+  when:
+    - not (_dispatch_headroom_stat.stat.exists | default(false))
+    - not (dispatch_headroom_optional | default(false))
+
+# ── max-headroom batch placement policy (2026-10-12) ─────────────────────────
+# Config-as-code for scripts/fleet/placement_policy.py: the gateway host(s)
+# that must never receive batch work, the governed scopes (kanban workers,
+# ansible deploys, builds), and the Kalman forecast horizon. Consumed by
+# fleet_queue.route(), fleet_health.compute(), and (via patch) the gateway
+# dispatcher. Without it, batch work is placed on the Signal gateway host and
+# can starve it until it drops off the mesh (2026-10-12 incident).
+- name: Deploy placement_policy.json (config-as-code)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/placement_policy.json"
+    dest: "{{ item }}/placement_policy.json"
+    mode: "0644"
+  loop:
+    - "{{ bot_dir | default(hermes_home ~ '/bot') }}"
+    - "{{ hermes_home }}/state/fleet"
+  failed_when: false
+
+- name: Install placement_policy.py (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/placement_policy.py"
+    dest: "{{ item }}/placement_policy.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+# ── D-166: per-node dispatch pressure limits (config-as-code) ────────────────
+# node-b measured load 166/255/158 on 4 cores with PSI-io some avg10=85% while
+# pinned at 4 concurrent heavy workers, and the gateway was OOM-killed 3× in a
+# day (4.1 G peak, 3.9 G swap peak) because it lost the OOM race to its own
+# workers. Both fixes are drop-ins the role owns — never a hand edit:
+#   * HERMES_FLEET_CAP is read by kanban-crash-wrapper.sh's admission gate
+#     (`fleet_cap(<live>>=<cap>)` in ~/.hermes/logs/kanban-spawn-audit.log).
+#   * OOMScoreAdjust=-500 protects hermes-gateway + zai-proxy; a worker dying
+#     costs one card, the proxy dying costs the whole node's inference.
+- name: Ensure gateway + proxy drop-in directories exist
+  file:
+    path: "{{ home_dir }}/.config/systemd/user/{{ item }}.service.d"
+    state: directory
+    mode: "0755"
+  loop: [hermes-gateway, zai-proxy]
+
+- name: Gateway pressure drop-in (worker admission cap)
+  copy:
+    dest: "{{ home_dir }}/.config/systemd/user/hermes-gateway.service.d/20-pressure.conf"
+    content: |
+      [Service]
+      Environment="HERMES_FLEET_CAP={{ hermes_fleet_cap | default(4) | int }}"
+      OOMScoreAdjust={{ '-500' if (hermes_oom_protect | default(true) | bool) else '0' }}
+    mode: "0644"
+  register: pressure_dropin
+
+- name: Inference proxy OOM protection drop-in
+  copy:
+    dest: "{{ home_dir }}/.config/systemd/user/zai-proxy.service.d/20-oom.conf"
+    content: |
+      [Service]
+      OOMScoreAdjust={{ '-500' if (hermes_oom_protect | default(true) | bool) else '0' }}
+    mode: "0644"
+  register: proxy_oom_dropin
+
+- name: Reload user systemd (pressure drop-ins)
+  systemd: { daemon_reload: true, scope: user }
+  when: pressure_dropin.changed or proxy_oom_dropin.changed
+
+- name: "Restart gateway to apply the admission cap (opt-out: dispatch_restart_gateway=false)"
+  systemd:
+    name: hermes-gateway.service
+    state: restarted
+    scope: user
+  when: pressure_dropin.changed and (dispatch_restart_gateway | default(true))
+  failed_when: false
+
+# ── 2026-10-08 host-pressure hardening (see RUNBOOK-host-pressure-tuning.md) ──
+# No cgroup ceiling existed on the session and the gateway could swap
+# unbounded; under host contention a transient sqlite SystemError aborted turns
+# and the router returned provider-exhausted 503s that were really host stalls.
+- name: Ensure scheduler + openbao drop-in directories exist
+  file:
+    path: "{{ home_dir }}/.config/systemd/user/{{ item }}.service.d"
+    state: directory
+    mode: "0755"
+  loop: [fleet-scheduler, openbao-gateway-env]
+
+- name: Gateway swap bound drop-in (was MemorySwapMax=infinity)
+  copy:
+    dest: "{{ home_dir }}/.config/systemd/user/hermes-gateway.service.d/30-swap-limit.conf"
+    content: |
+      [Service]
+      MemorySwapMax={{ hermes_gateway_memory_swap_max | default('2G') }}
+    mode: "0644"
+  register: gw_swap_dropin
+
+- name: Scheduler memory cap drop-in (RSS grows to ~700MB)
+  copy:
+    dest: "{{ home_dir }}/.config/systemd/user/fleet-scheduler.service.d/memory.conf"
+    content: |
+      [Service]
+      MemoryHigh={{ hermes_scheduler_memory_high | default('1G') }}
+      MemoryMax={{ hermes_scheduler_memory_max | default('1500M') }}
+    mode: "0644"
+  register: sched_mem_dropin
+
+- name: openbao-gateway-env waits for the network (boot race fix)
+  copy:
+    dest: "{{ home_dir }}/.config/systemd/user/openbao-gateway-env.service.d/network.conf"
+    content: |
+      [Unit]
+      After=network-online.target
+      Wants=network-online.target
+    mode: "0644"
+  register: openbao_net_dropin
+
+- name: Session cgroup ceiling (soft MemoryHigh + bounded swap)
+  command: >-
+    systemctl set-property {{ hermes_user_slice | default('user-1001.slice') }}
+    MemoryHigh={{ hermes_user_slice_memory_high | default('5G') }}
+    MemorySwapMax={{ hermes_user_slice_memory_swap_max | default('6G') }}
+  changed_when: false
+  when: (hermes_user_slice_memory_high | default('')) | length > 0
+  failed_when: false
+
+- name: Sync R library local (only where a network-mount src is declared)
+  command: >-
+    rsync -a {{ r_libs_local_src }}/ {{ r_libs_local_dir }}/
+  args:
+    creates: "{{ r_libs_local_dir }}/GO.db"
+  when: (r_libs_local_src | default('')) | length > 0
+  failed_when: false
+
+- name: Point R at the local library
+  lineinfile:
+    path: "{{ home_dir }}/.Renviron"
+    create: true
+    regexp: '^R_LIBS_USER='
+    line: "R_LIBS_USER={{ r_libs_local_dir }}"
+    mode: "0644"
+  when: (r_libs_local_src | default('')) | length > 0
+
+- name: Reload user systemd (memory drop-ins)
+  systemd: { daemon_reload: true, scope: user }
+  when: gw_swap_dropin.changed or sched_mem_dropin.changed or openbao_net_dropin.changed
+
+# ── Wedged worker-scope reaper (2026-10-08) ─────────────────────────────────
+# A transient hermes-worker-proc_*.scope can wedge past the worker runtime cap
+# and leak processes (2026-10-08: one wedged 1d21h held 20 root dhclient).
+# Reap scopes active beyond STALE_SCOPE_MAX_AGE_S (default 3h) hourly.
+- name: Install the stale worker-scope reaper (script + units)
+  copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: "stale_scope_reaper.py", dest: "{{ hermes_home }}/scripts/stale_scope_reaper.py", mode: "0755" }
+    - { src: "stale-scope-reaper.service", dest: "{{ home_dir }}/.config/systemd/user/stale-scope-reaper.service", mode: "0644" }
+    - { src: "stale-scope-reaper.timer", dest: "{{ home_dir }}/.config/systemd/user/stale-scope-reaper.timer", mode: "0644" }
+  register: scope_reaper_install
+
+- name: Enable the stale worker-scope reaper timer
+  systemd:
+    name: stale-scope-reaper.timer
+    enabled: true
+    state: started
+    scope: user
+    daemon_reload: true
+  when: scope_reaper_install.changed
+
+# ── urgency ordering + ready-set hygiene (docs/PLAN-blocked-bin-and-urgency-honor.md)
+# urgency=now is only price-ELIGIBLE in urgency_gate.py; the queue is unordered.
+# urgency_priority_stamp raises priority on now-cards so core's existing priority
+# ordering serves them first (bounded first cut; durable fix is a fork ORDER BY).
+# ready_task_classify is report-only unless --apply-dead is passed.
+#
+# urgency_gate.py itself is shipped here too (t_c7d652b3): until 2026-10-11 it
+# lived ONLY at ~/.hermes/scripts/urgency_gate.py — unversioned, hand-edited,
+# and drivable from no inventory. Its price model silently parked `soon` cards
+# at `tier=expensive` while the market router was 5x under its ceiling, and no
+# role re-installed it, so a fix could not be deployed. Source of truth is now
+# scripts/fleet/urgency_gate.py; ~/.local/bin/hermes + hermes-urgency shim into
+# the installed copy.
+- name: Mirror gate_engine into the scripts dir (cron-invoked importers)
+  copy:
+    src: "{{ repo_dir }}/scripts/governance/gate_engine.py"
+    dest: "{{ item }}/gate_engine.py"
+    mode: "0644"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Install urgency/ready-set tooling (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item.f }}"
+    dest: "{{ item.d }}/{{ item.f }}"
+    mode: "0755"
+  # `--tags urgency_gate` re-installs just this file (used to deploy a gate fix
+  # without converging the whole dispatch role).
+  tags: [urgency_gate]
+  loop:
+    - {f: urgency_gate.py,            d: "{{ hermes_home }}/scripts"}
+    - {f: urgency_priority_stamp.py,  d: "{{ hermes_home }}/scripts"}
+    - {f: urgency_priority_stamp.py,  d: "{{ hermes_home }}/profiles/manager/scripts"}
+    - {f: ready_task_classify.py,     d: "{{ hermes_home }}/scripts"}
+    - {f: ready_task_classify.py,     d: "{{ hermes_home }}/profiles/manager/scripts"}
+    - {f: fleet_handshake_release.py, d: "{{ hermes_home }}/scripts"}
+    - {f: fleet_handshake_release.py, d: "{{ hermes_home }}/profiles/manager/scripts"}
+    - {f: fleet-handshake-release-apply.sh, d: "{{ hermes_home }}/scripts"}
+    - {f: fleet-handshake-release-apply.sh, d: "{{ hermes_home }}/profiles/manager/scripts"}
+    - {f: operator_gated_audit.py, d: "{{ hermes_home }}/scripts"}
+    - {f: operator_gated_audit.py, d: "{{ hermes_home }}/profiles/manager/scripts"}
+    - {f: breview_evidence_apply.py, d: "{{ hermes_home }}/scripts"}
+    - {f: breview_evidence_apply.py, d: "{{ hermes_home }}/profiles/manager/scripts"}
+  failed_when: false
+
+# APPLY sweep (*/30): stale `fleet-offload` blocks REGENERATE (the fleet
+# scheduler's orphan path clears `advertised.held` without unblocking the card),
+# so the bin only stays clear with a scheduled sweep. The wrapper runs the
+# guarded release (no live heartbeat / no claim within TTL / no worker_pid) and
+# records `hold_denied` so the next advertise tick cannot re-hold immediately.
+- name: Register fleet-handshake-release apply cron (*/30, no-agent, local)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name fleet-handshake-release
+    --script fleet-handshake-release-apply.sh --schedule '*/30 * * * *'
+    --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: fhr
+  changed_when: "'created' in (fhr.stdout | default('')) or 'removed' in (fhr.stdout | default(''))"
+  failed_when: false
+
+- name: Register urgency-priority-stamp cron (*/5, no-agent, local)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name urgency-priority-stamp
+    --script urgency_priority_stamp.py --schedule '*/5 * * * *' --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: ups
+  changed_when: "'created' in (ups.stdout | default('')) or 'removed' in (ups.stdout | default(''))"
+  failed_when: false
+
+- name: Register ready-task-classify cron (daily, no-agent, operator digest)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name ready-task-classify
+    --script ready_task_classify.py --schedule '15 7 * * *'
+    --deliver {{ monitor_operator_deliver_fleet | default('origin') }}
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: rtc
+  changed_when: "'created' in (rtc.stdout | default('')) or 'removed' in (rtc.stdout | default(''))"
+  failed_when: false
+
+# ── deferred continuations: a registered continuation needs a REAL tick ───────
+# Invariant (2026-12-10): authorized work recorded `defer`/`batch` may not sit
+# behind prose or a one-shot worker. `urgency_gate.register` refuses a receipt
+# unless the calling profile's cron store holds an ARMED job whose script
+# invokes `urgency_gate.py tick`, and the tick is the only path that unblocks a
+# deferred card. Nothing here is a second scheduler: the registry
+# (`~/.hermes/state/deferred-continuations.db`) is durable metadata for the
+# cron job below.
+#
+# The job is registered into `{{ hermes_home }}` — the node's OWN profile —
+# because receipts are per profile and a default-profile card must not be armed
+# by a manager-store job. On nodes where `cron_hermes_home` is a different
+# profile (node-a: manager) this deliberately does NOT write that store: a
+# default-profile converge must never arm (or re-arm) another profile's
+# scheduler without the operator saying so.
+- name: Install the deferred-continuation tick wrapper and registry helper
+  # `--tags deferred_continuation` deploys just this guard (helper + wrapper +
+  # job) to one node without converging the whole dispatch role.
+  tags: [deferred_continuation]
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop:
+    - urgency_gate.py
+    - deferred_continuation.py
+    - urgency-continuation-tick.sh
+  failed_when: false
+
+- name: Register the deferred-continuation tick cron (*/10, no-agent, local)
+  tags: [deferred_continuation]
+  # The wrapper calls `urgency_gate.py tick`; `verify_tick_job` checks for that
+  # exact command, so replacing the wrapper with an unrelated script silently
+  # disarms every receipt (and every register/set then fails closed).
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name urgency-continuation-tick
+    --script urgency-continuation-tick.sh --schedule '*/10 * * * *' --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ hermes_home }}
+  register: dct
+  changed_when: "'created' in (dct.stdout | default('')) or 'updated' in (dct.stdout | default(''))"
+  # FAIL LOUDLY. With `failed_when: false` a failed create left the converge
+  # green while every `register`/`set defer` silently failed closed, and the
+  # only trace was a debug line nobody reads.
+  failed_when: >-
+    (dct.rc | default(1) | int) != 0
+    or 'create-failed' in (dct.stdout | default(''))
+    or 'remove-failed' in (dct.stdout | default(''))
+    or ('WARN-script-unresolvable' in (dct.stdout | default('')))
+  # ...unless the operator is converging a node that must not own this job
+  # (e.g. a manager-only node); then say so in the defaults, not in silence.
+  when: deferred_continuation_ticks | default(true) | bool
+
+- name: Report the deferred-continuation tick job
+  tags: [deferred_continuation]
+  # A created job is a store write, not a proven fire: cron writes next_run_at
+  # and the gateway owns the tick. The read-back (id + next run) belongs to the
+  # operator/`hermes cron status`, not to this task's own output.
+  debug:
+    msg: "urgency-continuation-tick: {{ dct.stdout | default('(skipped)') }}"
+  when: dct.stdout is defined

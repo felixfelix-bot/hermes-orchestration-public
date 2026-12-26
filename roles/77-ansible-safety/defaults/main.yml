@@ -1,0 +1,18 @@
+---
+# 77-ansible-safety — memory-safe Ansible defaults + OOM policy, as config-as-code.
+#
+# Codifies the two host-level stopgaps applied by hand on 2026-09-30 after
+# repeated long-play failures on the memory-tight manager (node-a, 7 GiB):
+#
+#   * a user-level ~/.ansible.cfg, so ad-hoc runs OUTSIDE the repo (which fall
+#     back to the default forks=5 and spawn five remote AnsiballZ interpreters at
+#     once) are as safe as runs from the repo; and
+#   * a systemd-oomd drop-in that acts on swap/memory pressure before the box
+#     thrashes, instead of relying on the kernel OOM killer at 90% swap.
+ansible_safety_forks: 1
+ansible_safety_user_cfg: "{{ hermes_operator_home }}/.ansible.cfg"
+
+oomd_conf_dir: /etc/systemd/oomd.conf.d
+oomd_swap_used_limit: "80%"
+oomd_memory_pressure_limit: "60%"
+oomd_memory_pressure_duration: "20s"

@@ -1,0 +1,9 @@
+---
+# 51-repo-first (Phase L / ADR-005 addendum): enforce repo-first.
+#
+# Installs the managed-file manifest, the live-vs-origin/master drift auditor,
+# and a gateway-independent systemd timer that runs it. authority=repo drift
+# fails the audit; authority=live content (skills/memories/reports/boards) is
+# never touched — this is what keeps active editing sessions safe.
+repo_first_timer_enabled: true
+branch_divergence_timer_enabled: true

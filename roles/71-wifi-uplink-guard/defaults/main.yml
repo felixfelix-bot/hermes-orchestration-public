@@ -1,0 +1,61 @@
+---
+# 71-wifi-uplink-guard — t_e7c5d5534f00
+#
+# A roaming laptop auto-joined open/OWE hotspots (TollGate-*, tg-*, freifunk
+# portals) that carry no internet, and NetworkManager never failed back to the
+# trusted private network because every profile had autoconnect-priority 0 and
+# the trusted profile was even marked autoconnect=no. Result: hermes went
+# offline and could only be recovered by hand.
+#
+# This role (a) writes an autoconnect policy so trusted networks are preferred
+# and open hotspots are a last resort, (b) installs an edge-triggered failback
+# watchdog, and (c) optionally replicates the secured profile+PSK set to the
+# other laptops from OpenBao.
+#
+# Per-host opt-in (inventory):
+#   node-a            wifi_uplink_guard_enabled=true wifi_sync_shared_profiles=true
+#   node-e/node-f/node-g      wifi_sync_shared_profiles=true
+wifi_uplink_guard_enabled: false
+wifi_sync_shared_profiles: false
+
+# SSIDs that deliver internet and should win. Globs are fnmatch patterns.
+wifi_trusted_ssids: []
+wifi_trusted_patterns:
+  - "EnterSSID-*"
+  - "fleet*"
+# SSIDs that associate but do NOT deliver internet — always a last resort.
+wifi_open_patterns:
+  - "TollGate-*"
+  - "tg-*"
+  - "tollgate-*"
+  - "berlin.freifunk.net"
+  - "BER-Portal"
+  - "FOSDEM"
+  - "_Free_Wifi_Berlin"
+  - "Geekz.open"
+wifi_trusted_priority: 100
+wifi_open_priority: -100
+
+# Watchdog.
+wifi_guard_providers:
+  - api.deepseek.com
+  - api.deepinfra.com
+wifi_guard_tls_timeout_s: 5
+wifi_guard_settle_s: 6
+wifi_guard_interval_s: 90
+wifi_guard_alert_topic: "wifi-uplink-guard"
+wifi_guard_alert_cooldown_s: 3600
+wifi_guard_alert_cmd: >-
+  python3 {{ hermes_home }}/scripts/operator_alert.py
+  --topic {{ wifi_guard_alert_topic }}
+  --cooldown {{ wifi_guard_alert_cooldown_s }} --text
+
+# User systemd dir for the timer. Falls back to /home/<ansible_user> so the role
+# is safe under gather_facts: false.
+wifi_guard_systemd_dir: >-
+  {{ home_dir | default('/home/' ~ (hermes_operator_user | default('user'))) }}/.config/systemd/user
+
+# Shared profile replication (OpenBao). Seed the KV entry once with:
+#   sudo python3 wifi_profiles_export.py | bao kv put secret/fleet/<name> <field>=@-
+wifi_shared_secret_name: "wifi-profiles"
+wifi_shared_secret_field: "profiles"

@@ -1,0 +1,219 @@
+---
+# 20-operator-responder — Buzz responder + D-129 responder election.
+# Reproducible for new nodes: an inventory [fleet] line is all that is required.
+- name: Install responder + election modules
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop:
+    - buzz_responder.py
+    - responder_election.py
+    - fleet_claim.py
+    - provision_coordination_group.py
+    - join_board_groups.py
+    - fleet_heartbeat.py
+
+- name: Ensure bot dir
+  file: { path: "{{ bot_dir }}", state: directory, mode: "0755" }
+
+# The heartbeat unit runs ~/.hermes/bot/fleet_heartbeat.py (not scripts/); keep
+# that copy current so peers learn this node's identity pubkey (D-129).
+- name: Install heartbeat to the service path
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/fleet_heartbeat.py"
+    dest: "{{ bot_dir }}/fleet_heartbeat.py"
+    mode: "0755"
+  # This IS the file the unit execs. It previously carried failed_when:false, which is how
+  # the fleet kept running 16-18 KB Oct-6/Oct-12 copies while the repo was at 68 KB: the
+  # deploy "succeeded" without ever replacing the script.
+  register: hb_script
+
+- name: Publish a heartbeat now (peers learn this node's pubkey)
+  command: "timeout 60 python3 {{ bot_dir }}/fleet_heartbeat.py --push"
+  changed_when: false
+  failed_when: false
+
+# WS1: the timer was disabled fleet-wide after the 2026-10-20 restart, so
+# fleet_root saw fresh_count=0 and followed a stale pin. The SERVICE and TIMER
+# are owned by the template tasks below (the repo ships .service.j2 and a
+# templated .timer). Do not copy the raw units here: there is no
+# systemd/fleet-heartbeat.service in the tree, and copying the timer raw would
+# deploy the literal {{ fleet_heartbeat_interval_s }}.
+- name: Enable + start the fleet heartbeat timer
+  systemd:
+    name: fleet-heartbeat.timer
+    enabled: true
+    state: started
+    scope: user
+
+# ── coordination group id (versioned state/fleet/coord_group.json) ────────────
+- name: Stat versioned coordination-group record
+  stat: { path: "{{ repo_dir }}/state/fleet/coord_group.json" }
+  register: cgfile
+  failed_when: false
+
+# The heartbeat TIMER had NO deploy owner (found 2026-10-18): the live unit was
+# hand-placed on 2026-10-06 and never updated, so it kept running a stale script
+# with no ledger bounding while the repo moved on — the deploy gap that let a
+# metered link burn 7.17 GB/h. The timer is now templated from a variable so the
+# cadence is version-controlled, and this task owns the deployed file.
+- name: Ensure systemd user dir exists (heartbeat timer)
+  file: { path: "{{ home_dir }}/.config/systemd/user", state: directory, mode: "0755" }
+
+- name: Install the fleet heartbeat SERVICE unit (it had no deploy owner)
+  template:
+    src: "{{ repo_dir }}/systemd/fleet-heartbeat.service.j2"
+    dest: "{{ home_dir }}/.config/systemd/user/fleet-heartbeat.service"
+    mode: "0644"
+  register: hb_unit
+  # Rendered, not copied: HERMES_HOME differs per node (node-a runs as fleet with
+  # /home/fleet/.hermes/profiles/manager), so a hardcoded %h/... path would point at a
+  # directory that does not exist there and silently ship the wrong ledger.
+  # NO failed_when:false: swallowing a failed install is exactly how the hand-placed
+  # 2026-10-06 unit survived a year of "successful" deploys while the repo moved on.
+  # 2026-10-19: role 20 installed the TIMER but never the SERVICE, so the unit was
+  # hand-placed on 2026-10-06 and never updated. That is how the whole fleet ended up
+  # running 15-18 KB pre-metered-work copies of fleet_heartbeat.py (master is 68 KB) and
+  # how FLEET_HEARTBEAT_FORBID_METERED never got armed: measured 819 MB/h of SSH retries
+  # to a public VPS on one node, ~38 GB/day fleet-wide. Owning the unit here means the
+  # Environment= lines are version-controlled and cannot silently drift again.
+
+- name: Reload systemd user units after heartbeat service change
+  systemd:
+    daemon_reload: true
+    scope: user
+  when: hb_unit is changed
+  # A failed daemon-reload means the new Environment= is NOT loaded while the play looks
+  # green. Fail loudly.
+
+- name: Install the fleet heartbeat timer (interval from fleet_heartbeat_interval_s)
+  template:
+    src: "{{ repo_dir }}/systemd/fleet-heartbeat.timer"
+    dest: "{{ home_dir }}/.config/systemd/user/fleet-heartbeat.timer"
+    mode: "0644"
+  register: hb_timer
+
+- name: Reload systemd user units when the heartbeat timer changed
+  command: systemctl --user daemon-reload
+  when: hb_timer.changed
+  changed_when: false
+  failed_when: false
+
+- name: Enable + restart the heartbeat timer so the new cadence takes effect
+  command: systemctl --user reenable fleet-heartbeat.timer
+  when: hb_timer.changed
+  changed_when: true
+  failed_when: false
+
+- name: Read versioned coordination-group id
+  slurp: { src: "{{ repo_dir }}/state/fleet/coord_group.json" }
+  register: cgblob
+  when:
+    - (buzz_coord_group | default('') | length) == 0
+    - cgfile.stat.exists | default(false)
+
+- name: Adopt versioned coordination-group id
+  set_fact:
+    buzz_coord_group: "{{ (cgblob.content | b64decode | from_json).group }}"
+  when:
+    - cgblob is defined
+    - not (cgblob.skipped | default(false))
+
+- name: Provision coordination group + members (single provisioner node)
+  command: >-
+    timeout 120 python3 {{ hermes_home }}/scripts/provision_coordination_group.py
+    --name {{ fleet_coord_group_name | default('fleet-responder-ops') }}
+    --out {{ repo_dir }}/state/fleet/coord_group.json --json
+  register: cgprov
+  when: fleet_group_provisioner | default(false) | bool
+  changed_when: false
+  failed_when: false
+
+- name: Read provisioned coordination-group id
+  command: >-
+    python3 -c "import json;print(json.load(open('{{ repo_dir }}/state/fleet/coord_group.json'))['group'])"
+  register: cgid
+  when: fleet_group_provisioner | default(false) | bool
+  changed_when: false
+  failed_when: false
+
+- name: Adopt provisioned coordination-group id
+  set_fact:
+    buzz_coord_group: >-
+      {{ ((cgid | default({})).stdout | default('') | trim)
+         or (buzz_coord_group | default('')) }}
+
+- name: Ensure all fleet nodes are members of the board groups (provisioner)
+  command: >-
+    timeout 240 python3 {{ hermes_home }}/scripts/join_board_groups.py --timeout 210
+  when: fleet_group_provisioner | default(false) | bool
+  changed_when: false
+  failed_when: false
+
+- name: Warn when no coordination group is known
+  debug:
+    msg: >-
+      WARNING: no coordination group id (election disabled until
+      state/fleet/coord_group.json exists or fleet_coord_group_id is set)
+  when: (buzz_coord_group | default('') | length) == 0
+
+# ── responder config + unit ───────────────────────────────────────────────────
+- name: Render responder config (inventory-driven)
+  template:
+    src: buzz_responder.json.j2
+    dest: "{{ bot_dir }}/buzz_responder.json"
+    mode: "0644"
+    backup: yes
+  notify: buzz-reload
+
+- name: Install responder unit
+  copy:
+    src: "{{ repo_dir }}/systemd/buzz-responder.service"
+    dest: "{{ home_dir }}/.config/systemd/user/buzz-responder.service"
+    mode: "0644"
+  notify: buzz-reload
+
+# Keep telemetry OFF the operator Buzz channel (health/digest --push removed).
+- name: Ensure telemetry drop-in dirs
+  file:
+    path: "{{ home_dir }}/.config/systemd/user/{{ item }}.service.d"
+    state: directory
+    mode: "0755"
+  loop: [fleet-health, fleet-digest]
+  tags: [telemetry]
+
+- name: Install telemetry no-buzz drop-ins
+  template:
+    src: no-buzz.conf.j2
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item.name }}.service.d/no-buzz.conf"
+    mode: "0644"
+  loop:
+    # --push keeps the SSH peer copy (cross-node views need it); --no-buzz
+    # suppresses the Buzz publish. Without --push, node-b's health file went
+    # 21h stale and routing saw an idle node.
+    - { name: fleet-health, exec: "/usr/bin/python3 %h/.hermes/scripts/fleet_health.py --push --no-buzz" }
+    - { name: fleet-digest, exec: "/usr/bin/python3 %h/.hermes/scripts/fleet_digest.py --hours 24" }
+  notify: buzz-reload
+  failed_when: false
+  tags: [telemetry]
+
+- name: Reload user systemd before enabling
+  command: systemctl --user daemon-reload
+  changed_when: false
+  failed_when: false
+
+- name: Enable + start responder
+  command: systemctl --user enable --now buzz-responder.service
+  changed_when: false
+  failed_when: false
+
+- name: Operator-responder status
+  command: systemctl --user is-active buzz-responder.service
+  register: rs
+  changed_when: false
+  failed_when: false
+
+- name: Report
+  debug:
+    msg: "buzz-responder={{ rs.stdout | default('unknown') }} identity={{ buzz_nsec_path }} coord={{ buzz_coord_group | default('') }} all_groups={{ buzz_all_groups }}"

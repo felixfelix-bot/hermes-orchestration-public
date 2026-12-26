@@ -1,0 +1,20 @@
+[Unit]
+Description=Labgrid coordinator (FIPS only)
+Wants=network-online.target
+After=network-online.target fips.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User={{ labgrid_user }}
+WorkingDirectory={{ labgrid_state_dir }}
+ExecStart={{ labgrid_venv }}/bin/labgrid-coordinator -l {{ labgrid_coordinator_host }}:{{ labgrid_coordinator_port }}
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

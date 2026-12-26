@@ -1,0 +1,16 @@
+# Managed by Ansible - role 03-fips-mesh. Do not edit in place.
+# One Host alias per fleet node, resolved via the .fips mesh DNS over IPv6.
+{% for n in fips_nodes %}
+{% if n.id != fips_self %}
+Host {{ n.id }}
+    HostName {{ n.id }}.fips
+    User {{ n.ssh_user | default(hermes_operator_user) }}
+    AddressFamily inet6
+    IdentityFile {{ fips_ssh_alias_identity }}
+    IdentitiesOnly yes
+    StrictHostKeyChecking accept-new
+    ConnectTimeout 8
+    ServerAliveInterval 30
+    ServerAliveCountMax 3
+{% endif %}
+{% endfor %}

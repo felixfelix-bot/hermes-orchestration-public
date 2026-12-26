@@ -1,0 +1,13 @@
+---
+# 74-login-credentials — operator-owned login/root passwords from the sops
+# authority (PLAN-secret-authority-local, workstream E).
+#
+# Local, physically-held nodes always converge to the operator-set password.
+# VPS (public-IP) nodes are rotated only when `login_credentials_apply=true`
+# (a maintenance-window run via playbook-login-rotate.yml). sudo stays
+# passwordless; these are console/login/recovery passwords.
+login_credentials_enabled: true
+login_credentials_apply: false
+login_credentials_sops: "{{ repo_dir | default(role_path ~ '/../..') }}/state/sops/logins.enc.yaml"
+login_credentials_sops_bin: "/usr/local/bin/sops"
+login_credentials_sops_age_key: "{{ lookup('env', 'HOME') }}/.hermes/keys/fleet-age.key"

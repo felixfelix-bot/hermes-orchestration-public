@@ -1,0 +1,18 @@
+---
+- name: Reload user systemd
+  command: systemctl --user daemon-reload
+  listen: router-failover-reload
+  changed_when: false
+  failed_when: false
+
+- name: Restart router failover watcher
+  command: systemctl --user restart router-failover-watch.service
+  listen: router-failover-reload
+  changed_when: false
+  failed_when: false
+
+- name: Restart CW router tunnel
+  command: systemctl --user restart cw-router-tunnel.service
+  listen: router-failover-reload
+  changed_when: false
+  failed_when: false

@@ -1,0 +1,31 @@
+[Unit]
+Description=Forward the local flat router to the Hermes root (token-authed)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=HOME=%h
+# Written by root_watch.py: ROUTER_LEADER=<root fips addr>, ROUTER_PORT=9099
+EnvironmentFile=-%h/.config/router-forward.env
+# WS1: fail fast when the leader is dead instead of hanging a client thread.
+# Stated here (not just defaulted in the relay) so the budget is visible in
+# `systemctl --user cat` — this is the value socat's connect-timeout=3 was.
+Environment=ROUTER_RELAY_CONNECT_TIMEOUT_S=3
+# SECURITY (audit 2026-12-04 C2): this was a socat byte relay, which cannot add
+# the fleet router token. router_mesh_relay.py --mode inject attaches it, so the
+# leader can tell a fleet follower from an arbitrary mesh host.
+#
+# The listener is loopback ONLY. A token-injecting listener on a routable
+# address is a confused deputy: anything that reached it would be handed the
+# leader's credential and budget.
+# NOTE: the printf format uses %%s (escaped); bare %s is a systemd
+# specifier meaning the user shell (/bin/bash), not printf's %s.
+ExecStart=/bin/sh -c 'exec /usr/bin/python3 %h/.hermes/scripts/router_mesh_relay.py --mode inject --listen 127.0.0.1 --port ${ROUTER_PORT} --upstream $(printf "%%s" "${ROUTER_LEADER}" | tr -d "[]") --upstream-port ${ROUTER_PORT}'
+NoNewPrivileges=true
+PrivateTmp=true
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

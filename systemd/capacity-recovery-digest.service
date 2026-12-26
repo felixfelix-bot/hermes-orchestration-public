@@ -1,0 +1,6 @@
+[Unit]
+Description=Emit one digest when a model capacity outage ends (Phase K3)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/scripts/capacity_recovery_digest.py

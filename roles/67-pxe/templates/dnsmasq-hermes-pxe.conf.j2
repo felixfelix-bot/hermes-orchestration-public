@@ -1,0 +1,19 @@
+interface={{ pxe_bridge }}
+except-interface=lo
+dhcp-range={{ pxe_dhcp_first }},{{ pxe_dhcp_last }},255.255.255.0,1h
+dhcp-option=3,{{ pxe_gateway_ip }}
+dhcp-option=6,{{ pxe_gateway_ip }}
+# UEFI clients get the MS-signed shim (bootx64.efi -> signed grubx64.efi ->
+# grub/grub.cfg); legacy BIOS clients get pxelinux.0. (IPv6 PXE is not served —
+# disable it in the laptop BIOS so it doesn't fall through to it.)
+dhcp-match=set:efi64,option:client-arch,7
+dhcp-match=set:efi64,option:client-arch,9
+dhcp-boot=tag:efi64,{{ pxe_uefi_shim_name }}
+dhcp-boot=pxelinux.0
+enable-tftp
+tftp-root={{ pxe_root }}
+log-dhcp
+no-resolv
+{% for s in pxe_dns_servers %}
+server={{ s }}
+{% endfor %}

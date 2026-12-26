@@ -1,0 +1,245 @@
+---
+# 52-monitor-integrity — monitors-of-monitors (PLAN-router-monitor-integrity-2026-09-27, Layer 1).
+#
+# Six monitors were dark on 2026-09-27 and NOTHING SAID SO:
+#   * Pricing health monitor — 15 runs, 0 completions, deliver=local
+#   * kalman-retune          — 3 runs, 0 completions, deliver=local
+#   * provider-funded-watch / deepseek-pricing-watch / cheap-provider-hunt — 0 executions
+#   * funding-price-watch    — green only because its sensor cannot fire (F2)
+# All of it was found by a human reading code, not by an alarm. This role makes
+# that class of failure self-reporting:
+#
+#   1. state/fleet/monitor_registry.json  — every monitor we EXPECT to exist, with an
+#      explicit disposition (fixed / retired / unverified), a reader and a fixture.
+#   2. scripts/governance/monitor_hygiene_check.py — the invariants over
+#      (registry x executions.db): deliver=local, stale (3x cadence), no fixture,
+#      all-failed history, never-ran. Silent + exit 0 when clean; one operator line
+#      per violation otherwise.
+#   3. scripts/governance/monitor_registry_reconcile.py — converges the LIVE cron
+#      store to the registry: repoints a monitor's delivery to its reader and
+#      removes a retired registration. ensure_cron.py can only CREATE; without this
+#      step a job registered as `--deliver local` stays dark for ever.
+#   4. the dark-monitor repairs themselves, installed from the repo at the SOURCE
+#      (never by hand-editing the live tree).
+#   5. scripts/ci/lint_gate_capture.py — the repo-wide ban on `cmd | tail -N; echo $?`
+#      (F6), with a ratchet baseline so the ban lands without rewriting the tree.
+#   6. scripts/governance/cron_delivery_lint.py — Phase 3 of
+#      docs/PLAN-cron-delivery-hardening-2026-10-09.md: the Phase 1 invariant
+#      ("an enabled no_agent cron must deliver=local unless declared exempt") is
+#      re-checked against the LIVE store at converge time, REPORT-ONLY.
+#
+# Everything here is a no_agent script cron: ZERO tokens, so no LLM quota gate is
+# needed (deliberately — do not add one).
+#
+# Card: PLAN §4 Layer 1. Tests: tests/test_monitor_hygiene.py,
+# tests/test_monitor_registry_reconcile.py, tests/test_lint_gate_capture.py,
+# tests/test_kalman_retune_wrapper.py, tests/test_funding_price_watch_blindness.py.
+
+- name: Ensure monitor-integrity directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ cron_hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+    - "{{ repo_dir }}/state/fleet"
+    - "{{ repo_dir }}/state/ci"
+
+# ---------------------------------------------------------------- 1. the machinery
+# The scheduler resolves a job's relative `script:` under the scripts dir of the
+# home that OWNS the job (t_d2138f4f), so the cron copy lands in cron_hermes_home;
+# the manager-profile mirror keeps imports/tests working and is what state-sync
+# mirrors back into the repo.
+- name: Install monitor-integrity tooling (cron home + manager mirror)
+  copy:
+    src: "{{ repo_dir }}/scripts/governance/{{ item }}"
+    dest: "{{ item_dir }}/{{ item }}"
+    mode: "0755"
+  loop: "{{ monitor_integrity_scripts }}"
+  loop_control:
+    label: "{{ item }} -> {{ item_dir }}"
+  vars:
+    item_dir: "{{ cron_hermes_home }}/scripts"
+  register: mi_cron_scripts
+
+- name: Mirror monitor-integrity tooling into the manager profile
+  copy:
+    src: "{{ repo_dir }}/scripts/governance/{{ item }}"
+    dest: "{{ hermes_home }}/profiles/manager/scripts/{{ item }}"
+    mode: "0755"
+  loop: "{{ monitor_integrity_scripts }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Assert the registry and the vacuous-green lint are present in the repo
+  stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ repo_dir }}/state/fleet/monitor_registry.json"
+    - "{{ repo_dir }}/scripts/ci/lint_gate_capture.py"
+    - "{{ repo_dir }}/state/ci/lint_gate_capture_baseline.txt"
+  register: mi_repo_inputs
+  failed_when: false
+  # repo_dir is a CONTROLLER path (the repo is the copy SOURCE, not present on
+  # target nodes). Without delegating, the stat ran on every target, so the
+  # assert below failed on every WORKER ("Layer 1 inputs missing from
+  # <controller-path>") while passing on the manager — a converge that silently
+  # skipped the worker fleet. Stat on the controller instead.
+  delegate_to: localhost
+
+- name: Fail loudly if a Layer-1 input is missing from the repo
+  assert:
+    that:
+      - mi_repo_inputs.results | selectattr('stat.exists', 'equalto', false) | list | length == 0
+    fail_msg: >-
+      Layer 1 inputs missing from {{ repo_dir }}:
+      {{ mi_repo_inputs.results | selectattr('stat.exists', 'equalto', false) | map(attribute='item') | list }}
+
+# ------------------------------------------------- 2. the dark-monitor repairs
+# Installed AT THE SOURCE: the repo copy is the fix; the live one was stale.
+#   * pricing-health-check.py: the live copy (Aug 08) asserted the dead
+#     *_QUOTA_PRESSURE_ENABLED spellings, so it exited 1 on every tick while the
+#     repo copy (asserting the *_CREDIT_* gates live_router.py reads) exits 0.
+#   * kalman-retune.sh: a documented "nothing to tune" no-op was reported as FAILED.
+- name: Install the repaired monitor scripts (source of truth -> live)
+  copy:
+    src: "{{ repo_dir }}/state/manager/scripts/{{ item }}"
+    dest: "{{ dest_dir }}/{{ item }}"
+    mode: "0755"
+  loop: "{{ monitor_integrity_repaired_scripts }}"
+  loop_control:
+    label: "{{ item }} -> {{ dest_dir }}"
+  vars:
+    dest_dir: "{{ cron_hermes_home }}/scripts"
+  register: mi_repair_cron
+
+- name: Mirror the repaired monitor scripts into the manager profile
+  copy:
+    src: "{{ repo_dir }}/state/manager/scripts/{{ item }}"
+    dest: "{{ hermes_home }}/profiles/manager/scripts/{{ item }}"
+    mode: "0755"
+  loop: "{{ monitor_integrity_repaired_scripts }}"
+  loop_control:
+    label: "{{ item }}"
+
+# ------------------------------------------------- 3. the monitor-of-monitors cron
+# A monitor itself: it delivers to the operator, not to `local`. No LLM anywhere
+# in this role (zero tokens), so there is no quota gate to add here by design.
+- name: Register monitor-hygiene cron ({{ monitor_hygiene_schedule }}, no-agent, zero tokens)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name monitor-hygiene
+    --script monitor_hygiene_check.py --schedule '{{ monitor_hygiene_schedule }}'
+    --deliver {{ monitor_operator_deliver }} --create-if-missing
+    --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: mi_cron
+  changed_when: "'created' in (mi_cron.stdout | default('')) or 'removed' in (mi_cron.stdout | default(''))"
+  failed_when: >-
+    (mi_cron.rc | default(1)) != 0
+    or 'WARN script' in (mi_cron.stderr | default('', true))
+
+# ------------------------------------------------- 4. converge the live cron store
+# Repoints each fixed monitor to its reader and removes each retired registration.
+# Done through the `hermes` CLI (the daemon owns jobs.json; a raw write races it).
+- name: Converge the live cron store to the monitor registry
+  script: >-
+    {{ repo_dir }}/scripts/governance/monitor_registry_reconcile.py
+    --registry {{ repo_dir }}/state/fleet/monitor_registry.json
+    --jobs {{ cron_hermes_home }}/cron/jobs.json
+    --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }} --apply
+  register: mi_reconcile
+  changed_when: "'applied:' in (mi_reconcile.stdout | default(''))"
+  failed_when: (mi_reconcile.rc | default(1)) != 0
+
+- name: Monitor registry convergence plan (dry-run, for the record)
+  script: >-
+    {{ repo_dir }}/scripts/governance/monitor_registry_reconcile.py
+    --registry {{ repo_dir }}/state/fleet/monitor_registry.json
+    --jobs {{ cron_hermes_home }}/cron/jobs.json --hermes-bin {{ hermes_bin }}
+  register: mi_plan
+  changed_when: false
+  failed_when: false
+
+# ------------------------------------------------- 5. the vacuous-green lint (F6)
+# Report-only on converge: the ratchet baseline records accepted debt and a NEW
+# offender fails the run. Exit code 1 (new offenders) is a real finding, not a
+# deploy blocker — it is surfaced here and enforced in CI.
+- name: Run the vacuous-green gate linter (report-only, ratchet applied)
+  script: >-
+    {{ repo_dir }}/scripts/ci/lint_gate_capture.py --path {{ repo_dir }}
+    --baseline {{ repo_dir }}/state/ci/lint_gate_capture_baseline.txt
+  register: mi_lint
+  changed_when: false
+  failed_when: false
+
+# ------------------------------------------------- 6. the cron-delivery lint (Phase 3)
+# docs/PLAN-cron-delivery-hardening-2026-10-09.md §4 Phase 3. Phase 1 rooted the
+# class D1 defect (a no_agent job delivering anywhere but `local` needs an LLM to
+# format its failure, and when quota is exhausted — which is frequently WHAT the
+# failure means — the operator gets the delivery error instead of the finding) in
+# a pure checker + ratchet test. That test guards the REPO. This step guards the
+# BOX: a converge re-measures the live store, so drift is visible at converge time
+# instead of being silently accepted.
+#
+# REPORT-ONLY. `failed_when: false` on purpose: the live store carries 72
+# violations (measured 2026-10-10), so a hard gate here would refuse every deploy
+# until the whole fleet is clean — including deploys that have nothing to do with
+# crons. The hard gate is the Phase 1 ratchet test; this is the alarm that says
+# the ratchet is about to have something to say.
+#
+# Two traps this avoids, both found by the Phase 1 live run (t_34f13faf):
+#   * `--jobs` is passed EXPLICITLY. The checker's default path resolver consults
+#     $HERMES_PROFILE, which in a dispatched session points at the WORKER store
+#     (2 jobs) instead of the manager's store of record (72 violations) — a
+#     silently vacuous green. `cron_hermes_home` is the home this role converges.
+#   * the checker must be PRESENT before it can report. `deploy.sh` pins repo_dir
+#     to a clean worktree at origin/master; until Phase 1 (PR #484) merges there,
+#     the file does not exist and an unguarded step would fail the play. Absence is
+#     therefore probed and NAMED in the status output — never reported as clean.
+- name: Check the Phase 1 cron-delivery lint is present in the deploy tree
+  stat:
+    path: "{{ repo_dir }}/scripts/governance/cron_delivery_lint.py"
+  register: mi_cron_delivery_input
+  # controller path: the repo is the copy SOURCE, not present on target nodes
+  delegate_to: localhost
+  failed_when: false
+
+- name: Run the cron-delivery lint (report-only — never fails the play)
+  script: >-
+    {{ repo_dir }}/scripts/governance/cron_delivery_lint.py
+    --jobs {{ cron_hermes_home }}/cron/jobs.json
+  register: mi_cron_delivery
+  changed_when: false
+  failed_when: false
+  when: mi_cron_delivery_input.stat.exists | default(false)
+
+- name: Monitor-integrity status
+  debug:
+    msg:
+      - "registry: {{ repo_dir }}/state/fleet/monitor_registry.json ({{ (lookup('file', repo_dir + '/state/fleet/monitor_registry.json') | from_json).monitors | length }} rows)"
+      - "hygiene cron: monitor-hygiene {{ monitor_hygiene_schedule }} no_agent -> {{ monitor_operator_deliver }}"
+      - "store convergence: {{ mi_reconcile.stdout_lines | default([]) | select('search', 'applied:') | list }}"
+      - "outstanding plan: {{ mi_plan.stdout_lines | default([]) | select('search', 'plan:') | list }}"
+      - "vacuous-green lint: {{ 'clean' if (mi_lint.rc | default(1)) == 0 else mi_lint.stdout_lines | default([]) }}"
+      - "cron-delivery lint (report-only): {{ mi_cron_delivery_line }}"
+      - "cron-delivery findings: {{ mi_cron_delivery_findings }}"
+  vars:
+    # Exit contract (Phase 1): 0 clean / 1 findings / 2 the checker could not run.
+    # 2 is deliberately distinct from 0 so "the checker broke" cannot read as "the
+    # fleet is clean"; this line keeps that distinction in the converge output.
+    mi_cron_delivery_line: >-
+      {%- if not (mi_cron_delivery_input.stat.exists | default(false)) -%}
+      NOT CHECKED — {{ repo_dir }}/scripts/governance/cron_delivery_lint.py is not in the deploy
+      tree (Phase 1 / PR #484 unmerged to master), so the no_agent=>deliver=local rule is
+      INVISIBLE here today. This is not a green: nothing was measured
+      {%- elif (mi_cron_delivery.rc | default(2)) == 0 -%}
+      clean — 0 violations of no_agent=>deliver=local against {{ cron_hermes_home }}/cron/jobs.json
+      {%- elif (mi_cron_delivery.rc | default(2)) == 2 -%}
+      COULD NOT RUN (rc=2, NOT clean) — {{ mi_cron_delivery.stderr | default('') | trim }}
+      {%- else -%}
+      FINDINGS (rc=1) — {{ mi_cron_delivery.stdout_lines | default([]) | length }} line(s);
+      report-only, so it does not fail this play (the hard gate is the Phase 1 ratchet test)
+      {%- endif %}
+    mi_cron_delivery_findings: >-
+      {{ mi_cron_delivery.stdout_lines | default([]) if (mi_cron_delivery.rc | default(-1)) == 1
+         else 'n/a — not checked, clean, or the checker could not run (see the line above)' }}

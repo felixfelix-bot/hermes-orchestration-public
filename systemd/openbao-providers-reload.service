@@ -1,0 +1,14 @@
+[Unit]
+Description=Reload zai-proxy after the OpenBao provider env changes (ADR-020)
+Documentation=file://%h/hermes-orchestration/docs/PLAN-secret-consolidation.md
+# Ordered after the materializer so the new file is fully in place before we act.
+After=openbao-env.service
+
+[Service]
+Type=oneshot
+# The user manager socket lives under the runtime dir; set it explicitly so this
+# fires correctly even if the unit is started outside a full session scope.
+Environment=XDG_RUNTIME_DIR=%t
+# try-restart: reload a running proxy. If the proxy is down, the proxy-watchdog
+# owns starting it (never race the :9099 bind).
+ExecStart=/usr/bin/systemctl --user try-restart zai-proxy.service

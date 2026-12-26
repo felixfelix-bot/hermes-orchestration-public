@@ -1,0 +1,73 @@
+=== RUN 503 RE-VERIFICATION — node-a (card t_69a82434) ===
+=== 2026-09-20T20:39:26+02:00 ===
+/dev/nvme0n1p2 249792131072 205582635008 31446179840  87% /
+/dev/nvme0n1p2  233G  192G   30G  87% /
+--- baseline for comparison (run 502, 20:26:21) ---
+/dev/nvme0n1p2 249792131072 219413123072 17615691776  93% /
+net delta vs baseline = 13830488064 B = 12.88 GiB
+
+--- deleted targets, all must be ABSENT ---
+absent  /home/fleet/go/pkg/mod
+absent  /home/fleet/.rustup/tmp
+absent  /home/fleet/.cache/uv
+absent  /home/fleet/.cache/pip
+absent  /home/fleet/.cargo/registry/cache
+absent  /home/fleet/.cache/pre-commit
+absent  /home/fleet/.cache/virtualenv
+absent  /home/fleet/.npm/_cacache
+
+--- docker: dangling volumes (regrowth of the openwrt/sdk leak?) ---
+(none — `docker volume ls -f dangling=true -q` returned 0 lines)
+--- containers (collateral check) ---
+omniroute Up 4 days (healthy)
+mt00-postgres Up 4 days (healthy)
+mt00-redis Up 4 days (healthy)
+buildx_buildkit_local0 Up 4 days
+--- hermes-gateway.service ---
+active (running)
+--- worker-admin state.db readable/writable ---
+-rw-r--r-- 1 fleet fleet 154521600 Sep 20 20:39 /home/fleet/.hermes/profiles/worker-admin/state.db
+touch/rm in profile dir: write OK
+
+--- state.db.corrupted-* recurrence (gate 5) ---
+0 files (also 0 corrupt-backup, 0 malformed-backup-*, 0 recovered-*.sql)
+--- ~/.local/share/Trash/files entries ---
+0
+--- Rust target/ dirs in ~/repos + ~/worktrees (depth 4) ---
+4096 /home/fleet/repos/auditable-voting/web/rust-core/target
+4096 /home/fleet/repos/nucula-port/sdk/openwrt-sdk-25.12.0-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64/target
+total: 133 MB
+
+--- remaining safe-tier candidates (both deliberately HELD) ---
+docker build cache 67.54 MB (reclaimable, 0 active) — builder served a build 4h ago
+~/.cache/opencode 130 MB (models.json refreshed 19:57 today)
+
+--- needs-decision mass that stands between 87% and the 85% threshold (~4.8 GB) ---
+2.92 GB  ~/.local/share/opencode/opencode.db   (2.12 GB is freelist -> VACUUM, zero data loss)
+2.8 GB   ~/.hermes/bot/burn_attribution.db      (retention; +420 MB/day)
+3.7 GB   ~/.gocache-t9fbe + ~/.gotmp-t9fbe      (GOCACHE pinned in ~/.config/go/env)
+1.4 GB   ~/.rustup/toolchains/1.94.0-...        (zero rust-toolchain.toml references)
+12 GB    ~/.hermes/profiles/                   (live state.db, 13 profiles)
+20 GB    ~/worktrees + 19 GB ~/repos            (guarded reaper t_f841919b BLOCKED)
+
+--- #1 grower audited: ~/.hermes/bot/burn_attribution.db is NOT unguarded ---
+retention cron: hermes-state-retention (no_agent, 04:35 daily), log
+/home/fleet/.hermes/profiles/manager/logs/hermes-state-retention.log
+file size by the cron's own log (nightly line):
+  2026-09-13 20:08  350.6M   (0 rows eligible)
+  2026-09-15 04:35  997.7M   (0 rows eligible)
+  2026-09-16 04:35  1.4G     (0 rows eligible)
+  2026-09-17 06:15  1.8G     (0 rows eligible)
+  2026-09-18 04:35  2.1G     (0 rows eligible)
+  2026-09-19 04:35  2.3G     (0 rows eligible)
+  2026-09-20 04:35  2.7G     (0 rows eligible)
+window configured for `attribution` = 30 days (hermes_state_retention.py:101-112,
+windows={"task_cost_rollup": None} with task_cost_rollup recorded as "unmanaged")
+row age (sqlite3, read-only):
+  count(*) = 12,441,627   min(ts) = 1789138266 (2026-09-11)   max(ts) = 1789921201 (2026-09-20)
+  => entire table spans 9.1 days => 0 rows are outside the 30 d window => correct 0-delete, not a bug
+  => growth ~320 MB/day; at a 30 d window the table flattens near ~9.6 GB
+freelist_count = 0, page_count = 732,114, page_size = 4096 => VACUUM would free nothing
+CONCLUSION: the guard works; the WINDOW is the open decision (per-table override, e.g. 7 d).
+This supersedes the "needs a retention policy" wording in the report's §4 row 2.
+

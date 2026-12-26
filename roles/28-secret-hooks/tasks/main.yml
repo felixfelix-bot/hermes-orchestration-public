@@ -1,0 +1,153 @@
+---
+# 28-secret-hooks — fleet secret-scan hooks.
+#
+# 2026-10-08 (hook-cost remediation): the fleet gate at ~/.git-hooks is now the
+# SINGLE SOURCE OF TRUTH (operator decision). The versioned CRED-H3 artifact set
+# (scripts/security/cred-h3/hooks/) is installed there and `core.hooksPath` is
+# activated globally; per-repo hooks SYMLINK to it and the git template carries
+# NO hooks. This removes the drift that let a stale vendored copy re-impose the
+# pathological O(patterns x files) pre-commit scan and the per-pattern pre-push
+# history walk (balloon-fresh 2026-10-08: a 123-file merge commit exceeded 9
+# minutes). Existing stale .git/hooks copies are re-pointed by
+# scripts/security/sweep_legacy_secret_hooks.sh.
+#
+# What is NOT installed here: cred-needles.txt (it holds live retired literals and
+# is regenerated from ~/secrets/cred-scan-rules.json by build-cred-needles.py
+# --install) and detect_wallet_secrets.py (not versioned in this repo; the
+# pre-commit GATE 2.5 skips it when absent, so its absence is not fail-closed).
+
+- name: Install secret-scan tooling into the hermes scripts dir
+  copy:
+    src: "{{ repo_dir }}/scripts/security/secret_scan.sh"
+    dest: "{{ hermes_home }}/scripts/secret_scan.sh"
+    mode: "0755"
+
+# Hook-cost tooling (2026-10-08): the tripwire detects O(patterns) hooks; the
+# sweep re-points them. The standalone pair is the fix for a node with NO fleet
+# gate (installed under the sweep's `cred-h3/hooks/legacy` sibling path).
+- name: Install hook-cost tooling (tripwire + sweep) into the hermes scripts dir
+  copy:
+    src: "{{ repo_dir }}/scripts/security/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [hook_cost_tripwire.py, sweep_legacy_secret_hooks.sh]
+  failed_when: false
+
+- name: Install the standalone single-pass hook pair (for gate-less repos)
+  copy:
+    src: "{{ repo_dir }}/scripts/security/cred-h3/hooks/legacy/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/cred-h3/hooks/legacy/{{ item }}"
+    mode: "0755"
+  loop: [pre-commit, pre-push]
+  failed_when: false
+
+- name: Fleet secret-hook directory (the single source of truth)
+  file: { path: "{{ home_dir }}/.git-hooks", state: directory, mode: "0755" }
+
+- name: Install the CRED-H3 fleet gate artifact set
+  copy:
+    src: "{{ repo_dir }}/scripts/security/cred-h3/hooks/{{ item }}"
+    dest: "{{ home_dir }}/.git-hooks/{{ item }}"
+    mode: "{{ '0644' if item in ['cred-gate.conf', 'secret-patterns.txt', 'cred-exempt.txt', 'cred-needles-exclude.txt'] else '0755' }}"
+  loop:
+    - pre-commit
+    - pre-push
+    - cred_gate.sh
+    - cred-gate.conf
+    - secret-patterns.txt
+    - cred-exempt.txt
+    - cred-needles-exclude.txt
+    - build-cred-needles.py
+    - redact-needles.py
+  failed_when: false
+
+- name: Activate the global fleet hooks path (single source of truth)
+  command: git config --global core.hooksPath {{ home_dir }}/.git-hooks
+  environment: { HOME: "{{ home_dir }}" }
+  changed_when: false
+  failed_when: false
+
+- name: Refresh the retired-credential needle table when the rules are present
+  command: python3 {{ home_dir }}/.git-hooks/build-cred-needles.py --install
+  args: { chdir: "{{ home_dir }}/.git-hooks" }
+  environment: { HOME: "{{ home_dir }}" }
+  changed_when: false
+  failed_when: false
+
+# GATE 1 (the literal gate) is FAIL-CLOSED: with no needle table and no rules to
+# build one, it refuses EVERY commit. So only arm it on a node that can produce a
+# table; elsewhere run the (single-pass) class scan alone rather than break the
+# node. Provision needles to arm the literal gate (see the runbook).
+- name: Arm the literal gate only where a needle table can exist
+  shell: |
+    if [ -s "{{ home_dir }}/.git-hooks/cred-needles.txt" ] \
+       || [ -r "{{ home_dir }}/secrets/cred-scan-rules.json" ]; then
+        LG=on
+    else
+        LG=off
+    fi
+    f="{{ home_dir }}/.git-hooks/cred-gate.conf"
+    if grep -q '^LITERAL_GATE=' "$f" 2>/dev/null; then
+        sed -i "s/^LITERAL_GATE=.*/LITERAL_GATE=$LG/" "$f"
+    else
+        printf 'LITERAL_GATE=%s\n' "$LG" >> "$f"
+    fi
+    echo "LITERAL_GATE=$LG"
+  register: secret_hooks_literal_gate
+  changed_when: false
+  failed_when: false
+
+- name: Note when the literal gate is dormant (class scan only)
+  debug:
+    msg: >-
+      LITERAL_GATE={{ secret_hooks_literal_gate.stdout | default('off') }} on
+      {{ inventory_hostname }} — class scan is active; provision
+      ~/.git-hooks/cred-needles.txt (from ~/secrets/cred-scan-rules.json) to arm
+      the fail-closed literal gate.
+  when: "'LITERAL_GATE=on' not in (secret_hooks_literal_gate.stdout | default(''))"
+
+- name: Global git template dir
+  file: { path: "{{ home_dir }}/.git-template/hooks", state: directory, mode: "0755" }
+
+# Do NOT seed pre-commit/pre-push into the template. With the global
+# core.hooksPath set, every repo already uses the fleet gate; a template COPY is
+# additionally CHAINED by the gate (GATE 4) and then fails closed because its own
+# `$SELF_DIR` (the repo's .git/hooks) has none of the gate's sibling files.
+# Measured 2026-10-08: a fresh `git init` on node-a refused a clean commit
+# for exactly this reason. Absent is the correct state.
+- name: Remove any stale secret-scan hooks from the git template
+  file:
+    path: "{{ home_dir }}/.git-template/hooks/{{ item }}"
+    state: absent
+  loop: [pre-commit, pre-push]
+  failed_when: false
+
+- name: Enable global init.templateDir (new clones get the fleet gate)
+  command: git config --global init.templateDir {{ home_dir }}/.git-template
+  environment: { HOME: "{{ home_dir }}" }
+  changed_when: false
+  failed_when: false
+
+# Per-repo install resolves the hooks dir through git (worktree-safe) and points
+# it at the fleet gate. A stale per-repo core.hooksPath is unset so it can never
+# shadow the gate and re-impose an old scan.
+- name: Per-repo hooks -> the fleet gate (single source of truth)
+  shell: |
+    set -e
+    for r in {{ secret_hook_repos | default(repo_dir) }}; do
+      [ -d "$r/.git" ] || continue
+      mkdir -p "$r/scripts/security"
+      cp -f "{{ repo_dir }}/scripts/security/secret_scan.sh" "$r/scripts/security/secret_scan.sh"
+      chmod +x "$r/scripts/security/secret_scan.sh"
+      H="$(git -C "$r" rev-parse --git-common-dir 2>/dev/null || echo .git)"
+      case "$H" in /*) ;; *) H="$r/$H" ;; esac
+      mkdir -p "$H/hooks"
+      ln -sfn "{{ home_dir }}/.git-hooks/pre-commit" "$H/hooks/pre-commit"
+      ln -sfn "{{ home_dir }}/.git-hooks/pre-push"   "$H/hooks/pre-push"
+      git -C "$r" config --unset core.hooksPath 2>/dev/null || true
+    done
+  changed_when: false
+  failed_when: false
+
+- name: Secret-hooks status
+  debug: { msg: "fleet gate installed at {{ home_dir }}/.git-hooks (single source); core.hooksPath={{ home_dir }}/.git-hooks" }

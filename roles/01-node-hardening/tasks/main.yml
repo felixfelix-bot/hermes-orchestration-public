@@ -1,0 +1,322 @@
+---
+# 01-node-hardening — NetBird + firewall + SSH hardening (ADR-016).
+#
+# Order matters: install -> join mesh -> open the mesh path -> THEN default-deny.
+# Nothing that can strand the node (firewall enable / password-auth off) runs
+# unless the mesh is up or bootstrap_allow_public_ssh keeps an SSH hole open.
+
+- name: Assert a Debian-family host
+  assert:
+    that: ansible_os_family == "Debian"
+    fail_msg: "01-node-hardening targets Debian/Ubuntu"
+  when: ansible_os_family is defined
+
+- name: Install base hardening packages
+  apt:
+    name:
+      - ufw
+      - fail2ban
+      - unattended-upgrades
+      - ca-certificates
+      - curl
+      - gnupg
+    state: present
+    update_cache: true
+  become: true
+
+- name: Inspect the NetBird apt keyring type
+  ansible.builtin.command: file -b /usr/share/keyrings/netbird-archive-keyring.gpg
+  register: nb_keyring
+  changed_when: false
+  failed_when: false
+  when: hardening_netbird_enabled | bool
+
+- name: Add NetBird apt repository key as a binary keyring (dearmored)
+  ansible.builtin.shell: |
+    set -o pipefail
+    curl -fsSL https://pkgs.netbird.io/debian/public.key \
+      | gpg --dearmor --yes -o /usr/share/keyrings/netbird-archive-keyring.gpg
+    chmod 0644 /usr/share/keyrings/netbird-archive-keyring.gpg
+  become: true
+  when:
+    - hardening_netbird_enabled | bool
+    # armored/missing keyrings break python-apt (apt update fails hard); repair
+    - "'OpenPGP Public Key' not in (nb_keyring.stdout | default(''))"
+
+- name: Add NetBird apt repository (deb822)
+  deb822_repository:
+    name: netbird
+    types: deb
+    uris: https://pkgs.netbird.io/debian
+    suites: stable
+    components: main
+    signed_by: /usr/share/keyrings/netbird-archive-keyring.gpg
+    state: present
+  become: true
+  when: hardening_netbird_enabled | bool
+
+- name: Install NetBird
+  apt:
+    name: netbird
+    state: present
+    update_cache: true
+  become: true
+  when: hardening_netbird_enabled | bool
+
+- name: Join the NetBird mesh (idempotent; key from env/OpenBao, never on disk)
+  command: >-
+    netbird up
+    --management-url {{ hardening_netbird_management_url }}
+    --setup-key {{ lookup('env', hardening_netbird_setup_key_env) }}
+  register: nb_up
+  changed_when: "'already' not in (nb_up.stdout | default('')) | lower"
+  when:
+    - hardening_netbird_enabled | bool
+    - lookup('env', hardening_netbird_setup_key_env) | length > 0
+  become: true
+  failed_when: false
+
+- name: Probe NetBird status
+  command: netbird status
+  register: nb_status
+  changed_when: false
+  when: hardening_netbird_enabled | bool
+  become: true
+  failed_when: false
+
+- name: Probe FIPS peers (primary mesh, ADR-018)
+  command: /usr/bin/fipsctl show peers
+  register: fips_status
+  changed_when: false
+  failed_when: false
+  become: true
+
+- name: Record whether the mesh is up
+  set_fact:
+    hardening_mesh_up: >-
+      {{ ('authenticated_at_ms' in (fips_status.stdout | default('')))
+         or (hardening_netbird_enabled | bool
+             and 'Management: Connected' in (nb_status.stdout | default(''))) }}
+
+- name: Warn when the mesh is not up
+  debug:
+    msg: >-
+      01-node-hardening: mesh is NOT up (FIPS peers + NetBird both down). Firewall
+      will still be enabled, but a public SSH hole is kept
+      (bootstrap_allow_public_ssh={{ hardening_bootstrap_allow_public_ssh }}).
+  when: not (hardening_mesh_up | bool)
+
+# ── Firewall (default-deny) ──────────────────────────────────────────────────
+- name: UFW default policies (deny inbound, allow outbound)
+  ufw:
+    direction: "{{ item.dir }}"
+    policy: "{{ item.policy }}"
+  loop:
+    - { dir: incoming, policy: deny }
+    - { dir: outgoing, policy: allow }
+  become: true
+
+- name: Allow all traffic on the NetBird interface
+  ufw:
+    rule: allow
+    direction: in
+    interface: "{{ hardening_netbird_iface | default('wt0') }}"
+  become: true
+  when: hardening_mesh_up | bool and (hardening_netbird_enabled | bool)
+
+- name: Allow all traffic on the FIPS mesh interface
+  ufw:
+    rule: allow
+    direction: in
+    interface: "{{ hardening_fips_iface }}"
+  become: true
+  when: hardening_mesh_up | bool
+
+- name: Allow inbound management on the LAN (metered-local mesh)
+  ufw:
+    rule: allow
+    direction: in
+    from_ip: "{{ hardening_lan_cidr }}"
+  become: true
+  when: hardening_mesh_up | bool
+
+- name: Allow inbound FIPS transports on the LAN (rendezvous + peering)
+  ufw:
+    rule: allow
+    port: "{{ item.port }}"
+    proto: "{{ item.proto }}"
+  loop:
+    - { port: "{{ hardening_fips_udp_port }}", proto: udp }
+    - { port: "{{ hardening_fips_tcp_port }}", proto: tcp }
+  become: true
+  when: hardening_mesh_up | bool
+
+- name: Allow inbound NetBird transport (WireGuard UDP; keep peers P2P, not relayed)
+  ufw:
+    rule: allow
+    port: "{{ hardening_netbird_udp_port }}"
+    proto: udp
+  become: true
+  when: hardening_mesh_up | bool
+
+- name: Allow SSH on the NetBird interface (mesh management)
+  ufw:
+    rule: allow
+    port: "{{ hardening_ssh_port }}"
+    proto: tcp
+    direction: in
+    interface: "{{ hardening_netbird_iface | default('wt0') }}"
+  become: true
+  when: hardening_mesh_up | bool
+
+- name: Keep a public SSH hole during bootstrap
+  ufw:
+    rule: allow
+    port: "{{ hardening_ssh_port }}"
+    proto: tcp
+  become: true
+  when: hardening_bootstrap_allow_public_ssh | bool
+
+- name: Close the public SSH bootstrap hole (management via LAN/FIPS/NetBird)
+  # AUDIT-2026-12-04 H1: this task is the reason `bootstrap_allow_public_ssh`
+  # can safely default to false — but ONLY when a non-public management path is
+  # actually proven up. Without `hardening_mesh_up`, flipping the default off
+  # would close the last way in on a node that never joined the mesh. The
+  # `mesh_up` guard is what makes the default change safe to ship.
+  ufw:
+    rule: allow
+    port: "{{ hardening_ssh_port }}"
+    proto: tcp
+    delete: yes
+  become: true
+  failed_when: false  # deleting a rule that is already absent is fine
+  when:
+    - not (hardening_bootstrap_allow_public_ssh | bool)
+    - hardening_mesh_up | bool
+
+- name: Read the per-node public allowlist
+  set_fact:
+    hardening_pub_ports: >-
+      {{ (lookup('file', hardening_public_ports_file) | from_json)
+         .get('nodes', {}).get(fleet_node, []) }}
+
+- name: Allow the node's public ports (content hosting)
+  ufw:
+    rule: allow
+    port: "{{ item }}"
+    proto: tcp
+  loop: "{{ hardening_pub_ports }}"
+  become: true
+
+- name: Enable UFW (now that the mesh path + allowlist are open)
+  ufw:
+    state: enabled
+  become: true
+
+# ── SSH hardening (keys-only) ────────────────────────────────────────────────
+# sshd uses the FIRST value obtained for each keyword, and sshd_config.d drop-ins
+# load in lexical order. cloud-init (50-cloud-init.conf) and provider drop-ins
+# (00-shc-root-login.conf) therefore SHADOW any later file. The managed file is
+# named 00-hermes-* so it always wins; known shadowing drop-ins are deleted too.
+# See docs/PLAN-ssh-keys-only-and-offnet-access.md.
+- name: Remove sshd drop-ins that shadow the fleet keys-only policy
+  ansible.builtin.file:
+    path: "/etc/ssh/sshd_config.d/{{ item }}"
+    state: absent
+  loop:
+    - 50-cloud-init.conf
+    - 00-shc-root-login.conf
+    - 99-hermes-hardening.conf
+  become: true
+  when: (hardening_mesh_up | bool) or (hardening_bootstrap_allow_public_ssh | bool)
+
+- name: Enforce keys-only SSH (managed file sorts first)
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/00-hermes-keys-only.conf
+    mode: "0644"
+    content: |
+      # Managed by hermes-orchestration roles/01-node-hardening (ADR-016 / keys-only).
+      # This file MUST sort first in sshd_config.d: sshd uses the FIRST value seen,
+      # so a lexically-earlier drop-in would otherwise win.
+      PasswordAuthentication {{ 'yes' if (hardening_ssh_password_auth | bool) else 'no' }}
+      PermitRootLogin {{ 'yes' if (hardening_ssh_permit_root | bool) else 'no' }}
+      PubkeyAuthentication yes
+      KbdInteractiveAuthentication {{ 'yes' if (hardening_ssh_password_auth | bool) else 'no' }}
+      ChallengeResponseAuthentication no
+      # AUDIT-2026-12-04 H1/L1: forwarding is unused on a fleet node and each
+      # enabled channel is extra sshd attack surface.
+      X11Forwarding no
+      AllowAgentForwarding no
+      # AUDIT-2026-12-04 H1 residual (2026-12-09): this was MISSING from the
+      # drop-in, so nodes inherited sshd's `yes` while the two lines above made
+      # the role read as hardened. Default stays `true` because ssh -L is a live
+      # dependency for signal-cli-tunnel and cw-router-tunnel; hosts that run no
+      # tunnel set hardening_ssh_allow_tcp_forwarding: false in host_vars.
+      AllowTcpForwarding {{ 'yes' if (hardening_ssh_allow_tcp_forwarding | bool) else 'no' }}
+      {% if not (hardening_ssh_password_auth | bool) %}
+      AuthenticationMethods publickey
+      {% endif %}
+  become: true
+  register: sshd_dropin
+  when: (hardening_mesh_up | bool) or (hardening_bootstrap_allow_public_ssh | bool)
+
+- name: Validate the rendered sshd config before reloading
+  ansible.builtin.command: /usr/sbin/sshd -t
+  become: true
+  changed_when: false
+  when: sshd_dropin.changed
+
+- name: Reload sshd
+  service: { name: ssh, state: reloaded }
+  become: true
+  when: sshd_dropin.changed
+
+# ── fail2ban + unattended-upgrades ───────────────────────────────────────────
+# Skip the start/enable under --check: the packages are installed by the apt
+# task above, which doesn't run in check mode, so the unit doesn't exist yet and
+# `service` would fail ("Could not find the requested service") — breaking the
+# mandatory deploy.sh --check pre-flight.
+- name: Enable fail2ban
+  service: { name: fail2ban, state: started, enabled: true }
+  become: true
+  when:
+    - hardening_fail2ban | bool
+    - not ansible_check_mode
+
+- name: Enable unattended-upgrades
+  service: { name: unattended-upgrades, state: started, enabled: true }
+  become: true
+  when:
+    - hardening_unattended_upgrades | bool
+    - not ansible_check_mode
+
+- name: Hardening summary
+  debug:
+    msg: >-
+      01-node-hardening: mesh_up={{ hardening_mesh_up }} ufw=enabled
+      public_ports={{ hardening_pub_ports | default([]) }}
+      public_ssh={{ hardening_bootstrap_allow_public_ssh }}
+
+# ── SSH keys-only drift check (report-only) ──────────────────────────────────
+- name: Install the ssh drift-check script
+  ansible.builtin.copy:
+    src: "{{ hardening_ssh_drift_script_src }}"
+    dest: "{{ hardening_ssh_drift_script_dest }}"
+    mode: "0755"
+  become: false
+  when: hardening_ssh_drift_cron | bool
+
+- name: Render the ssh drift-check cron (report-only; logs on drift)
+  ansible.builtin.copy:
+    dest: /etc/cron.d/hermes-ssh-drift
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by hermes-orchestration roles/01-node-hardening.
+      SHELL=/bin/bash
+      PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      MAILTO=""
+      {{ hardening_ssh_drift_schedule }} {{ hardening_ssh_drift_run_user }} {{ hardening_ssh_drift_script_dest }} --egress --self {{ fleet_node | default('') }} >/dev/null 2>&1 || logger -t ssh-drift "keys-only drift detected on $(hostname)"
+  become: true
+  when: hardening_ssh_drift_cron | bool

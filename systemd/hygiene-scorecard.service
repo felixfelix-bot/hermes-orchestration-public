@@ -1,0 +1,12 @@
+[Unit]
+Description=Weekly fleet-hygiene scorecard (report only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/hermes-orchestration/scripts/fleet/hygiene_scorecard.py
+Environment=HOME=%h
+WorkingDirectory=%h/hermes-orchestration
+StandardOutput=journal
+StandardError=journal

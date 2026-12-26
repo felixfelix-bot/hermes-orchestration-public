@@ -1,0 +1,22 @@
+---
+# 95-fleet-coordinator — thin control plane (headroom + chain leases).
+fleet_coordinator_enabled: true
+# Primary by default on node-f (physical access). Override on a standby host.
+fleet_coordinator_primary: "{{ inventory_hostname == 'node-f' }}"
+fleet_coordinator_port: 9110
+fleet_coordinator_host: "::"
+fleet_coordinator_server: "http://node-f.fips:9110"
+fleet_coordinator_client_server: >-
+  {{ ('http://127.0.0.1:' ~ fleet_coordinator_port)
+     if fleet_coordinator_primary | bool else fleet_coordinator_server }}
+
+# Relay the coordinator snapshot from the primary to the standbys.
+fleet_coordinator_replica_relay: "{{ inventory_hostname == 'node-a' }}"
+
+# Lease -> remote work integration.
+fleet_coordinator_place_host: node-a
+fleet_coordinator_executor: "{{ inventory_hostname in ['node-g', 'node-e', 'node-c'] }}"
+fleet_coordinator_execute_dry_run: false
+# Rollout gates: install/level the units but leave the timers stopped.
+fleet_coordinator_place_enabled: true
+fleet_coordinator_execute_enabled: true

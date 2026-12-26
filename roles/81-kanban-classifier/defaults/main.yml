@@ -1,0 +1,6 @@
+---
+# 81-kanban-classifier defaults
+kanban_classifier_enabled: true
+kanban_model_policy_enabled: true
+kanban_batch_queue_enabled: true
+kanban_backlog_triage_enabled: true

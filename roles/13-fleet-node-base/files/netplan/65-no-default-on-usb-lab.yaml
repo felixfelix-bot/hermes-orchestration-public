@@ -1,0 +1,25 @@
+# node-f network invariants (2026-10-25).
+#
+# WHY THIS FILE EXISTS
+#   On 2026-10-25 node-f had NO working IPv4 for hours. Every "no route to host"
+#   (github.com, 2fiat.com, jsr.io, ngit) traced to ONE line:
+#
+#     default via 192.0.2.78.1 dev enx9c69d3ca3cfe ... metric 5 linkdown
+#
+#   `enx9c69d3ca3cfe` is an ASIX USB-C->RJ45 adapter that was unplugged: state
+#   `no-carrier`, `unmanaged` (no netplan file owned it). It still held a stale
+#   DHCP lease with metric 5, which outranked every working route. All IPv4 was
+#   blackholed to a gateway on a dead cable while IPv6 kept working — so the box
+#   looked "half online" and every tool blamed its own network stack.
+#
+# THE RULE
+#   DHCP on this adapter must never provide a default route. It stays addressable
+#   for the lab subnet it serves; the default must come from a live uplink.
+network:
+  version: 2
+  ethernets:
+    enx9c69d3ca3cfe:
+      dhcp4: true
+      dhcp-identifier: mac
+      dhcp4-overrides:
+        use-routes: false

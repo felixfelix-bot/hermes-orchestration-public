@@ -1,0 +1,12 @@
+[Unit]
+Description=Nightly kanban loose-object gc (ADR-013)
+Documentation=file://%h/hermes-orchestration/docs/PLAN-kanban-inode-and-lab-runner-2026-10-06.md
+
+[Timer]
+OnCalendar=*-*-* 04:17:00
+RandomizedDelaySec=30min
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

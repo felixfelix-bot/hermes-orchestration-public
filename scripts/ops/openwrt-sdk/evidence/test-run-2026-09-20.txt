@@ -1,0 +1,33 @@
+---- static lint
+PASS  T1 lint flags detached docker run without --rm (rc=1)
+      | /home/fleet/.tmp/tmp.is6oNqD63I/fx/bad-helper.sh:5: R1 docker run detached without --rm — declared VOLUMEs (openwrt/sdk /builder) leak on every run
+      | /home/fleet/.tmp/tmp.is6oNqD63I/fx/bad-helper.sh:4: R2 docker rm without -v in a file that runs containers detached — anonymous volumes survive
+      | /home/fleet/.tmp/tmp.is6oNqD63I/fx/bad-helper.sh:7: R2 docker rm without -v in a file that runs containers detached — anonymous volumes survive
+      | 
+      | 3 finding(s). Safe pattern:
+      |   docker run -d --rm --name <ct> <image> sleep infinity
+      |   trap 'docker rm -f -v <ct> >/dev/null 2>&1 || true' EXIT
+      |   ...then assert: scripts/ops/openwrt-sdk/assert-no-dangling-sdk-volumes.sh
+PASS  T2 lint passes a --rm / docker rm -v helper
+PASS  T2b lint ignores prose in backticks / messages quoting the pattern
+---- tree lint (shell scripts in repo)
+PASS  T7 454 repo shell script(s) lint-clean
+---- live: reproduce the leak, guard must catch it
+PASS  T3 leak reproduced: docker rm -f left 1 dangling anonymous volume(s)
+PASS  T3 guard exits 1 recommending --rm/docker rm -v (rc=1)
+      | checked: baseline=/home/fleet/.tmp/tmp.i5AyWiBmux (0 volume(s) at snapshot time)
+      | ERROR sdk build left 1 unreferenced anonymous volume(s):
+      |   5ea1a4b82d07052ede24092e1a7f44df97bb62fe3a119a08bf462f65b6a3358b  labels={"com.docker.volume.anonymous":""}  created=2026-09-20T21:00:51+02:00  mount=/var/lib/docker/volumes/5ea1a4b82d07052ede24092e1a7f44df97bb62fe3a119a08bf462f65b6a3358b/_data
+      | CAUSE  the image declares a VOLUME (openwrt/sdk: /builder). `docker rm -f` does NOT remove it.
+      | FIX    docker run -d --rm --name <ct> <image>   (or `docker rm -f -v <ct>` on every exit path,
+      |        including the timeout path — see scripts/ops/openwrt-sdk/)
+      | REAP   docker volume rm 5ea1a4b82d07052ede24092e1a7f44df97bb62fe3a119a08bf462f65b6a3358b 
+PASS  T4 guard is quiet again after the volume is removed
+---- live: helper cleanup paths
+PASS  T5 helper ran the in-container build command (rc=0)
+PASS  T5 no new dangling volumes after a helper run
+PASS  T5 container reaped too
+PASS  T6 TIMEOUT path exercised (rc=124)
+PASS  T6 no new dangling volumes after the TIMEOUT path — this is the regression the card exists for
+---- summary
+pass=12 fail=0 skip=0

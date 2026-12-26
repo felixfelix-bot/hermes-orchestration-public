@@ -1,0 +1,83 @@
+---
+# 91-fleet-relay — a per-node Nostr relay (strfry behind nginx) reachable ONLY
+# over the fleet FIPS mesh, at the node's EXISTING identity:
+#
+#     ws://<node-npub>.fips:{{ relay_http_port }}
+#
+# Option A (manager decision, 2026-10-13). The upstream pattern adopted here is
+# jmcorgan/fips `examples/sidecar-nostr-relay` (strfry behind nginx, mesh-only
+# reachability, app isolated from host IPv4). What is NOT adopted is the second
+# FIPS identity: that example runs its own FIPS daemon in its own netns on host
+# ports 2121/8443 and serves a *new* `ws://<sidecar-npub>.fips:80`. On a fleet
+# node 2121/8443 are already the node's own mesh daemon (role 03-fips-mesh), and
+# a fresh sidecar npub is in no peer's `peers.allow` roster — so no peer could
+# reach it, and the card's own gate-6 verify (`nak req <node-npub>.fips`) plus
+# P2/P3/P5 (all addressed at the node npub) would break. The relay therefore
+# rides the EXISTING mesh and the node's EXISTING fleet key. See README.md.
+#
+# Data-driven (ADR-012): every value is rendered from inventory vars.
+relay_enabled: true
+
+# --- engine: strfry, built from source at a pinned tag ---------------------
+# strfry publishes NO GitHub release binaries (its /releases list is empty —
+# only git tags), so `get_url` on a release asset 404s. Verified 2026-10-13:
+#   curl -sI .../hoytech/strfry/releases/download/v0.9.6/strfry-linux-amd64 -> 404
+# (role 53-buzz-relay carries that same dead URL.) We therefore build strfry
+# from source using its documented Debian/Ubuntu recipe, pinned to a tag. This
+# needs no Rust toolchain — the listed deps are enough.
+relay_strfry_version: "1.1.3"
+relay_strfry_repo: "https://github.com/hoytech/strfry"
+relay_strfry_src: "/usr/local/src/strfry-{{ relay_strfry_version }}"
+relay_strfry_bin: /usr/local/bin/strfry
+# Stamp written only after a successful build+install; it is what makes the
+# build step idempotent (and a version bump rebuilds, since the path moves).
+relay_strfry_stamp: "/usr/local/share/fleet-relay/strfry-{{ relay_strfry_version }}"
+relay_build_jobs: "{{ ansible_processor_vcpus | default(2) }}"
+relay_strfry_build_deps:
+  - git
+  - g++
+  - make
+  - perl
+  - unzip
+  - libssl-dev
+  - zlib1g-dev
+  - liblmdb-dev
+  - libflatbuffers-dev
+  - libsecp256k1-dev
+  - libzstd-dev
+
+relay_name: "hermes-fleet-relay"
+relay_user: fleet-relay
+relay_data_dir: /var/lib/fleet-relay
+relay_conf_dir: /etc/fleet-relay
+relay_conf: "{{ relay_conf_dir }}/strfry.conf"
+relay_strfry_unit: fleet-relay-strfry
+
+# strfry listens on the loopback ONLY. nginx is the single mesh-facing edge, so
+# the engine is never directly reachable from any interface.
+relay_strfry_bind: "127.0.0.1"
+relay_strfry_port: 7777
+
+# --- mesh edge -------------------------------------------------------------
+# The edge binds ONLY the node's address on this interface — never a wildcard.
+relay_fips_iface: fips0
+relay_fips_dir: /etc/fips
+relay_http_port: 80
+relay_nginx_site: /etc/nginx/sites-available/fleet-relay
+relay_nginx_site_link: /etc/nginx/sites-enabled/fleet-relay
+
+# --- identity --------------------------------------------------------------
+# Relay npub = the node's EXISTING fleet identity (Option A), read at runtime
+# from /etc/fips/fips.pub. The nsec follows the fleet key convention and stays
+# on the node — it is never templated into the repo and never logged.
+relay_node_id: "{{ fleet_node | default(ansible_hostname) }}"
+relay_home_dir: "{{ home_dir | default(hermes_operator_home | default('/root')) }}"
+relay_nsec_path: "{{ relay_home_dir }}/.hermes/keys/hermes-ops/{{ relay_node_id }}.nsec"
+
+# --- outbox publication ----------------------------------------------------
+# Publish the node's kind 10002 relay list (NIP-65 outbox) and kind 0 profile,
+# signed with the node's own fleet identity. Requires nak on the node.
+relay_publish_events: true
+relay_nak_version: "0.21.2"
+relay_nak_url: "https://github.com/fiatjaf/nak/releases/download/v{{ relay_nak_version }}/nak-v{{ relay_nak_version }}-linux-amd64"
+relay_nak_bin: /usr/local/bin/nak

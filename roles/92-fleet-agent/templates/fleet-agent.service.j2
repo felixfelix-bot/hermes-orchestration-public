@@ -1,0 +1,36 @@
+# Managed by Ansible — role 92-fleet-agent. Do not edit in place.
+#
+# One publish tick, as a systemd USER unit: the agent reads the node's fleet
+# identity (~/.hermes/keys/hermes-ops) and the collector output, both owned by
+# the login user — a system unit would need those key perms handed to root.
+#
+# Netns (Option A, P1): the node's relay rides the node's EXISTING FIPS mesh, so
+# there is no separate namespace to enter. This unit runs in the node's single
+# namespace and publishes to the relay's mesh address.
+[Unit]
+Description=Hermes fleet telemetry + heartbeat publisher (P2, role 92-fleet-agent)
+# The relay binds the fips0 address that fips.service creates; without the
+# ordering a boot-time tick can fire before the edge exists and publish into
+# nothing.
+After=network-online.target fips.service
+Wants=network-online.target fips.service
+
+[Service]
+Type=oneshot
+# Refresh the CANONICAL collector first, then publish what it wrote. Collection
+# is not rebuilt in the agent — fleet_health.py owns it (swap-thrash rate +
+# metered drain included; see the P2 spec amendment).
+# --read-only: refresh the health file WITHOUT appending to the shared sample
+# ring. `fleet-health.timer` owns that ring; a second writer on a different
+# schedule corrupts the rate baselines it depends on (review MEDIUM, PR #811).
+ExecStartPre=/usr/bin/python3 %h/.hermes/scripts/{{ fleet_agent_collector }} --read-only
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/{{ fleet_agent_script }}
+Environment=HOME=%h
+# The self-target is the RAW fips0 address, not `ws://<npub>.fips`: a node
+# cannot resolve its OWN mesh name (measured on node-e — the local stub resolver
+# answers `server misbehaving` and nak exits 3). Peers can use the name; the
+# node itself must not.
+Environment=FLEET_RELAY_URL=ws://[{{ fleet_agent_fips_addr }}]:{{ fleet_agent_relay_port }}
+# Bounded: a wedged relay must not leave a stuck oneshot (the next tick is a
+# fresh attempt; the dashboard sees the node go stale, which is the point).
+TimeoutStartSec=120

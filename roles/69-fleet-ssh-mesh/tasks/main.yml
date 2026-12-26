@@ -1,0 +1,8 @@
+---
+# 69-fleet-ssh-mesh — single-play entry point.
+#
+# Ansible runs a role's tasks host-by-host in lock-step, so every member's
+# pubkey is registered (collect.yml) before any host tries to distribute
+# (distribute.yml). The canonical driver remains playbook-fleet-ssh-mesh.yml.
+- ansible.builtin.import_tasks: collect.yml
+- ansible.builtin.import_tasks: distribute.yml

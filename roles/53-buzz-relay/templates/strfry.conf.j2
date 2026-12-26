@@ -1,0 +1,16 @@
+# strfry relay (ADR-015) — managed by roles/53-buzz-relay.
+db = "{{ relay_data_dir }}"
+relay {
+    bind = "{{ relay_bind }}"
+    port = {{ relay_port }}
+    info {
+        name = "{{ relay_name }}"
+        description = "Hermes fleet operator relay"
+    }
+    # NIP-29 group chat: requires the strfry29 build/plugin. Enable when available.
+    {% if relay_enable_groups %}
+    writePolicy {
+        plugin = "{{ relay_data_dir }}/nip29-groups.js"
+    }
+    {% endif %}
+}

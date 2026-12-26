@@ -1,0 +1,117 @@
+---
+# Post-change verification. Run with: ansible-playbook … --tags verify
+# (a /tmp placement change can only be confirmed after a reboot.)
+#
+# This is the read-back the fleet agreement calls gate 6: the play's own RECAP is
+# a self-report, these assertions are evidence.
+
+- name: Read effective swappiness
+  ansible.builtin.command: sysctl -n vm.swappiness
+  register: _swappiness_now
+  changed_when: false
+  failed_when: false
+
+- name: Read active swap devices
+  ansible.builtin.command: swapon --show=NAME,PRIO --noheadings
+  register: _swap_now
+  changed_when: false
+  failed_when: false
+
+- name: Read zram devices
+  ansible.builtin.command: zramctl --noheadings
+  register: _zram_now
+  changed_when: false
+  failed_when: false
+
+- name: Read the /tmp mount
+  ansible.builtin.command: findmnt -no SOURCE,FSTYPE,SIZE /tmp
+  register: _tmp_now
+  changed_when: false
+  failed_when: false
+
+- name: Read the memory summary
+  ansible.builtin.command: free -m
+  register: _free_now
+  changed_when: false
+  failed_when: false
+
+- name: Show the current state
+  ansible.builtin.debug:
+    msg:
+      - "swappiness: {{ _swappiness_now.stdout | trim }}"
+      - "swap: {{ _swap_now.stdout_lines | default([], true) }}"
+      - "zram: {{ _zram_now.stdout_lines | default([], true) }}"
+      - "/tmp: {{ (_tmp_now.stdout | default('', true) | trim) or 'disk-backed (no tmpfs mount)' }}"
+      - "memory: {{ _free_now.stdout_lines | default([], true) }}"
+
+- name: Assert swappiness is tuned
+  ansible.builtin.assert:
+    that: _swappiness_now.stdout | trim | int == zram_swappiness | int
+    fail_msg: "swappiness is {{ _swappiness_now.stdout | trim }}, expected {{ zram_swappiness }}"
+  when: zram_enabled | bool
+
+- name: Assert zram is active SWAP, not merely a present device
+  # `zramctl` lists a device that has been SET UP but is not necessarily swapped
+  # on — a reset/restart path can leave /dev/zram0 configured and inactive, and
+  # a "device exists" assertion passes on it. Read swapon, which is the surface
+  # the kernel actually uses.
+  ansible.builtin.assert:
+    that:
+      - "'/dev/zram0' in (_swap_now.stdout | default(''))"
+      - _swap_now.stdout | default('') is search('/dev/zram0\\s+' ~ (zram_priority | string) ~ '\\s*$', multiline=True)
+    fail_msg: >-
+      /dev/zram0 is not active swap at priority {{ zram_priority }}. Present: {{
+      _swap_now.stdout_lines | default([], true) }}. The device may be set up but
+      not swapped on — start dev-zram0.swap, not just the setup unit.
+  when: zram_enabled | bool
+
+- name: Read the active zram algorithm
+  ansible.builtin.command: zramctl --output ALGORITHM --noheadings /dev/zram0
+  register: _zram_alg_now
+  changed_when: false
+  failed_when: false
+  when: zram_enabled | bool
+
+- name: Assert zram uses the configured algorithm
+  ansible.builtin.assert:
+    that: _zram_alg_now.stdout | trim == zram_algorithm
+    fail_msg: >-
+      zram is using '{{ _zram_alg_now.stdout | trim }}', expected
+      '{{ zram_algorithm }}'
+  when: zram_enabled | bool
+
+- name: Assert the swap-file backstop is active
+  ansible.builtin.assert:
+    that: memory_swap_file in (_swap_now.stdout | default(''))
+    fail_msg: "{{ memory_swap_file }} is not an active swap device"
+  when: memory_swap_enabled | bool
+
+- name: Assert /tmp is no longer a RAM disk
+  ansible.builtin.assert:
+    that: "'tmpfs' not in (_tmp_now.stdout | default(''))"
+    fail_msg: >-
+      /tmp is still a tmpfs mount — the mask is in place but this boot predates
+      it. Reboot, then re-run with --tags verify.
+  when: memory_tmp_mode == 'mask'
+
+- name: Assert the tmpfs /tmp is capped
+  ansible.builtin.assert:
+    that: "'tmpfs' in (_tmp_now.stdout | default(''))"
+    fail_msg: "/tmp is no longer a tmpfs mount, but memory_tmp_mode=cap"
+  when: memory_tmp_mode == 'cap'
+
+- name: Assert the build scratch root exists and is world-writable
+  ansible.builtin.stat:
+    path: "{{ memory_build_root }}"
+  register: _build_root
+  when: memory_tmpdir_enabled | bool
+
+- name: Fail when the TMPDIR target is missing or not a sticky dir
+  ansible.builtin.assert:
+    that:
+      - _build_root.stat.exists
+      - _build_root.stat.isdir
+      - _build_root.stat.mode == '1777'
+    fail_msg: >-
+      {{ memory_build_root }} is missing, not a directory, or not mode 1777
+  when: memory_tmpdir_enabled | bool

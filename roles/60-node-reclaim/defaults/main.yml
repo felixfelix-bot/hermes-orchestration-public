@@ -1,0 +1,10 @@
+---
+# 60-node-reclaim defaults (D-166).
+# node_reclaim_swappiness — declared per host in inventory. On a zram host the
+#   useful value is a high one (the kernel should compress into zram rather
+#   than drop page cache); 60 is the neutral fallback for nodes without zram.
+node_reclaim_swappiness: 60
+# zram device definition — mirrors /etc/default/zramswap.
+node_reclaim_zram_algo: zstd
+node_reclaim_zram_size_mb: 5595
+node_reclaim_zram_priority: 100

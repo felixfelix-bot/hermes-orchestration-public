@@ -1,0 +1,237 @@
+---
+# 13-fleet-node-base tasks (idempotent).
+
+- name: Stat the Hermes agent venv path
+  ansible.builtin.stat: { path: "{{ hermes_home }}/hermes-agent/venv" }
+  register: fleet_venv
+
+- name: Stat the nested uv venv (newer installer layout)
+  ansible.builtin.stat: { path: "{{ hermes_home }}/hermes-agent/.hermes" }
+  register: fleet_uvvenv
+
+- name: Normalize the Hermes venv layout (alias venv -> .hermes for uv installs)
+  ansible.builtin.file:
+    src: ".hermes"
+    dest: "{{ hermes_home }}/hermes-agent/venv"
+    state: link
+    force: false
+  when:
+    - not fleet_venv.stat.exists
+    - fleet_uvvenv.stat.isdir | default(false)
+
+- name: Stat ~/.local/bin/hermes
+  ansible.builtin.stat: { path: "{{ home_dir }}/.local/bin/hermes" }
+  register: fleet_localbin
+
+- name: Ensure ~/.local/bin exists
+  ansible.builtin.file: { path: "{{ home_dir }}/.local/bin", state: directory, mode: "0755" }
+
+- name: Ensure ~/.local/bin has a hermes launcher
+  ansible.builtin.file:
+    src: "{{ hermes_home }}/hermes-agent/venv/bin/hermes"
+    dest: "{{ home_dir }}/.local/bin/hermes"
+    state: link
+    force: false
+  when:
+    - not fleet_localbin.stat.exists
+    - fleet_venv.stat.exists or (fleet_uvvenv.stat.isdir | default(false))
+
+- name: Ensure the fleet ssh dir exists
+  ansible.builtin.file: { path: "{{ home_dir }}/.ssh", state: directory, mode: "0700" }
+
+- name: Generate the per-node fleet SSH key
+  ansible.builtin.command: >-
+    ssh-keygen -t ed25519 -N '' -C {{ fleet_node | default(inventory_hostname) }}@fleet
+    -f {{ home_dir }}/.ssh/{{ fleet_node_key }}
+  args:
+    creates: "{{ home_dir }}/.ssh/{{ fleet_node_key }}"
+
+- name: Register the fleet hub alias in ssh config
+  ansible.builtin.blockinfile:
+    path: "{{ home_dir }}/.ssh/config"
+    create: true
+    mode: "0600"
+    marker: "# {mark} ANSIBLE MANAGED fleet hub"
+    block: |
+      Host {{ fleet_hub_alias }}
+          HostName {{ fleet_hub_host }}
+          User {{ fleet_hub_user }}
+          IdentityFile {{ home_dir }}/.ssh/{{ fleet_node_key }}
+          IdentitiesOnly yes
+          StrictHostKeyChecking no
+
+- name: Publish the fleet pubkey (for hub authorization)
+  ansible.builtin.shell: "cat {{ home_dir }}/.ssh/{{ fleet_node_key }}.pub"
+  register: fleet_pub
+  changed_when: false
+  failed_when: false
+
+# ── Phase V (V1.2) — LAN-first node-b sshfs mount ──────────────────────────────
+# 2026-10-09: pre-flight reachability. The mount is only pinned when the hub is
+# actually up, so a converge can never (re)create the dead-sshfs wedge that
+# returned EIO / hung in D-state when node-b was offline.
+- name: Check the node-b hub is reachable before mounting
+  when: (fleet_node-b_mount | default(false)) | bool
+  ansible.builtin.wait_for:
+    host: "{{ fleet_node-b_lan_host }}"
+    port: 22
+    timeout: 6
+  register: fleet_node-b_reachable
+  failed_when: false
+  changed_when: false
+
+- name: Warn when the node-b mount is enabled but the hub is unreachable
+  when:
+    - (fleet_node-b_mount | default(false)) | bool
+    - fleet_node-b_reachable is not succeeded
+  ansible.builtin.debug:
+    msg: >-
+      WARN: fleet_node-b_mount=true but {{ fleet_node-b_lan_host }} is unreachable —
+      NOT mounting (a dead sshfs wedges every ~/… symlink: EIO / D-state).
+
+- name: LAN-first node-b mount (controller)
+  when:
+    - (fleet_node-b_mount | default(false)) | bool
+    - fleet_node-b_reachable is succeeded
+  block:
+    - name: Ensure the mountpoint exists
+      become: true
+      ansible.builtin.file:
+        path: "{{ fleet_node-b_mount_point }}"
+        state: directory
+        mode: "0755"
+
+    - name: Allow other users on fuse mounts
+      become: true
+      ansible.builtin.lineinfile:
+        path: /etc/fuse.conf
+        regexp: '^#?\s*user_allow_other\s*$'
+        line: user_allow_other
+        create: true
+        mode: "0644"
+
+    - name: Pin the mount to the LAN address (idempotent fstab line)
+      become: true
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: '^(?!#).*\s{{ fleet_node-b_mount_point }}\s+fuse\.sshfs\s'
+        line: >-
+          {{ fleet_node-b_mount_user }}@{{ fleet_node-b_lan_host }}:{{ fleet_node-b_mount_remote }}
+          {{ fleet_node-b_mount_point }} fuse.sshfs _netdev,noauto,x-systemd.automount,x-systemd.mount-timeout=30,IdentityFile={{ home_dir }}/.ssh/id_node-b,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,uid={{ fleet_node-b_mount_uid }},gid={{ fleet_node-b_mount_gid }},allow_other,StrictHostKeyChecking=no,noatime 0 0
+        backup: yes
+      register: fleet_node-b_fstab
+
+    - name: Reload systemd + refresh the automount after an fstab change
+      become: true
+      ansible.builtin.systemd:
+        name: "{{ fleet_node-b_automount_unit }}"
+        state: restarted
+        daemon_reload: true
+      failed_when: false
+      when: fleet_node-b_fstab.changed
+
+# ── LAN-first name resolution (mDNS) ─────────────────────────────────────────
+# Nodes on the same LAN switch (e.g. node-a + node-f) must reach each other
+# WITHOUT hair-pinning through the .fips mesh (metered WAN) or a VPS jump. Only
+# some nodes carried avahi/libnss-mdns, so `.local` names failed to resolve and
+# transfers fell back to the WAN. Install mDNS so `<host>.local` resolves on the
+# switch; .fips remains the mesh fallback for off-LAN peers.
+- name: Install mDNS resolver (avahi + libnss-mdns) for LAN-first resolution
+  become: true
+  ansible.builtin.apt:
+    name:
+      - avahi-daemon
+      - libnss-mdns
+    state: present
+    update_cache: false
+  failed_when: false
+  when: (fleet_mdns_enabled | default(true)) | bool
+
+- name: Ensure nsswitch resolves .local via mDNS (LAN-first)
+  become: true
+  ansible.builtin.lineinfile:
+    path: /etc/nsswitch.conf
+    regexp: '^hosts:'
+    line: 'hosts:          files mdns4_minimal [NOTFOUND=return] dns'
+    backup: yes
+  when: (fleet_mdns_enabled | default(true)) | bool
+
+- name: Enable and start avahi-daemon
+  become: true
+  ansible.builtin.systemd:
+    name: avahi-daemon
+    enabled: true
+    state: started
+  failed_when: false
+  when: (fleet_mdns_enabled | default(true)) | bool
+# ── 2026-10-09 — retire the node-b sshfs when disabled (idempotent cleanup) ─────
+# The 2026-10-09 outage: node-b was offline and the fstab automount kept retrying
+# the dead sshfs, so every access to a ~/… symlink onto /mnt/node-b-lexar returned
+# EIO / hung in D-state (rp5-shadow-health rc=OSError(5)). Disabling the flag now
+# also REMOVES the line and the automount so a converge cannot leave the wedge.
+- name: Retire the node-b sshfs when disabled
+  when: not ((fleet_node-b_mount | default(false)) | bool)
+  become: true
+  block:
+    - name: Remove any node-b sshfs fstab line (commented or not)
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: '^(#)?.*\s{{ fleet_node-b_mount_point }}\s+fuse\.sshfs\s'
+        state: absent
+        backup: true
+      register: fleet_node-b_removed
+
+    - name: Stop + disable the node-b automount unit
+      ansible.builtin.systemd:
+        name: "{{ fleet_node-b_automount_unit }}"
+        enabled: false
+        state: stopped
+        daemon_reload: true
+      failed_when: false
+
+    - name: Reload systemd after the fstab change
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: fleet_node-b_removed.changed
+
+# ── 2026-10-09 — local external store (replaces the node-b sshfs) ──────────────
+- name: Local external store (per-host)
+  when: (fleet_external_store | default(false)) | bool
+  become: true
+  block:
+    - name: Assert the store UUID is set
+      ansible.builtin.assert:
+        that: (fleet_external_store_uuid | length) > 0
+        fail_msg: fleet_external_store=true needs fleet_external_store_uuid
+
+    - name: Ensure the store mountpoint exists
+      ansible.builtin.file:
+        path: "{{ fleet_external_store_path }}"
+        state: directory
+        mode: "0755"
+
+    - name: Pin the store in fstab (UUID, nofail, NO automount)
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: '^UUID={{ fleet_external_store_uuid }}\s'
+        line: >-
+          UUID={{ fleet_external_store_uuid }} {{ fleet_external_store_path }} ext4
+          defaults,nofail,noatime,x-systemd.device-timeout=30 0 2
+        backup: true
+      register: fleet_ext_fstab
+
+    - name: "Mount the store (nofail — absent disk is a no-op, never a wedge)"
+      ansible.builtin.command: "mount {{ fleet_external_store_path }}"
+      changed_when: false
+      failed_when: false
+      when: fleet_ext_fstab.changed
+
+    - name: Store sentinel + ownership + cw-offload dir
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: "{{ item.state }}"
+        owner: "{{ fleet_external_store_uid }}"
+        group: "{{ fleet_external_store_gid }}"
+      loop:
+        - { path: "{{ fleet_external_store_path }}/.cw-store", state: touch }
+        - { path: "{{ fleet_external_store_path }}/cw-offload", state: directory }

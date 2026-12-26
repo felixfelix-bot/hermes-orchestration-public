@@ -1,0 +1,32 @@
+---
+# 20-operator-responder defaults — D-129 responder election.
+buzz_nsec_path: "~/.hermes/keys/hermes-ops/node-b.nsec"
+buzz_profile: worker-base
+buzz_agent_name: "{{ responder_agent_name | default('Klaus') }}"
+buzz_all_groups: "{{ responder_all_groups | default(true) }}"
+# 2026-10-19: default was 6 s. Each poll spawns `nak req` (100% CPU burst -> fans ramp)
+# and a fresh wss TLS session to a PUBLIC relay (203.0.113.128.51, metered) — ~10k
+# sessions/day/node fleet-wide. 60 s cuts that 10x with acceptable operator-reply latency.
+# Set responder_poll_s to override per-node.
+buzz_poll_s: "{{ responder_poll_s | default(60) }}"
+# coordination group id: inventory override, else versioned state/fleet/coord_group.json
+buzz_coord_group: "{{ fleet_coord_group_id | default('') }}"
+buzz_election_enabled: true
+buzz_claim_window_s: "{{ responder_claim_window_s | default(2) }}"
+buzz_stale_after_s: "{{ responder_stale_after_s | default(120) }}"
+buzz_min_headroom: "{{ responder_min_headroom | default(0.05) }}"
+buzz_hysteresis: "{{ responder_hysteresis | default(0.15) }}"
+buzz_tag_grace_s: "{{ responder_tag_grace_s | default(30) }}"
+buzz_claim_ttl_s: "{{ responder_claim_ttl_s | default(30) }}"
+buzz_reply_timeout_s: 240
+buzz_max_reply_chars: 4000
+buzz_operator_group: "1389391e-6721-4a3f-9e44-2bbd2f26ddf0"
+buzz_operator_pubkey: "redacted-pubkey"
+
+# Heartbeat cadence. 30 s was the original value and it is WRONG on a metered
+# uplink: every tick ships the coordination ledger to every peer. Measured
+# 2026-10-18, the ledger had reached 9.96 MB and 6 peers x 120 pushes/h burned
+# 7.17 GB/h (the operator lost ~5 GB of metered data in one hour). The delta
+# ship makes an idle tick ~free, but a 30 s liveness signal is still far more
+# than the fleet needs; 5 minutes keeps the signal and cuts the ceiling 10x.
+fleet_heartbeat_interval_s: 300

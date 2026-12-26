@@ -1,0 +1,17 @@
+[Unit]
+Description=Fleet coordinator (thin control plane)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.hermes/scripts/fleet_coordinator.py --serve --host {{ fleet_coordinator_host }} --port {{ fleet_coordinator_port }}
+Restart=on-failure
+RestartSec=5
+Environment=HOME=%h
+Environment=PATH=%h/.hermes/hermes-agent/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+MemoryMax=512M
+CPUQuota=50%
+
+[Install]
+WantedBy=default.target

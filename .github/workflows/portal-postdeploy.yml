@@ -1,0 +1,44 @@
+name: portal-postdeploy
+# Post-deploy verification of the TollGate captive portal.
+# RUNNER MODEL: the physical lab is NOT reachable from GitHub-hosted runners, so
+# this workflow runs ONLY the cloud-lab (shc/gcloud) path. Physical-lab portal
+# verification is a LOCAL target: `make verify-router` (see the Makefile).
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "PR number (cloud-lab deploy target)"
+        required: false
+      backend:
+        description: "go | rust"
+        default: go
+        required: false
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  cloud-lab-portal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout router test framework
+        uses: actions/checkout@v4
+        with:
+          repository: OpenTollGate/physical-router-test-automation
+          path: prta
+      - name: Cloud-lab portal verification (shc)
+        working-directory: prta
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          TOLLGATE_BACKEND: ${{ inputs.backend || 'go' }}
+        run: |
+          python3 -c "import sys; print(sys.version)"
+          if [ -n "${{ inputs.pr }}" ]; then
+            python3 scripts/cloud-lab.py submit --pr "${{ inputs.pr }}" --publish
+          else
+            python3 scripts/cloud-lab.py submit --publish
+          fi

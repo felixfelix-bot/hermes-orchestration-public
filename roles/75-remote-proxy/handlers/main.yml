@@ -1,0 +1,9 @@
+---
+# Handlers for 75-remote-proxy. Use the CLI (not the systemd module) to avoid
+# user-bus-over-SSH hangs — see tasks/main.yml design notes.
+
+- name: restart zai-proxy
+  command: systemctl --user restart zai-proxy.service
+
+- name: restart resource-monitor
+  command: systemctl --user restart resource-monitor.service

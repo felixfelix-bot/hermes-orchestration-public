@@ -1,0 +1,78 @@
+---
+# 65-router-bench-gateway — install the gateway dispatcher + framework + caps.
+- name: Assert a Debian-family gateway host
+  assert:
+    that: ansible_os_family == "Debian"
+  when: ansible_os_family is defined
+
+- name: Gateway prerequisites
+  apt:
+    name: [git, curl, jq, python3-venv, openssh-client, sshpass]
+    state: present
+    update_cache: true
+  become: true
+
+- name: Ensure hermes scripts/bot dirs
+  file: { path: "{{ item }}", state: directory, mode: "0755" }
+  loop: ["{{ hermes_home }}/scripts", "{{ bot_dir }}"]
+
+- name: Install router-bench dispatcher
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/router_bench_test.sh"
+    dest: "{{ router_bench_gatekeeper_script }}"
+    mode: "0755"
+
+# Config-as-code for the lab venues (2026-10-06). The dispatcher sources this at
+# run time, so the venue list/selection is data, not code.
+- name: Render the lab-venue config
+  copy:
+    dest: "{{ bot_dir }}/router_bench.env"
+    mode: "0644"
+    # `${VAR:-default}` keeps an explicit caller override (e.g. the workflow
+    # passing ROUTER_BENCH_LAB=lxd) working when the dispatcher sources this.
+    content: |
+      ROUTER_BENCH_LAB=${ROUTER_BENCH_LAB:-{{ router_bench_lab_default }}}
+      ROUTER_BENCH_LAB_ORDER=${ROUTER_BENCH_LAB_ORDER:-"{{ router_bench_lab_order }}"}
+      ROUTER_BENCH_LAB_HOST=${ROUTER_BENCH_LAB_HOST:-{{ router_bench_labs | selectattr('name','equalto','bare') | map(attribute='host') | list | first }}}
+      ROUTER_BENCH_LAB_HOST_FALLBACK=${ROUTER_BENCH_LAB_HOST_FALLBACK:-{{ router_bench_labs | selectattr('name','equalto','bare') | map(attribute='fallback', default='') | list | first }}}
+      ROUTER_BENCH_LXD_HOST=${ROUTER_BENCH_LXD_HOST:-{{ router_bench_labs | selectattr('name','equalto','lxd') | map(attribute='host') | list | first }}}
+      ROUTER_BENCH_LXD_HOST_FALLBACK=${ROUTER_BENCH_LXD_HOST_FALLBACK:-{{ router_bench_labs | selectattr('name','equalto','lxd') | map(attribute='fallback', default='') | list | first }}}
+      ROUTER_BENCH_LXD_FRAMEWORK_REF=${ROUTER_BENCH_LXD_FRAMEWORK_REF:-{{ router_bench_lxd_framework_ref }}}
+      ROUTER_BENCH_PHYSICAL_IP=${ROUTER_BENCH_PHYSICAL_IP:-{{ router_bench_physical_ip }}}
+  when: router_bench_labs is defined
+
+- name: Clone the test framework (pinned)
+  git:
+    repo: "{{ router_bench_framework_repo }}"
+    dest: "{{ router_bench_src }}"
+    version: "{{ router_bench_framework_ref }}"
+    depth: 1
+    force: true
+
+# Advertise the capability so the router-bench-gateway singleton is leased only
+# to nodes that can actually reach a target (fleet_queue.fit_ok reads this file).
+- name: Advertise gateway capabilities (fleet fit)
+  shell: |
+    python3 - <<'PY'
+    import json, os
+    p = os.path.expanduser("~/.hermes/bot/fleet_fit.json")
+    d = json.load(open(p)) if os.path.exists(p) else {}
+    c = set(d.get("capabilities", []))
+    c.update({{ router_bench_capabilities | to_json }})
+    d["capabilities"] = sorted(c)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    open(p, "w").write(json.dumps(d, indent=1))
+    PY
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+- name: Gateway summary
+  debug:
+    msg:
+      - "gateway dispatcher: {{ router_bench_gatekeeper_script }}"
+      - "framework: {{ router_bench_src }} @ {{ router_bench_framework_ref }}"
+      - "lab venues: {{ router_bench_labs | map(attribute='name') | join(', ') }} (default={{ router_bench_lab_default }}, order={{ router_bench_lab_order }})"
+      - "physical: {{ router_bench_physical_ip }}"
+      - "caps: {{ router_bench_capabilities | join(', ') }}"
+  when: router_bench_labs is defined

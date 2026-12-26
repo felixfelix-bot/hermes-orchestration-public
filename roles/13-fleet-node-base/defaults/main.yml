@@ -1,0 +1,40 @@
+---
+# 13-fleet-node-base — normalize the Hermes agent layout + provision the per-node
+# fleet SSH identity used for the shared board pull and cross-node repair (Phase T).
+#
+# Why: newer Hermes installers create a uv venv at ~/.hermes/hermes-agent/.hermes/
+# (launcher .hermes/bin/hermes) instead of venv/, which breaks everything that
+# assumes venv/bin/{python,hermes}. And nodes need their OWN key to reach the
+# board hub (a public key copied in at onboarding has no matching private key).
+fleet_hub_alias: node-b
+fleet_hub_host: "192.0.2.2.32"
+fleet_hub_user: "fleet"
+# NOTE: named fleet_node_key (not fleet_ssh_key) to avoid colliding with the
+# per-host inventory var `fleet_ssh_key` (the controller's key path).
+fleet_node_key: "id_fleet"
+# Phase V (V1.2) — LAN-first node-b sshfs mount on the controller. The mount used
+# to point at node-b's NetBird IP, so SDK/board reads crossed the WAN even though
+# node-b is on the same switch; this pins the LAN address and keeps the mount off
+# the metered path. Enabled per-host (node-a); NetBird is the manual fallback.
+fleet_node-b_mount: false
+fleet_node-b_lan_host: "192.0.2.2.32"
+fleet_node-b_mount_user: "fleet"
+fleet_node-b_mount_remote: "/mnt"
+fleet_node-b_mount_point: "/mnt/node-b-lexar"
+fleet_node-b_automount_unit: "mnt-node-b\\x2dlexar.automount"
+fleet_node-b_mount_uid: "1001"
+fleet_node-b_mount_gid: "1001"
+
+# LAN-first name resolution (mDNS): resolve `<host>.local` on the switch so
+# same-LAN transfers don't hair-pin through the .fips mesh (metered WAN).
+fleet_mdns_enabled: true
+# 2026-10-09 — local external store (replaces the node-b sshfs). A USB ext4 disk
+# mounted by UUID with `nofail` and NO automount: if the disk is absent the
+# mountpoint stays empty, symlinks resolve to a fast ENOENT, and nothing writes
+# into `/`. The store is portable ext4 (move the disk to another box to read it).
+# Enabled per-host (node-a) via fleet_external_store + the disk's UUID.
+fleet_external_store: false
+fleet_external_store_uuid: ""
+fleet_external_store_path: "/mnt/cw-store"
+fleet_external_store_uid: "1001"
+fleet_external_store_gid: "1001"

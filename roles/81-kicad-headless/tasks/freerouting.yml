@@ -1,0 +1,142 @@
+---
+# freerouting: Specctra DSN autorouter, installed as an OPTIONAL alternative
+# router. Never a replacement for the project's own gates.
+#
+# MEASURED 2026-11-08 on the balloon hub (15 opens, board e00b98e7):
+#   full S1 (0.200/0.200)     -> 46 unrouted, 82 violations          REJECTED
+#   S1 loosened               -> 10 opens, 63 violations; the five
+#                                "wins" route through C10 at 0.000 mm  REJECTED
+# So freerouting is reproducible and available, and its output must still pass
+# the same DRC + reachability gates as any other routing. On this board it is
+# currently not usable at all. Installing it does not change that.
+#
+# LATER, AND THE REASON IT IS WORTH KEEPING: its wholesale output is refused, but
+# the four routes that close opens are legal. Extracting those four as templates and
+# applying only them took the live board 15 -> 11 opens (FR3NETS). The router is
+# useful as a route GENERATOR, not as a route ADOPTER.
+#
+# WHY THE JAR AND NOT THE NATIVE BINARY. The published freerouting-cli native
+# image crashes on a board this size:
+#   com.oracle.svm.core.jdk.UnsupportedFeatureError:
+#     SerializationConstructorAccessor class not found for declaringClass:
+#     app.freerouting.board.model.items.ComponentOutline
+# The same version run as `java -jar freerouting-<v>.jar` completes in ~19 min.
+# The jar is pinned by sha256 because role 81's own doctrine forbids floating
+# upstream binaries.
+
+- name: Ensure a Java runtime is present for freerouting
+  ansible.builtin.apt:
+    name: default-jre-headless
+    state: present
+    update_cache: true
+    cache_valid_time: 86400
+
+- name: Create the freerouting install root
+  ansible.builtin.file:
+    path: "{{ freerouting_root }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# force: true, not false. With force: false a pin bump -- a new version or a corrected
+# sha256 -- never re-downloads, so the file on disk keeps its old contents, the checksum
+# can never be re-verified, and the version read-back below fails forever with no way to
+# self-heal short of deleting the file by hand. That is the same defect 79-build-runner
+# documents for its own archives. get_url still skips the transfer when the existing
+# file already matches the checksum, so this is idempotent, not wasteful.
+#
+# CHECK MODE: skipped entirely. Under --check the directory above is only simulated, so
+# get_url fails with "Destination ... does not exist". scripts/deploy.sh runs --check
+# before apply and aborts on failure, so an unguarded download makes the role permanently
+# unappliable on a fresh host.
+- name: Download the pinned freerouting jar
+  ansible.builtin.get_url:
+    url: "{{ freerouting_jar_url }}"
+    dest: "{{ freerouting_root }}/freerouting-{{ freerouting_version }}.jar"
+    checksum: "sha256:{{ freerouting_jar_sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+    force: true
+  when: not ansible_check_mode
+
+# Two things this wrapper MUST do, both measured on node-f against 2.5.0:
+#
+# 1. --gui.enabled=false is required for a headless run, not cosmetic. Without it the JVM
+#    build warns "Couldn't get screen resolution" and can block in GUI init where there is
+#    no X server. It is not a valid property in every build, so the earlier
+#    --analytics.enabled=false flag was checked and removed: 2.5.0 reported
+#        WARN Unknown settings property: analytics.enabled
+#    while the tracking call to api.freerouting.app fired anyway (HTTP 403). The flag was
+#    invalid AND ineffective, so it implied a phone-home was suppressed when it was not.
+#    Do not re-add it without re-measuring.
+#
+# 2. The missing-jar guard. A wrapper that execs java on a path that does not exist
+#    produces a JVM error on every invocation and reads as a broken tool rather than a
+#    missing install. Fail with an actionable message instead.
+- name: Install the freerouting wrapper
+  ansible.builtin.copy:
+    dest: /usr/local/bin/freerouting
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      # Installed by ansible role 81-kicad-headless (tasks/freerouting.yml).
+      # The native freerouting-cli build of this version crashes with a GraalVM
+      # serialization error on large boards; the jar on the JVM does not.
+      set -eu
+      JAR="{{ freerouting_root }}/freerouting-{{ freerouting_version }}.jar"
+      if [ ! -f "$JAR" ]; then
+        echo "freerouting: $JAR is missing; re-run ansible playbook-kicad-headless.yml" >&2
+        exit 127
+      fi
+      exec java -Djava.awt.headless=true -jar "$JAR" --gui.enabled=false "$@"
+
+- name: Check the freerouting wrapper is present and executable
+  ansible.builtin.stat:
+    path: /usr/local/bin/freerouting
+  register: freerouting_wrapper
+
+# PROBE GUARD, both halves needed. `when: not ansible_check_mode` is the important one:
+# this task carries check_mode: false, which means it executes for real even under --check.
+# On a host where the role has not yet been applied the wrapper is absent, `test -x` fails,
+# and the role fails its OWN pre-flight -- permanently unappliable, because deploy.sh runs
+# --check first and aborts on failure. The existence guard alone is not enough either:
+# under --check the wrapper IS copied (a plain file copy is simulated by Ansible) while the
+# jar is not downloaded, so the wrapper exists and its jar does not.
+- name: Read back the installed version from the wrapper itself
+  ansible.builtin.shell: |
+    set -eu
+    test -x /usr/local/bin/freerouting
+    java -version 2>&1 | head -1
+    # The jar prints "Freerouting v2.5.0", NOT "Freerouting CLI v..." -- the native
+    # binary is the one that says CLI. The first version of this probe grepped for
+    # "Freerouting CLI" and therefore matched NOTHING while the task still reported
+    # ok, which is a read-back that proves nothing. Match the string that is actually
+    # emitted, and FAIL if it is absent.
+    ver="$(/usr/local/bin/freerouting --help 2>&1 | grep -oE "Freerouting v[0-9.]+" | head -1)"
+    test -n "$ver" || { echo "freerouting did not identify itself" >&2; exit 1; }
+    echo "$ver"
+  register: freerouting_readback
+  changed_when: false
+  failed_when: freerouting_readback.rc != 0
+  check_mode: false
+  when: not ansible_check_mode and freerouting_wrapper.stat.exists | default(false)
+
+- name: Assert the installed version matches the pin
+  ansible.builtin.assert:
+    that:
+      - freerouting_version in freerouting_readback.stdout
+    fail_msg: >-
+      freerouting read-back says {{ freerouting_readback.stdout | trim }} but the pin is
+      {{ freerouting_version }}. If the download was skipped the on-disk jar is stale;
+      get_url uses force: true so a re-run will correct it.
+    quiet: true
+  when: not ansible_check_mode and freerouting_wrapper.stat.exists | default(false)
+
+- name: Report freerouting readiness
+  ansible.builtin.debug:
+    msg: "freerouting read-back: {{ freerouting_readback.stdout_lines }}"
+  when: not ansible_check_mode and freerouting_wrapper.stat.exists | default(false)

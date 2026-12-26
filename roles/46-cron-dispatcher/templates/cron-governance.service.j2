@@ -1,0 +1,19 @@
+[Unit]
+Description=Cron governance: expiry + agent-allowlist enforcement
+
+[Service]
+Type=oneshot
+{# t_e2f5577b: the unit is rendered per host from {{ cron_hermes_home }} (the
+   inventory's live cron store selection: ~/.hermes everywhere except node-a,
+   whose override is the manager PROFILE home). The previous static unit
+   hard-coded ~/.hermes/profiles/manager for both the scripts and the store, so
+   on every default-home host the guards audited a store that does not exist
+   and the hard agent-allowlist enforcement silently no-oped while the timer
+   kept firing. HERMES_HOME is pinned to the same home so the guards'
+   independent fallback resolution cannot point somewhere else. #}
+Environment="HERMES_HOME={{ cron_hermes_home }}"
+# Expiry: disable jobs past their expires_at (no-op until jobs declare one).
+ExecStart={{ cron_hermes_home }}/scripts/cron_expiry.py --apply --expiries {{ bot_dir }}/cron_expiries.json --jobs {{ cron_hermes_home }}/cron/jobs.json
+# Agent allowlist: HARD ENFORCEMENT (operator decision 2026-09-17, Phase K5).
+# Disables agent cron jobs not on the allowlist (reversible; backup written).
+ExecStart={{ cron_hermes_home }}/scripts/cron_agent_guard.py --apply --allowlist {{ bot_dir }}/cron_direct_allowlist.json --jobs {{ cron_hermes_home }}/cron/jobs.json

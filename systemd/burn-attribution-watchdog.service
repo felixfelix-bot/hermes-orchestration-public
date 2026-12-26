@@ -1,0 +1,11 @@
+[Unit]
+Description=Assert burn-attribution writer freshness; re-run the writer when stale
+Documentation=file://%h/hermes-orchestration/docs/PLAN-recurrence-prevention.md
+
+[Service]
+Type=oneshot
+# --quiet: silent while healthy (no timer log spam)
+# --alert: post to the operator when stale
+# --heal:  re-run the writer once (its single-writer lock makes a collision
+#          with the 6-hourly cron rebuild impossible)
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/burn_attribution_watchdog.py --quiet --alert --heal

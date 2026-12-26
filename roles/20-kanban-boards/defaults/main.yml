@@ -1,0 +1,26 @@
+---
+# 20-kanban-boards — one board per repo (durable queue) + the dispatcher's own
+# caps, as config-as-code.
+#
+# WHY THE CAPS LIVE HERE (t_807d2ba9, 2026-10-10): `kanban.max_spawn`,
+# `kanban.max_in_progress` and `kanban.max_in_progress_per_profile` existed ONLY
+# as live edits in ~/.hermes/profiles/manager/config.yaml. No role set them, so a
+# converge could not restore them and nothing on disk recorded the intent —
+# meanwhile the GLOBAL ~/.hermes/config.yaml carried a DIFFERENT value set
+# (max_in_progress 3 / max_spawn 2 + a per-profile dict), so which caps the fleet
+# actually ran with depended on which file a reader looked at.
+#
+# Interaction that makes the drift dangerous (verified against the dispatcher's
+# behaviour, see state/manager/skills/devops/kanban-orchestrator/SKILL.md:435):
+# the manager profile's FLAT `max_in_progress_per_profile` overrides the global
+# per-profile dict for ALL profiles. A flat 2 here silently caps every worker
+# lane at 2 no matter what the global dict says.
+#
+# Values are the ones live on the manager node (node-a) as of 2026-10-11, so
+# converging this role is a no-op there and only ever restores intent. Per-node
+# overrides go in inventory.ini or host_vars/<node>.yml (same pattern as
+# fleet_disk_reserve_gb and the state_db_snapshot_* budget).
+kanban_caps_profile: manager
+kanban_max_in_progress: 6
+kanban_max_spawn: 4
+kanban_max_in_progress_per_profile: 2

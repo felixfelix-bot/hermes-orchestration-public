@@ -1,0 +1,109 @@
+---
+# swap-file backstop behind zram. Gated by memory_swap_enabled (default off).
+#
+# TWO DEFECTS THIS AVOIDS, both found by reading a third-party role that did the
+# obvious thing (swapoff || true; rm; mkswap; swapon):
+#
+#  1. `swapoff` is NOT best-effort. If it fails, the pages it could not move are
+#     still in the file, and the next task deletes that file. On a box whose swap
+#     is full — exactly when you are tempted to resize it — that is silent data
+#     loss. Here a failed swapoff ABORTS before anything is unlinked.
+#  2. Resizing is not the only reason to run. If the file is already the right
+#     size but the device is simply not active (bad fstab, a manual swapoff), a
+#     size-only guard converges to "correct file, still no swap" and only the
+#     verify pass notices. Activation is therefore its own gated step.
+#
+# Precondition (documented, not enforced): swapped-out pages must fit in RAM
+# while the old swap is torn down. Check `free -h` against `swapon --show`.
+
+- name: Read active swap devices
+  ansible.builtin.command: swapon --show=NAME --noheadings
+  register: _swap_active
+  changed_when: false
+  failed_when: false
+  become: true
+  when: memory_swap_enabled | bool
+
+- name: Stat the swap file
+  ansible.builtin.stat:
+    path: "{{ memory_swap_file }}"
+  register: _swap_stat
+  become: true
+  when: memory_swap_enabled | bool
+
+- name: Decide whether the file needs rebuilding
+  ansible.builtin.set_fact:
+    _swap_needs_rebuild: >-
+      {{ (not _swap_stat.stat.exists) or
+         ((_swap_stat.stat.size | default(0) | int) !=
+          (memory_swap_size_mb | int * 1024 * 1024)) }}
+  when: memory_swap_enabled | bool
+
+- name: Deactivate the old swap before touching it
+  ansible.builtin.command: "swapoff {{ memory_swap_file }}"
+  register: _swap_off
+  changed_when: _swap_off.rc == 0
+  # NOT failed_when: false. A swapoff that cannot move its pages must stop the
+  # play here, while the file still exists and still holds them.
+  failed_when: >-
+    _swap_off.rc != 0 and
+    (memory_swap_file in (_swap_active.stdout | default('')))
+  become: true
+  when:
+    - memory_swap_enabled | bool
+    - _swap_needs_rebuild
+    - memory_swap_file in (_swap_active.stdout | default(''))
+
+- name: Rebuild the swap file at {{ memory_swap_size_mb }} MiB
+  when:
+    - memory_swap_enabled | bool
+    - _swap_needs_rebuild | bool
+  become: true
+  block:
+    - name: Remove the old swap file
+      ansible.builtin.file:
+        path: "{{ memory_swap_file }}"
+        state: absent
+
+    - name: Create the swap file
+      ansible.builtin.command: "fallocate -l {{ memory_swap_size_mb }}M {{ memory_swap_file }}"
+      changed_when: true
+
+    - name: Tighten swap file permissions
+      ansible.builtin.file:
+        path: "{{ memory_swap_file }}"
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Format the swap file
+      ansible.builtin.command: "mkswap {{ memory_swap_file }}"
+      changed_when: true
+
+- name: Activate swap at priority {{ memory_swap_priority }}
+  ansible.builtin.command: "swapon --priority {{ memory_swap_priority }} {{ memory_swap_file }}"
+  register: _swap_on
+  changed_when: _swap_on.rc == 0
+  become: true
+  when:
+    - memory_swap_enabled | bool
+    - memory_swap_file not in (_swap_active.stdout | default('')) or
+      (_swap_needs_rebuild | bool)
+
+- name: Register the swap file in /etc/fstab
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    regexp: '^\s*{{ memory_swap_file | regex_escape }}\s+none\s+swap\s+'
+    line: "{{ memory_swap_file }} none swap sw,pri={{ memory_swap_priority }} 0 0"
+    state: present
+    backup: true
+  become: true
+  when: memory_swap_enabled | bool
+
+- name: Confirm the backstop is active
+  ansible.builtin.command: swapon --show=NAME --noheadings
+  register: _swap_final
+  changed_when: false
+  become: true
+  failed_when: "memory_swap_file not in (_swap_final.stdout | default(''))"
+  when: memory_swap_enabled | bool

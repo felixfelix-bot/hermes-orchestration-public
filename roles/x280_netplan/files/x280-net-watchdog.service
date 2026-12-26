@@ -1,0 +1,6 @@
+[Unit]
+Description=node-f network watchdog (fleet SSID + wired management route)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/node-f-net-watchdog.sh

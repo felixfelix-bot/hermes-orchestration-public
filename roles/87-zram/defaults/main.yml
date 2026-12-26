@@ -1,0 +1,59 @@
+---
+# 87-zram — memory & temp-space hygiene for fleet laptops and small nodes.
+#
+# Scope: zram compressed swap (always), plus OPTIONAL layers the operator turns
+# on per host: a swap-file backstop, /tmp off the RAM disk (or capped), TMPDIR
+# redirection for build scratch, tmpfiles ageing, and a usage guard.
+#
+# WHY THE OPTIONAL LAYERS DEFAULT TO OFF. Every one of them changes host
+# behaviour in a way that outlives the converge (/tmp across reboots, a
+# multi-GiB file on disk, where every compiler writes its cache). A fleet role
+# may not silently repartition a node's storage semantics; the host opts in.
+#
+# Self-gating: a host is untouched unless `zram_enabled: true` is set on its
+# inventory line. On a zram host the kernel should compress pages into zram
+# rather than drop page cache, so vm.swappiness is raised and vm.page-cluster
+# is pinned to 0 (zram is a random-access device — readahead is pure waste).
+# This mirrors the fleet's D-166 zram-swappiness convention (value 100).
+zram_enabled: false
+zram_percent: 50              # zram-size = ram * zram_percent / 100
+zram_algorithm: zstd
+zram_priority: 100
+zram_swappiness: 100
+zram_page_cluster: 0
+
+# ── swap-file backstop (optional) ──────────────────────────────────────────
+# A low-priority file behind zram, for when compressed swap still runs out.
+# Sizing it writes a file that large to disk, so it is opt-in per host.
+memory_swap_enabled: false
+memory_swap_file: /swap.img
+memory_swap_size_mb: 8192
+memory_swap_priority: 10
+
+# ── /tmp (optional) ───────────────────────────────────────────────────────
+# none = leave /tmp exactly as the distro set it up (default)
+# mask = /tmp becomes a plain directory on the root filesystem
+# cap  = keep the RAM disk but bound it, so an overrun fails with ENOSPC
+#        instead of silently consuming RAM until the box thrashes
+memory_tmp_mode: none
+memory_tmp_cap_size: 4G
+memory_tmp_age_days: 2
+
+# Ageing of disk-backed tmp dirs. When memory_tmp_mode != none this overrides
+# the vendor rule for /tmp. /var/tmp ageing is a SEPARATE decision: the FHS
+# expects it to persist, and Ubuntu ships that rule commented out.
+memory_var_tmp_age_days: 0    # 0 = do not manage /var/tmp ageing
+
+# ── build scratch (optional) ──────────────────────────────────────────────
+memory_tmpdir_enabled: false
+memory_build_root: /var/tmp/build
+memory_build_age_days: 7
+# Exporting GOCACHE/GOTMPDIR/CARGO_TARGET_DIR from a memory role rewrites where
+# every user's toolchain writes its cache. Off by default; a TMPDIR export alone
+# is enough for the tools that honour it.
+memory_tool_cache_exports: false
+
+# ── usage guard (optional) ────────────────────────────────────────────────
+memory_guard_enabled: false
+memory_guard_threshold_pct: 70
+memory_guard_calendar: daily

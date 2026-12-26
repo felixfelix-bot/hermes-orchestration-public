@@ -1,0 +1,19 @@
+2026-09-20 20:31:15 === docker dangling check pre-flight ===
+2026-09-20 20:31:15 === start; before: /dev/nvme0n1p2 249792131072 205564043264 31464771584  87% / ===
+2026-09-20 20:31:15 SKIP-volume-not-dangling 759e9a62df9f729d29aed869b0f36381a3f3abbba6e8c85baeea35fb8b9513dc
+2026-09-20 20:31:15 SKIP-volume-not-dangling a8f959dea0f54dbc756779a20a698595d6122b4673c1187707f069f3f5fe72a6
+2026-09-20 20:31:15 SKIP-volume-not-dangling aa15e0dcb284202b386d8f6fd6ec8b80081b486f820ec80ce9644dda19d11cdb
+2026-09-20 20:31:15 SKIP-volume-not-dangling ac723a151aea5c69369b3e20cf206d46022cd82f822057addb049a9733e15c4a
+2026-09-20 20:31:15 SKIP-volume-not-dangling ce42b27cbd95ee405238b82d7bff7e98e28afa87e568a4355a3f6e46116efc89
+2026-09-20 20:31:15 SKIP-volume-not-dangling ff5d3d204d306455a8f5bb0b59326a6a3a8efe4470be093157bcb0a4287d2967
+2026-09-20 20:31:15 === after volumes: /dev/nvme0n1p2 249792131072 205564043264 31464771584  87% / ===
+2026-09-20 20:31:15 absent /home/fleet/go/pkg/mod
+2026-09-20 20:31:15 absent /home/fleet/.rustup/tmp
+2026-09-20 20:31:16 DRY would delete /home/fleet/.bun/install/cache
+2026-09-20 20:31:16 absent /home/fleet/.cache/uv
+2026-09-20 20:31:16 absent /home/fleet/.cache/pip
+2026-09-20 20:31:16 absent /home/fleet/.cargo/registry/cache
+2026-09-20 20:31:16 absent /home/fleet/.cache/pre-commit
+2026-09-20 20:31:16 absent /home/fleet/.cache/virtualenv
+2026-09-20 20:31:16 absent /home/fleet/.npm/_cacache
+2026-09-20 20:31:16 === done; after: /dev/nvme0n1p2 249792131072 205564010496 31464804352  87% / ===

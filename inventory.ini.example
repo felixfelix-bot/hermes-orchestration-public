@@ -1,0 +1,207 @@
+[managers]
+localhost ansible_connection=local
+
+[workers]
+node-b
+node-f
+
+[fleet]
+node-b ansible_host=node-b.fips ansible_ssh_common_args="-o StrictHostKeyChecking=accept-new" ansible_user=fleet ansible_ssh_private_key_file=~/.ssh/id_node-b fleet_offload_max=2 fleet_materialize_private=true buzz_nsec_path=~/.hermes/keys/hermes-ops/node-b.nsec buzz_profile=worker-base fleet_node=node-b fleet_group_provisioner=false fleet_converge=true fleet_hosts=192.0.2.2.32,192.0.2.2.23,node-b.local,fd00:db8::1 fleet_ssh_key=~/.ssh/id_node-b fleet_worker_profile=worker-node-b fleet_disable_kalman_ci=false fleet_bridge_enabled=true fleet_router_failover=true fleet_cw_ssh=fleet@192.0.2.2.43 kanban_git_remote=node-f:/home/fleet/hermes-kanban-bare node_reclaim_swappiness=100 node_reclaim_stop_containers=llama-server,fips-exit-dispatch-1,fips-exit-exit-clearnet-1 node_reclaim_stop_vms=startos-test hermes_fleet_cap=3 unit_hygiene_mask_user_units=warm-gateway.service,hermes-worker.service,hermes-dispatch-node-b.service home_dir=/home/fleet cron_hermes_home=/home/fleet/.hermes fleet_router_failover_enable=0 router_lan_client_enabled=true router_lan_client_router_ssh=operator@example.com router_lan_client_router_fips=operator@example.com router_lan_client_ssh_key=~/.ssh/laptop_sync router_lan_client_netbird_mtu=1200 remote_proxy_local_keys=false
+node-a ansible_host=node-a.fips ansible_ssh_common_args="-o StrictHostKeyChecking=accept-new" ansible_user=fleet ansible_ssh_private_key_file=~/.ssh/id_fleet hermes_home=/home/fleet/.hermes bot_dir=/home/fleet/.hermes/bot scripts_dir=/home/fleet/.hermes/scripts hermes_bin=/home/fleet/.hermes/hermes-agent/venv/bin/hermes cron_hermes_home=/home/fleet/.hermes/profiles/manager fleet_offload_max=1 buzz_nsec_path=~/.hermes/keys/hermes-ops/node-a.nsec buzz_profile=manager fleet_disk_reserve_gb=40 fleet_disk_prefer=light,medium map_drift_enabled=true fleet_node=node-a gateway_enabled=false fleet_group_provisioner=true fleet_hosts=192.0.2.2.43,192.0.2.2.33,node-a.local,fd00:db8::1 fleet_ssh_key=~/.ssh/id_fleet fleet_worker_profile=worker-base fleet_disable_kalman_ci=true fleet_bridge_enabled=true fleet_signal_enabled=false fleet_signal_bridge_enabled=false fleet_router_failover=false fleet_laptop=true kanban_git_remote=node-f:/home/fleet/hermes-kanban-bare node_reclaim_swappiness=100 node_reclaim_sysctl_cleanup=99-zram-hermes.conf,99-swappiness.conf home_dir=/home/fleet wifi_uplink_guard_enabled=true wifi_sync_shared_profiles=true nosigner_install_enabled=true router_lan_share_enabled=true net_priority_enabled=true net_priority_allow_macs=8c:16:45:0d:6f:c5 adb_tunnel_enabled=true hardening_ssh_drift_cron=true catalog_drift_enabled=true
+
+# ── ADR-012: one interchangeable node class ─────────────────────────────────
+# Every node is a member of [hermes] and runs the SAME roles; what used to be
+# manager-only services are installed everywhere and gated by election
+# (state/fleet/roles.json). The legacy [managers]/[workers] groups below are
+# retained as aliases during migration and retired in a later phase.
+#
+# Per-node dispatch override (D-174): the cross-node dispatch-claim guard
+# defaults OFF (roles/59-dispatch-health/defaults/main.yml). To arm it for a
+# single node without touching the default, add
+# `fleet_dispatch_claim_guard=true` to that host's line below (or set it in a
+# group_vars/host_vars file). Leave it off until the hermes-agent fix is
+# deployed — while armed, every dispatch tick claims a card then dies.
+[hermes]
+node-b
+node-a
+node-c
+node-d
+node-e
+node-f
+node-g
+
+# New VPS joined to the interchangeable fleet (Phase 6). Hermes v0.21.3 is
+# installed; SSH key + passwordless sudo verified. Per-host hermes_* paths point
+# at the `debian` user's home; repo_dir stays the controller's path (it is the
+# Ansible `copy` SOURCE and must exist on the controller, not the target).
+node-c ansible_host=203.0.113.128.219 ansible_user=debian ansible_ssh_private_key_file=~/.ssh/id_hermes_vps fleet_node=node-c fleet_hosts=192.0.2.2.30,fd00:db8::1,203.0.113.128.219 fleet_offload_max=1 fleet_static_cap=1 fleet_max_workers=1 fleet_disk_reserve_gb=60 fleet_disk_prefer=light,medium fleet_protected_services=buzz-responder.service,buzz-reliability-check.service,decisions-responder.service,state-db-guard.service fleet_worker_profile=worker-base fleet_ssh_key=~/.ssh/id_hermes_vps hermes_home=/home/debian/.hermes bot_dir=/home/debian/.hermes/bot scripts_dir=/home/debian/.hermes/scripts cron_hermes_home=/home/debian/.hermes hermes_bin=/home/debian/.hermes/hermes-agent/venv/bin/hermes secrets_host=false fleet_group_provisioner=false fleet_disable_kalman_ci=true home_dir=/home/debian
+node-d ansible_host=203.0.113.128.51 ansible_user=debian ansible_ssh_private_key_file=~/.ssh/id_hermes_vps fleet_node=node-d fleet_hosts=192.0.2.50.25,192.0.2.2.25,fd00:db8::1,203.0.113.128.51 fleet_offload_max=2 fleet_static_cap=2 fleet_max_workers=2 fleet_disk_reserve_gb=60 fleet_disk_prefer=light,medium fleet_protected_services=buzz-responder.service,buzz-reliability-check.service,decisions-responder.service,state-db-guard.service fleet_worker_profile=worker-base fleet_ssh_key=~/.ssh/id_hermes_vps hermes_home=/home/debian/.hermes bot_dir=/home/debian/.hermes/bot scripts_dir=/home/debian/.hermes/scripts cron_hermes_home=/home/debian/.hermes hermes_bin=/home/debian/.hermes/hermes-agent/venv/bin/hermes fleet_group_provisioner=false fleet_disable_kalman_ci=true home_dir=/home/debian
+# Laptop (fresh Ubuntu, manual install over Wi-Fi). Target-side hermes_* paths
+# use the `fleet` home (the fleet key + sudo are installed at onboarding).
+node-e ansible_host=node-e.fips ansible_ssh_common_args="-o StrictHostKeyChecking=accept-new" ansible_user=fleet ansible_ssh_private_key_file=~/.ssh/id_fleet fleet_disk_reserve_gb=10 fleet_disk_prefer=heavy,medium fleet_node=node-e fleet_hosts=192.0.2.2.21,fd00:db8::1 fleet_offload_max=2 fleet_worker_profile=worker-base fleet_ssh_key=~/.ssh/id_fleet hermes_home=/home/fleet/.hermes bot_dir=/home/fleet/.hermes/bot scripts_dir=/home/fleet/.hermes/scripts cron_hermes_home=/home/fleet/.hermes hermes_bin=/home/fleet/.hermes/hermes-agent/venv/bin/hermes buzz_nsec_path=~/.hermes/keys/hermes-ops/node-e.nsec buzz_profile=worker-base kanban_git_remote=node-f:/home/fleet/hermes-kanban-bare fleet_group_provisioner=false fleet_disable_kalman_ci=true fleet_laptop=true home_dir=/home/fleet wifi_sync_shared_profiles=true
+node-f ansible_host=node-f.fips ansible_ssh_common_args="-o StrictHostKeyChecking=accept-new" ansible_user=fleet ansible_ssh_private_key_file=~/.ssh/id_fleet fleet_node=node-f fleet_signal_enabled=true fleet_signal_bridge_enabled=true fleet_hosts=192.0.2.2.5,fd00:db8::1 fleet_offload_max=4 fleet_worker_profile=worker-base fleet_ssh_key=~/.ssh/id_fleet hermes_home=/home/fleet/.hermes bot_dir=/home/fleet/.hermes/bot scripts_dir=/home/fleet/.hermes/scripts cron_hermes_home=/home/fleet/.hermes hermes_bin=/home/fleet/.hermes/hermes-agent/venv/bin/hermes buzz_nsec_path=~/.hermes/keys/hermes-ops/node-f.nsec buzz_profile=worker-base kanban_git_remote=/home/fleet/hermes-kanban-bare fleet_group_provisioner=false fleet_disable_kalman_ci=true fleet_laptop=true home_dir=/home/fleet wifi_sync_shared_profiles=true zram_enabled=true net_priority_enabled=true net_priority_allow_macs=00:e0:4c:36:04:3e net_priority_secondary_macs=6c:6e:07:50:cd:79
+# Laptop node-g (Phase W onboarding). hostname = fleet node name; disk-heavy-capable
+# (87G free) with a 15G reserve; Hermes ops identity generated by role 19.
+node-g ansible_host=node-g.fips ansible_ssh_common_args="-o StrictHostKeyChecking=accept-new" ansible_user=fleet ansible_ssh_private_key_file=~/.ssh/id_fleet fleet_disk_reserve_gb=15 fleet_disk_prefer=heavy,medium fleet_node=node-g fleet_hosts=192.0.2.2.25 fleet_offload_max=2 fleet_worker_profile=worker-base fleet_ssh_key=~/.ssh/id_fleet hermes_home=/home/fleet/.hermes bot_dir=/home/fleet/.hermes/bot scripts_dir=/home/fleet/.hermes/scripts cron_hermes_home=/home/fleet/.hermes hermes_bin=/home/fleet/.hermes/hermes-agent/venv/bin/hermes buzz_nsec_path=~/.hermes/keys/hermes-ops/node-g.nsec buzz_profile=worker-base kanban_git_remote=node-f:/home/fleet/hermes-kanban-bare fleet_group_provisioner=false fleet_disable_kalman_ci=true fleet_laptop=true home_dir=/home/fleet wifi_sync_shared_profiles=true
+
+# Buzz/NIP-29 relay fleet (ADR-015). Bare members — host vars come from their [hermes] line.
+# Dedicated off-box build runners (role 79-build-runner; playbook-build-runner.yml).
+# scripts/fleet/build-offload.sh sends a build tree here so a heavy TS/Node or Go
+# build never competes with the gateway and the workers on the Hermes host.
+[build_runners]
+node-c
+node-g
+
+# TBMG Trust Pipeline runners (self-hosted GitHub Actions; role 86-tbmg-runner;
+# playbook-tbmg-runner.yml). The runner builds the tollgate module and reaches
+# the bench gateway over fips.
+#
+# RESTORED 2026-11-30. 30de2dc4 (the kanban-hub move) rewrote this file and
+# silently dropped four groups; the proteomics, pcb_toolchain and fips_peers
+# groups were each restored as they were noticed, but the TBMG runner group was
+# not. Since then playbook-tbmg-runner.yml declared a group that did not exist,
+# so play #1 matched ZERO hosts and ansible-playbook exited 0 anyway — the runner
+# and its per-machine gateway key were never provisioned by a converge, and
+# tests/test_tbmg_runner_role.py::test_inventory_group_lists_only_the_runner has
+# been RED on master since that commit. tests/test_playbook_host_groups.py now
+# catches this class for every playbook.
+# NOTE for editors: do not write the group's bracketed header form anywhere above
+# this line — tests/test_tbmg_runner_role.py finds the group by its FIRST literal
+# occurrence, so a mention in a comment silently becomes the "members" it reads.
+[tbmg_runners]
+node-c
+
+# Ephemeral off-box build host (role 92-ephemeral-buildbox;
+# playbook-ephemeral-buildbox.yml). A capability-scoped big box, NOT a fleet
+# node: no [hermes]/[fleet] membership, no durable identity. Reached
+# controller -> box; the fleet must never be reachable *from* it. It runs the
+# SAME build contract as [build_runners], and build-offload.sh dispatches to it
+# as a WAN fallback runner (see tests/test_build_runner_role.py).
+#   bring up:  scripts/deploy.sh playbook-ephemeral-buildbox.yml --limit inr2
+#   teardown:  revoke ssh-ed25519 ...ephemeral-buildbox, delete this host, destroy
+[ephemeral_runners]
+inr2 ansible_host=inr2.cashu.exchange ansible_port=22022 ansible_user=ubuntu ansible_ssh_private_key_file=/home/fleet/.ssh/id_ephemeral_buildbox ansible_ssh_common_args="-o StrictHostKeyChecking=accept-new" ephemeral_node=inr2
+
+# Dedicated proteomics/CRAC analysis runners (role 85-proteomics-runner;
+# playbook-proteomics-runner.yml). Dropped by 30de2dc4's inventory rewrite
+# (kanban-hub move) — restored 2026-10-13; the role's contract test pins it.
+[proteomics_runners]
+node-g
+node-f
+node-e
+
+[relays]
+node-c
+node-d
+
+# opencode nodes: receive ~/.config/opencode/secrets/*.key from the controller (role 53).
+[opencode_nodes]
+node-b
+node-f
+
+# Physical lab routers (OpenWrt 25.x / apk-tools 3). Not ansible-connected for
+# package state — role 61 runs a controller-side script that SSHs to the router.
+[routers]
+tollgate-7TJZ ansible_host=192.0.2.1.1
+
+# PCB toolchain hosts: KiCad 9 headless + freerouting (role 81).
+# 2026-11-08: playbook-kicad-headless.yml targeted `pcb_toolchain` but NO SUCH
+# GROUP EXISTED -- the play matched zero hosts and every "converge" was a silent
+# no-op. node-f is the host that runs kicad-cli (9.0.9) and pcbnew (verified).
+[pcb_toolchain]
+node-f
+
+[all:vars]
+home_dir={{ lookup('env','HOME') }}
+hermes_home={{ home_dir }}/.hermes
+repo_dir={{ lookup('env','HOME') }}/hermes-orchestration
+bot_dir={{ lookup('env','HOME') }}/.hermes/bot
+scripts_dir={{ lookup('env','HOME') }}/.hermes/scripts
+cron_home_dir={{ home_dir }}
+hermes_bin={{ lookup('env','HOME') }}/.hermes/hermes-agent/venv/bin/hermes
+manager_ip=192.0.2.2.43
+# Monitor delivery target (PLAN-router-monitor-integrity-2026-09-27 §2.5): a
+# monitor must deliver to a READER. This is the operator Signal group the fleet
+# already uses for operator alerts (fleet-load-imbalance, pricing-profitability-
+# review). deliver=local on a monitor is a policy violation (invariant (a) of
+# scripts/governance/monitor_hygiene_check.py) and is what let 'Pricing health
+# monitor' fail 15 times unnoticed.
+monitor_operator_deliver_fleet=signal:group:V8tnIinI5Yh6wAqXj2vGa0PfJ27j6zHLgpeZJexODEA=
+# D-121/ADR-012 heartbeat mesh identity. Every node carries its OWN
+# ~/.ssh/id_fleet (role 13) and authorizes its peers' id_fleet.pub, so the
+# heartbeat peer list must use the node-local mesh key -- NOT fleet_ssh_key
+# (which is the controller's key path and does not exist on non-controller
+# nodes; that mismatch silently broke every push and staled the peer health
+# files, blinding fleet_load_imbalance.py).
+fleet_mesh_key=~/.ssh/id_fleet
+# Operator timezone: session_reset.at_hour (4) and cron/log timestamps are local
+# time; the operator reads CET. Set fleet-wide via role 00-bootstrap (J1).
+fleet_timezone=Europe/Berlin
+# D-129 responder election (fresh nodes need only a [fleet] line)
+fleet_coord_group_name=fleet-responder-ops
+fleet_coord_group_id=
+responder_agent_name=Klaus
+responder_all_groups=true
+responder_poll_s=6
+responder_claim_window_s=2
+responder_stale_after_s=120
+responder_min_headroom=0.05
+responder_hysteresis=0.15
+responder_tag_grace_s=30
+responder_claim_ttl_s=30
+fleet_manage_fleet_json=true
+# D-130 hybrid model cascade + rebalance
+worker_model_light=glm-5.2
+worker_model_heavy=glm-5.3
+fleet_advertise_per_tick=50
+fleet_hold=true
+# D-131 dispatch/CI balance
+fleet_hold_ttl_s=1800
+fleet_manage_boards=true
+ngit_ci_max_jobs=3
+ngit_ci_min_jobs=1
+fleet_advertise_reviews=false
+# D-128 §14.15: heavy-class work + reviewers -> glm-5.3 (manager stays deepseek-flash)
+proxy_heavy_model=glm-5.3
+# D-132 CI evidence as a required gate input
+ngit_ci_evidence_bin={{ lookup('env','HOME') }}/.hermes/scripts/ngit_ci_evidence.py
+# Grandfather cutoff: first D-132 enforcement tick (2026-09-13 19:50:58 IST).
+# Tasks completed/created before this are exempt from all gates. 0 = enforce all.
+gates_enforce_since_ts=1789309258
+
+# Reproducible OpenWrt VM CI lab hosts (role 63-openwrt-vm-lab).
+# Converge: scripts/deploy.sh playbook-lab.yml --limit node-e
+# Per-host lab knobs live in group_vars/lab.yml.
+[lab]
+node-f
+node-e
+
+# Bare-metal QEMU lab hosts (role 64-lab-host; no nested LXD VM).
+[lab_bare]
+node-f
+
+# Router-bench gateway (role 65; the ELECTED router-bench-gateway singleton).
+# Capability-scoped: only hosts that can reach a target belong here.
+[router_bench]
+node-a
+
+# Non-fleet private-FIPS mesh peers (ADR-018). EGRESS-ONLY: the fleet must NEVER
+# reach them. Run playbook-fips-peers.yml ON the peer (connection: local). These
+# hosts never join [hermes] and never run fleet roles. T14 is the trusted
+# operator machine that AI does not touch: access is T14 -> fleet, never
+# fleet -> T14, so it sets fips_allow_mesh_ingress=false (role 03 removes the
+# fips0 SSH/management allows; the baseline default-denies fips0 inbound).
+[fips_peers]
+t14 ansible_host=192.0.2.2.34 ansible_user=fleet ansible_connection=local fleet_node=t14 home_dir=/home/fleet fips_allow_mesh_ingress=false
+
+# Non-fleet peers that CONSUME the fleet's token-authed market router share over
+# the private FIPS mesh (server = role 83 on the router host; client = role 89).
+# EGRESS-ONLY like [fips_peers]: never in [hermes]/[fleet]/[opencode_nodes],
+# never run other fleet roles, and the fleet must NEVER reach them. Run ON the
+# peer (connection: local):
+#   ansible-playbook -i inventory.ini playbook-router-peer-open.yml --limit t14
+# NOTE: a host here MAY also be in [fips_peers] (t14 is) — membership is
+# orthogonal: [fips_peers] = the mesh/transport (role 03), [router_peers] = the
+# router consumer (role 89). Both are egress-only; neither implies fleet roles.
+[router_peers]
+t14 ansible_connection=local home_dir=/home/fleet router_peer_enabled=true router_peer_router_host=node-a.fips router_peer_ssh_key=~/.ssh/id_rsa

@@ -1,0 +1,104 @@
+---
+# 06-graphify — per-repo code structure knowledge graph (replaces code_index.py).
+# Uses tree-sitter AST (free, deterministic) for code structure + optional LLM
+# semantic extraction for docs/images.
+#
+# Architecture:
+#   detect → extract (tree-sitter) → build_graph → cluster (Leiden) → analyze → report
+#
+# Backends:
+#   - AST extraction: zero tokens (tree-sitter, all languages)
+#   - Semantic extraction: z.ai proxy (OPENAI_BASE_URL=localhost:9099)
+#   - Fallback: Ollama local model (free, slower)
+#
+# Output per repo:
+#   graphify-out/graph.json     — queryable graph (2987+ nodes for tollgate-rs)
+#   graphify-out/graph.html     — interactive visualization
+#   graphify-out/GRAPH_REPORT.md — god nodes, surprising connections
+
+# ── install graphifyy (Python package, CLI is "graphify") ────────────────────
+
+- name: Check if graphify is installed
+  command: which graphify
+  register: graphify_check
+  changed_when: false
+  failed_when: false
+
+- name: Check if uv is available for the optional graphify install
+  command: which uv
+  register: uv_check
+  changed_when: false
+  failed_when: false
+
+- name: Install graphifyy with ollama extra (uv tool)
+  command: uv tool install "graphifyy[ollama]" --force
+  when: not ansible_check_mode and graphify_check.rc != 0 and uv_check.rc == 0
+  async: 120
+  poll: 10
+  failed_when: false
+
+- name: Explain the optional graphify skip when uv is unavailable
+  debug:
+    msg: >-
+      graphify is not installed and `uv` is unavailable; skipping the optional
+      graphify install. Install uv or run `pip install graphifyy` manually.
+  when: graphify_check.rc != 0 and uv_check.rc != 0
+
+- name: Verify graphify installed
+  command: graphify --version
+  register: graphify_version
+  changed_when: false
+  failed_when: false
+
+# ── graphify nightly DISABLED (2026-10-12, pr/retire-local-inference) ────────
+# The nightly semantic refresh used OLLAMA_MODEL=qwen2.5-coder:3b (the on-box
+# local model, now retired). Per operator decision, disable the nightly: remove
+# the script and the cron. AST-only graphify can still be run by hand.
+
+- name: Remove graphify_nightly.sh (nightly retired)
+  file:
+    path: "{{ scripts_dir }}/graphify_nightly.sh"
+    state: absent
+
+# ── remove old code_index.py cron (if exists) ───────────────────────────────
+
+- name: Remove old code-index-refresh cron
+  command: hermes cron remove code-index-refresh
+  register: old_cron_removed
+  changed_when: "'removed' in old_cron_removed.stdout | lower"
+  failed_when: false
+
+- name: Remove graphify-refresh cron (nightly retired)
+  command: hermes cron remove graphify-refresh
+  register: graphify_cron_removed
+  changed_when: "'removed' in (graphify_cron_removed.stdout | lower)"
+  failed_when: false
+
+# ── build initial graph for tollgate-rs (proves the setup works) ─────────────
+
+- name: Check if tollgate-rs graph exists
+  stat:
+    path: "{{ home_dir }}/repos/tollgate-rs-spilman/graphify-out/graph.json"
+  register: graph_check
+
+- name: Build initial tollgate-rs graph (AST only — zero tokens)
+  command: >-
+    graphify {{ home_dir }}/repos/tollgate-rs-spilman
+  when: not ansible_check_mode and not graph_check.stat.exists
+  async: 300
+  poll: 15
+  failed_when: false
+  environment:
+    OPENAI_BASE_URL: "http://127.0.0.1:9099/v1"
+
+# ── status ──────────────────────────────────────────────────────────────────
+
+- name: Graphify status
+  debug:
+    msg: >-
+      Graphify {{ graphify_version.stdout | default('installed') }}.
+      Nightly refresh: 02:00 (graphify-refresh cron).
+      Backend: z.ai proxy (localhost:9099) for semantic, Ollama fallback.
+      AST extraction: free (tree-sitter, all languages).
+      Replaces: code_index.py (removed).
+      Skill: load 'graphify' skill for agent guidance.

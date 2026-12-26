@@ -1,0 +1,47 @@
+---
+# 49-sqlite — reproducible modern SQLite for the Hermes venv.
+# The distro/venv SQLite was old; FTS5 trigram + math functions are required by
+# the state/kanban layer. We build a SQLite amalgamation, install pysqlite3 from
+# source against it, and shim the stdlib ``sqlite3`` module via sitecustomize.
+sqlite_target_version: "3.53.4"
+sqlite_amalgamation_version: "3530400"
+sqlite_year: "2026"   # D-143: MUST match the release year of sqlite_target_version.
+# 3.53.4 is a 2026 release; this said 2025, so the amalgamation URL 404'd
+# (https://www.sqlite.org/2025/…zip) and — because scripts/deploy.sh enforces a
+# mandatory --check pre-flight — aborted the ENTIRE governance playbook at role 49,
+# blocking every governance change behind it.
+pysqlite3_version: "0.6.0"
+
+# The venv that runs the gateway/CLI (and therefore the DB layer).
+hermes_venv_dir: "{{ hermes_home }}/hermes-agent/venv"
+sqlite_build_dir: "{{ hermes_home }}/.build/sqlite-{{ sqlite_target_version }}"
+
+# SESSION + PREUPDATE_HOOK: the distro lib exports sqlite3session_* symbols;
+# a /usr/local lib built without them breaks node (libnode.so.127 undefined
+# symbol sqlite3session_attach) when ld.so ordering is flipped (2026-10-08).
+# NOTE: keep these as YAML comments OUTSIDE the block scalar — lines inside
+# `>-` are literal text, and a stray '#' inside it comments out everything
+# after it at shell level.
+sqlite_compile_flags: >-
+  -O2 -fPIC
+  -DSQLITE_ENABLE_FTS5
+  -DSQLITE_ENABLE_FTS3
+  -DSQLITE_ENABLE_FTS3_PARENTHESIS
+  -DSQLITE_ENABLE_JSON1
+  -DSQLITE_ENABLE_RTREE
+  -DSQLITE_ENABLE_COLUMN_METADATA
+  -DSQLITE_ENABLE_MATH_FUNCTIONS
+  -DSQLITE_ENABLE_SESSION
+  -DSQLITE_ENABLE_PREUPDATE_HOOK
+  -DSQLITE_THREADSAFE=1
+
+# ── System-wide fixed SQLite (2026-10-04 incident) ──────────────────────────
+# The sitecustomize shim above fixes the Hermes VENV only. Host cron scripts run
+# under /usr/bin/python3, whose stdlib sqlite3 links the distro libsqlite3
+# (3.46.1 — WAL-reset vulnerable). That split (fixed venv + vulnerable system)
+# let a system-python writer corrupt the manager state.db, which then put the
+# gateway in a retry loop that burned ~94k tokens every ~10s, unattributed.
+# Install the SAME amalgamation as a shared library in /usr/local so every
+# interpreter/CLI on the node is fixed. Idempotent: skipped once the system
+# reports >= sqlite_target_version.
+sqlite_system_libdir: "/usr/local/lib"

@@ -1,0 +1,264 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "zaiproxy/tier/auto",
+  "provider": {
+    "zaiproxy": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Fleet Router (live)",
+      "options": {
+        "baseURL": "http://127.0.0.1:9099/",
+        "apiKey": "{file:{{ router_peer_secret_file }}}",
+        "includeUsage": true
+      },
+      "models": {
+        "claude-haiku-4-5": {
+          "name": "claude-haiku-4-5",
+          "limit": {
+            "context": 200000,
+            "output": 65536
+          }
+        },
+        "deepseek/deepseek-flash": {
+          "name": "deepseek/deepseek-flash",
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          }
+        },
+        "deepseek/deepseek-v4-flash-0731-tee": {
+          "name": "deepseek/deepseek-v4-flash-0731-tee"
+        },
+        "deepseek/deepseek-v4-pro": {
+          "name": "DeepSeek V4 Pro (fleet router)",
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          }
+        },
+        "deepseek/deepseek-v4.1-flash-1017": {
+          "name": "deepseek/deepseek-v4.1-flash-1017"
+        },
+        "deepseek/deepseek-v4.1-flash-1214": {
+          "name": "deepseek/deepseek-v4.1-flash-1214"
+        },
+        "deepseek/gemma-4-31b": {
+          "name": "deepseek/gemma-4-31b"
+        },
+        "gemma4:31b": {
+          "name": "gemma4:31b",
+          "limit": {
+            "context": 262144,
+            "output": 65536
+          }
+        },
+        "glm-4.6v": {
+          "name": "glm-4.6v",
+          "limit": {
+            "context": 128000,
+            "output": 65536
+          }
+        },
+        "glm-4.7": {
+          "name": "glm-4.7",
+          "limit": {
+            "context": 128000,
+            "output": 65536
+          }
+        },
+        "glm-5": {
+          "name": "glm-5",
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          }
+        },
+        "glm-5-turbo": {
+          "name": "glm-5-turbo",
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          }
+        },
+        "glm-5.1": {
+          "name": "glm-5.1",
+          "limit": {
+            "context": 204800,
+            "output": 65536
+          }
+        },
+        "glm-5.2": {
+          "name": "GLM 5.2 (fleet router)",
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          }
+        },
+        "glm-5.3": {
+          "name": "GLM 5.3 (fleet router)",
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          }
+        },
+        "glm-5.3-flash": {
+          "name": "glm-5.3-flash",
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          }
+        },
+        "gpt-5": {
+          "name": "gpt-5",
+          "limit": {
+            "context": 400000,
+            "output": 65536
+          }
+        },
+        "gpt-5.5": {
+          "name": "gpt-5.5"
+        },
+        "gpt-5.6-luna": {
+          "name": "gpt-5.6-luna"
+        },
+        "gpt-5.6-sol": {
+          "name": "gpt-5.6-sol"
+        },
+        "gpt-5.6-terra": {
+          "name": "gpt-5.6-terra"
+        },
+        "gpt-6-astra": {
+          "name": "GPT-6 Astra (fleet router, internal)"
+        },
+        "gpt-6-luna": {
+          "name": "gpt-6-luna"
+        },
+        "gpt-6-sol": {
+          "name": "gpt-6-sol"
+        },
+        "gpt-6.1-sol": {
+          "name": "gpt-6.1-sol"
+        },
+        "gpt-oss:120b": {
+          "name": "gpt-oss:120b",
+          "limit": {
+            "context": 131072,
+            "output": 65536
+          }
+        },
+        "gpt-oss:20b": {
+          "name": "gpt-oss:20b",
+          "limit": {
+            "context": 131072,
+            "output": 65536
+          }
+        },
+        "kimi-k2.5": {
+          "name": "kimi-k2.5",
+          "limit": {
+            "context": 256000,
+            "output": 65536
+          }
+        },
+        "kimi-k2.6": {
+          "name": "kimi-k2.6",
+          "limit": {
+            "context": 262144,
+            "output": 65536
+          }
+        },
+        "kimi-k2.7-code": {
+          "name": "kimi-k2.7-code",
+          "limit": {
+            "context": 262144,
+            "output": 65536
+          }
+        },
+        "kimi-k3": {
+          "name": "Kimi K3 (fleet router)",
+          "limit": {
+            "context": 262144,
+            "output": 65536
+          }
+        },
+        "kimi-k3.1": {
+          "name": "kimi-k3.1"
+        },
+        "minimax-m2.7": {
+          "name": "minimax-m2.7",
+          "limit": {
+            "context": 200000,
+            "output": 65536
+          }
+        },
+        "minimax-m3": {
+          "name": "minimax-m3",
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          }
+        },
+        "mistral-large-3:675b": {
+          "name": "mistral-large-3:675b",
+          "limit": {
+            "context": 256000,
+            "output": 65536
+          }
+        },
+        "nemotron-3-nano:30b": {
+          "name": "nemotron-3-nano:30b",
+          "limit": {
+            "context": 128000,
+            "output": 65536
+          }
+        },
+        "nemotron-3-ultra": {
+          "name": "nemotron-3-ultra",
+          "limit": {
+            "context": 128000,
+            "output": 65536
+          }
+        },
+        "qwen3.6-35b": {
+          "name": "qwen3.6-35b"
+        },
+        "tencent/hy4-preview": {
+          "name": "tencent/hy4-preview"
+        },
+        "tier/auto": {
+          "name": "Fleet auto \u2014 Kev triage (live)",
+          "limit": {
+            "context": 262144,
+            "output": 65536
+          }
+        },
+        "tier/auto-1m": {
+          "name": "Fleet auto 1M \u2014 long context (live)",
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          }
+        },
+        "tier/economy-worker": {
+          "name": "Fleet economy \u2014 cheap docs/general (live)",
+          "limit": {
+            "context": 262144,
+            "output": 65536
+          }
+        },
+        "tier/manager-min": {
+          "name": "tier/manager-min",
+          "limit": {
+            "context": 262144,
+            "output": 65536
+          }
+        },
+        "tier/vision-plot": {
+          "name": "tier/vision-plot"
+        },
+        "tier/visual-consultant": {
+          "name": "tier/visual-consultant"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run branch-divergence-guard every 6 hours (Phase L / L2)
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

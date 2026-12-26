@@ -1,0 +1,106 @@
+---
+# zram compressed swap via systemd-zram-generator. Gated by zram_enabled.
+
+- name: Install systemd-zram-generator
+  ansible.builtin.apt:
+    name: systemd-zram-generator
+    state: present
+  become: true
+  when: zram_enabled | bool
+
+- name: Configure the zram0 device ({{ zram_percent }}% RAM, {{ zram_algorithm }}, prio {{ zram_priority }})
+  ansible.builtin.copy:
+    dest: /etc/systemd/zram-generator.conf
+    content: |
+      # Managed by role 87-zram. Do not hand-edit.
+      [zram0]
+      zram-size = ram * {{ zram_percent }} / 100
+      compression-algorithm = {{ zram_algorithm }}
+      swap-priority = {{ zram_priority }}
+    mode: "0644"
+  become: true
+  when: zram_enabled | bool
+
+- name: Persist vm.swappiness + vm.page-cluster for zram
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/99-zram-hermes.conf
+    content: |
+      # Managed by role 87-zram.
+      vm.swappiness = {{ zram_swappiness }}
+      vm.page-cluster = {{ zram_page_cluster }}
+    mode: "0644"
+  become: true
+  when: zram_enabled | bool
+
+- name: Apply the sysctl now
+  ansible.builtin.command: sysctl --system
+  changed_when: false
+  become: true
+  when: zram_enabled | bool
+
+# daemon_reload re-runs the zram-generator so the (generated)
+# operator@example.com reflects /etc/systemd/zram-generator.conf;
+# starting it creates /dev/zram0. Idempotent — an already-active unit is a no-op.
+# (A handler was fragile here: on a first provision it could race the generator
+# and never realize the device.)
+- name: Ensure the zram0 setup service is active
+  ansible.builtin.systemd:
+    name: operator@example.com
+    state: started
+    daemon_reload: true
+  become: true
+  when: zram_enabled | bool
+
+# Read swap state BEFORE deciding whether to activate: `_zram_swapon` below is
+# the drift gate, and its read has to happen first or the gate cannot be
+# evaluated before the fix it is meant to gate.
+- name: Read active swap devices
+  ansible.builtin.command: swapon --show=NAME --noheadings
+  register: _zram_swapon
+  changed_when: false
+  failed_when: false
+  become: true
+  when: zram_enabled | bool
+
+# Setting the device up and swapping it ON are two different units, and the
+# second is not pulled in by the first: the generated dev-zram0.swap carries
+# `Requires=operator@example.com`, so starting the setup unit does
+# NOT start the swap unit (verified on systemd 255 — a Requires dependency in
+# that direction is not a reverse pull). Without this task a node whose swap
+# unit was stopped (reset path, manual swapoff, a previous handler version)
+# converges to "zram0 configured and inactive" while every device-existence
+# check passes.
+- name: Ensure zram0 is swapped ON at priority {{ zram_priority }}
+  ansible.builtin.systemd:
+    name: dev-zram0.swap
+    state: started
+  become: true
+  when:
+    - zram_enabled | bool
+    - "'/dev/zram0' not in (_zram_swapon.stdout | default(''))"
+
+- name: Verify zram0 is active swap (drift gate)
+  ansible.builtin.command: swapon --show=NAME --noheadings
+  register: _zram_swapon
+  changed_when: false
+  become: true
+  failed_when: "'/dev/zram0' not in (_zram_swapon.stdout | default(''))"
+  when: zram_enabled | bool
+
+- name: Warn when zswap competes with zram
+  ansible.builtin.slurp:
+    src: /sys/module/zswap/parameters/enabled
+  register: _zswap_state
+  failed_when: false
+  become: true
+  when: zram_enabled | bool
+
+- name: zswap + zram is double compression for no gain
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: zswap is enabled together with zram — that is double
+      compression for no gain. Disable one of them.
+  when:
+    - zram_enabled | bool
+    - _zswap_state.content is defined
+    - (_zswap_state.content | b64decode | trim) == 'Y'

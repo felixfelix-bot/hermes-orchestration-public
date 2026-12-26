@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the stale batch archiver daily at 06:30
+
+[Timer]
+OnCalendar=*-*-* 06:30:00
+Persistent=true
+Unit=stale-batch-archive.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,383 @@
+---
+# 23-state-sync — restore versioned repo state to live Hermes locations.
+#
+# hermes-orchestration is the source of truth for reproducible state. This role
+# copies repo -> live so a machine can be rebuilt from
+# `git clone + ansible-playbook`. It is the inverse of
+# scripts/sync/state_sync.py (D-120 Task 1), which copies live -> repo.
+#
+# Design notes:
+#   * COPY (not symlink) — symlinks into a worktree break when the worktree is
+#     removed; canonical copies match the 00-bootstrap convention.
+#   * Idempotent by construction: `copy` reconciles by checksum, the `cron`
+#     module dedups by name, directories use state=directory.
+#   * Source-guarded: every input is discovered with `find`/`stat`, so any
+#     source not yet present in the repo (e.g. state_sync.py, state/ trees from
+#     D-120 Tasks 1/6) is a clean no-op rather than a failure. The role is
+#     therefore safe to run BEFORE those tasks have populated the repo.
+#   * Secrets: this role trusts that `state/` is already sanitized upstream by
+#     state_sync.py. It never touches .env / auth.json / *.db.
+
+# --------------------------------------------------------------- 1. directories
+# Existence-only: NO `mode` is enforced. Profile dirs (manager/worker-base) are
+# 0700 (private) on the live host; forcing a mode would both leak a `changed`
+# every run (idempotency violation) and widen private profile permissions.
+# Fresh dirs are created with the process umask, which is fine for bootstrap.
+- name: Ensure live target directories exist
+  file:
+    path: "{{ item }}"
+    state: directory
+  loop:
+    - "{{ home_dir }}/scripts"                    # operator scripts
+    - "{{ bot_dir }}"                                        # ~/.hermes/bot
+    - "{{ hermes_home }}/profiles/manager"                   # manager profile
+    - "{{ hermes_home }}/profiles/manager/cron"
+    - "{{ hermes_home }}/cron"                                # default-home cron store (t_e2f5577b)
+    - "{{ hermes_home }}/profiles/manager/memories"
+    - "{{ hermes_home }}/profiles/worker-base"               # worker template
+    - "{{ home_dir }}/.config/systemd/user"     # user units
+
+# --------------------------------------------------------------- discover sources
+- name: Find repo engine scripts
+  find:
+    paths: "{{ repo_dir }}/scripts/engine"
+    file_type: file
+    patterns: ["*.py", "*.sh"]
+    # Router modules are owned by roles/29-live-router (D-134); excluding them
+    # here prevents a stale repo copy from clobbering the live router.
+    # dynamic_context_length_governor.py is likewise owned by role 29 (its
+    # router_engine_files list) — the governor pins the manager profile's
+    # context_length and must have exactly one deploy owner (2026-10-04).
+    excludes: ["zai_proxy.py", "flat_router.py", "lane_cascade.py",
+               "compression_model_router.py", "compression_cost_governor.py",
+               "dynamic_context_length_governor.py",
+               # viz scripts now owned by role 29 (single deploy owner; #329 follow-up)
+               "price_viz.py", "codex_quota_bridge.py"]
+  register: engine_src
+
+- name: Find repo operator scripts
+  find: { paths: "{{ repo_dir }}/scripts/operator", file_type: file }
+  register: operator_src
+
+- name: Stat state_sync.py
+  stat: { path: "{{ repo_dir }}/scripts/sync/state_sync.py" }
+  register: state_sync_src
+
+- name: Find versioned manager state (state/manager/**)
+  find: { paths: "{{ repo_dir }}/state/manager", file_type: file, recurse: yes }
+  register: manager_src
+  failed_when: false   # dir may not exist yet (D-120 Task 6)
+
+- name: Find versioned worker-base state (state/worker-base/**)
+  find: { paths: "{{ repo_dir }}/state/worker-base", file_type: file, recurse: yes }
+  register: worker_src
+  failed_when: false
+
+- name: Find repo systemd units
+  find: { paths: "{{ repo_dir }}/systemd", file_type: file, patterns: ["*.service", "*.timer"] }
+  register: units_src
+
+- name: Stat desired crontab
+  stat: { path: "{{ repo_dir }}/state/crontab.txt" }
+  register: crontab_src
+
+# --------------------------------------------------------------- 2. scripts -> live
+- name: Copy engine scripts -> ~/.hermes/bot/
+  copy:
+    src: "{{ item.path }}"
+    dest: "{{ bot_dir }}/{{ item.path | basename }}"
+    mode: "0755"
+    remote_src: yes
+    backup: yes
+  loop: "{{ engine_src.files | default([]) }}"
+  loop_control: { label: "{{ item.path | basename }}" }
+
+- name: Copy operator scripts -> ~/scripts/
+  copy:
+    src: "{{ item.path }}"
+    dest: "{{ home_dir }}/scripts/{{ item.path | basename }}"
+    mode: "0755"
+    remote_src: yes
+  loop: "{{ operator_src.files | default([]) }}"
+  loop_control: { label: "{{ item.path | basename }}" }
+
+- name: Copy state_sync.py -> ~/.hermes/bot/
+  copy:
+    src: "{{ repo_dir }}/scripts/sync/state_sync.py"
+    dest: "{{ bot_dir }}/state_sync.py"
+    mode: "0755"
+    remote_src: yes
+  when: state_sync_src.stat.exists
+
+# --------------------------------------------------- state-sync: ONE runner only
+# The state-sync schedule is owned by systemd, NOT by a Hermes cron job:
+#   config/desired/systemd/hermes-state-sync.{service,timer}   daily full sync
+#   config/desired/systemd/hermes-state-merge.{service,timer}  30-min merge
+#
+# A cron registration used to live here and could never run. A job's relative
+# `script:` resolves under <home>/scripts/ for the home that OWNS the job. On a
+# host whose cron home is the manager profile (~/.hermes/profiles/manager) the
+# wrapper was installed into {{ hermes_home }}/scripts instead, so every tick
+# failed with "Script not found" and last_run stayed None — it had never
+# executed once. Worse, ensure_cron --create-if-missing meant DELETING the job
+# was futile: the next converge recreated it with a fresh id, it failed twice,
+# the cron-failure-breaker paused it, and the operator got paged. Measured on
+# node-a 2026-10-11: deleted, recreated by an ansible run at 18:53, paged at
+# ~19:20 — twice in one day.
+#
+# Do not reintroduce a cron runner here. The unit invokes
+# scripts/sync/state-sync-cron.sh directly from the repo checkout, so the
+# ~/.hermes shim is not needed either. If 30-minute freshness is wanted the
+# lever is hermes-state-sync.timer's OnCalendar — not this role.
+#
+# Guarded by tests/test_state_sync_single_runner.py; the matching state-sync
+# entry in tests/test_cron_script_path_contract.py's
+# KNOWN_DIVERGENT_HOME_VIOLATIONS pin was removed with this change.
+- name: Ensure the retired state-sync cron wrapper is absent
+  file:
+    path: "{{ hermes_home }}/scripts/state-sync.sh"
+    state: absent
+
+# --------------------------------------------------------------- 3. state -> live
+- name: Deploy manager SOUL.md (end-of-work rule)
+  copy:
+    src: "{{ repo_dir }}/state/manager/SOUL.md"
+    dest: "{{ hermes_home }}/profiles/manager/SOUL.md"
+    mode: "0644"
+
+- name: Deploy worker-base SOUL.md (end-of-work rule)
+  copy:
+    src: "{{ repo_dir }}/state/worker-base/SOUL.md"
+    dest: "{{ hermes_home }}/profiles/worker-base/SOUL.md"
+    mode: "0644"
+
+# The death-proofing block lives in the worker-base template; existing worker
+# profiles have their own SOUL.md (cloned then diverged), so propagate the block
+# into each managed profile. Config-as-code; idempotent.
+- name: Install the death-proof applier
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/apply_soul_deathproof.py"
+    dest: "{{ hermes_home }}/scripts/apply_soul_deathproof.py"
+    mode: "0755"
+
+- name: Propagate death-proofing into profile SOULs (idempotent)
+  command: >-
+    python3 {{ hermes_home }}/scripts/apply_soul_deathproof.py
+    --source {{ hermes_home }}/profiles/worker-base/SOUL.md
+    --profiles-dir {{ hermes_home }}/profiles
+    --map {{ hermes_home }}/bot/worker_caps.json --apply
+  register: deathproof_apply
+  changed_when: "'applied' in (deathproof_apply.stdout | default(''))"
+  failed_when: false
+
+# Structure-preserving rsync: repo state/<x>/ -> live profiles/<x>/.
+# rsync (not a per-file copy loop) keeps this O(seconds) even with thousands of
+# skill files; vendored dependency trees (*.map, node_modules) are build
+# artifacts, not source, so they are excluded. --chmod matches the prior copy
+# modes (dirs 0700, files 0644) and avoids ownership churn.
+- name: Restore manager state -> profiles/manager (rsync)
+  synchronize:
+    src: "{{ repo_dir }}/state/manager/"
+    dest: "{{ hermes_home }}/profiles/manager/"
+    delete: no
+    archive: yes
+    use_ssh_args: yes
+    rsync_opts:
+      # state/manager is authority=live: the repo only SEEDS missing files and
+      # never overwrites an existing live file. --update was mtime-based, so a
+      # repo file with a newer mtime could still clobber a hotfixed live
+      # session-hygiene.sh (the 2026-10-07 disk-full reap fix). --ignore-existing
+      # is content-authoritative: the node owns every file it already has.
+      - "--ignore-existing"
+      - "--no-owner"
+      - "--no-group"
+      - "--chmod=D700,F644"
+      - "--exclude=node_modules"
+      - "--exclude=.git"
+      - "--exclude=__pycache__"
+      - "--exclude=*.map"
+      - "--exclude=*.pyc"
+  when: manager_src.matched | default(0) > 0
+
+- name: Restore worker-base state -> profiles/worker-base (rsync)
+  synchronize:
+    src: "{{ repo_dir }}/state/worker-base/"
+    dest: "{{ hermes_home }}/profiles/worker-base/"
+    delete: no
+    archive: yes
+    use_ssh_args: yes
+    rsync_opts:
+      # authority=live: never overwrite an existing node-authored file (see
+      # manager) — --ignore-existing, not the weaker mtime-based --update.
+      - "--ignore-existing"
+      - "--no-owner"
+      - "--no-group"
+      - "--chmod=D700,F644"
+      - "--exclude=node_modules"
+      - "--exclude=.git"
+      - "--exclude=__pycache__"
+      - "--exclude=*.map"
+      - "--exclude=*.pyc"
+  when: worker_src.matched | default(0) > 0
+
+# --------------------------------------------------------------- 4. systemd units
+- name: Install systemd units -> ~/.config/systemd/user/
+  copy:
+    src: "{{ item.path }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item.path | basename }}"
+    mode: "0644"
+    remote_src: yes
+  loop: "{{ units_src.files | default([]) }}"
+  loop_control: { label: "{{ item.path | basename }}" }
+  register: units_copied
+
+- name: Detect user systemd bus availability
+  command: systemctl --user is-system-running
+  register: userbus
+  changed_when: false
+  failed_when: false
+
+# daemon-reload only when a unit actually changed AND a user bus is reachable
+# (rc 0=running, 1=degraded but responsive). Skipped in sandboxes/CI with no
+# user systemd, which keeps the role safe to test under a throwaway HOME.
+- name: Reload user systemd (only when a unit changed AND bus is up)
+  command: systemctl --user daemon-reload
+  when:
+    - units_copied.results | default([]) | selectattr('changed', 'equalto', true) | list | length > 0
+    - userbus.rc in [0, 1]
+  changed_when: false
+
+# Installing a timer is not the same as running it. The state pipeline is
+# systemd-owned: daily live->repo->ngit sync, the 30-minute state/<node> ->
+# master merge (I3), and the primary mirror reconcile (I4). A disabled
+# hermes-state-merge.timer silently strands state/<node> commits, so enable all
+# three idempotently whenever the user bus is reachable. Gated on
+# ansible_check_mode so --check never mutates the live manager.
+- name: Enable state pipeline timers (user)
+  command: systemctl --user enable --now {{ item }}
+  loop:
+    - hermes-state-sync.timer
+    - hermes-state-merge.timer
+    - hermes-primary-reconcile.timer
+  when:
+    - userbus.rc in [0, 1]
+    - not ansible_check_mode
+  changed_when: false
+  failed_when: false
+
+# Deploy-only drift self-heals: repo_drift_check --auto-converge queues one
+# converge request (and refuses on manual/unmanaged live edits). The orphan
+# audit is report-only for its first cycle. Both units are installed with the
+# other systemd/* files above; without enabling their timers they never run.
+- name: Enable repo hygiene timers (user)
+  command: systemctl --user enable --now {{ item }}
+  loop:
+    - repo-drift-converge.timer
+    - worktree-orphan-audit.timer
+    - local-branch-reaper.timer
+    - cron-drift-check.timer
+    - hygiene-scorecard.timer
+  when:
+    - userbus.rc in [0, 1]
+    - not ansible_check_mode
+  changed_when: false
+  failed_when: false
+
+# --------------------------------------------------------------- 6. crontab
+# Idempotent via the built-in `cron` module (dedups by name). Gated by
+# state_sync_manage_crontab so tests/sandboxes can avoid mutating the real user
+# crontab (cron is per-user, not per-HOME).
+- name: Slurp desired crontab
+  slurp: { src: "{{ repo_dir }}/state/crontab.txt" }
+  register: crontab_blob
+  when: crontab_src.stat.exists and (state_sync_manage_crontab | default(true) | bool)
+
+- name: Parse crontab entries (5 schedule fields + job)
+  set_fact:
+    cron_entries: >-
+      {{
+        (crontab_blob.content | b64decode).splitlines()
+        | map('trim')
+        | reject('match', '^#')
+        | reject('match', '^$')
+        | list
+      }}
+  when: crontab_blob.skipped | default(true) == false
+
+- name: Show parsed crontab entries (debug — proves parse correctness)
+  debug: { var: cron_entries }
+  when: cron_entries is defined
+
+- name: Ensure crontab entries present (idempotent; dedup keyed by job)
+  cron:
+    name: "state-sync:{{ item.split(' ', 5)[5] }}"
+    minute:  "{{ item.split(' ', 5)[0] }}"
+    hour:    "{{ item.split(' ', 5)[1] }}"
+    day:     "{{ item.split(' ', 5)[2] }}"
+    month:   "{{ item.split(' ', 5)[3] }}"
+    weekday: "{{ item.split(' ', 5)[4] }}"
+    job:     "{{ item.split(' ', 5)[5] }}"
+    state: present
+  loop: "{{ cron_entries | default([]) }}"
+  loop_control: { label: "state-sync:{{ item.split(' ', 5)[5] }}" }
+  when:
+    - crontab_src.stat.exists
+    - state_sync_manage_crontab | default(true) | bool
+
+# --------------------------------------------------------------- router LKG (D-133)
+# The live router lives in ~/.hermes/bot/ and is NOT covered by the repo/state
+# sync. Install LKG snapshot + one-command restore so a bad deploy is always
+# recoverable, and snapshot frequently.
+- name: Install router backup/restore tooling
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [fleet_lkg.py, router_state_export.py, router_restore.sh, lkg-snapshot.sh]
+
+- name: Register LKG snapshot cron (*/15, no-agent, local, idempotent)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name lkg-snapshot
+    --script lkg-snapshot.sh --schedule '*/15 * * * *' --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: lkg_cron
+  changed_when: "'created' in lkg_cron.stdout or 'removed' in lkg_cron.stdout"
+  failed_when: false
+
+- name: Take an LKG snapshot now (rollback point)
+  command: "python3 {{ hermes_home }}/scripts/fleet_lkg.py snapshot --label deploy-role23"
+  changed_when: false
+  failed_when: false
+
+# --------------------------------------------------------------- summary
+- name: state-sync summary
+  debug:
+    msg:
+      - "engine scripts -> bot:          {{ engine_src.matched | default(0) }}"
+      - "operator scripts -> ~/scripts:  {{ operator_src.matched | default(0) }}"
+      - "state_sync.py copied:           {{ state_sync_src.stat.exists | default(false) }}"
+      - "manager state files restored:   {{ manager_src.matched | default(0) }}"
+      - "worker-base state files:        {{ worker_src.matched | default(0) }}"
+      - "systemd units installed:        {{ units_src.matched | default(0) }}"
+      - "crontab managed:                {{ (crontab_src.stat.exists and (state_sync_manage_crontab | default(true) | bool)) }}"
+
+- name: Ensure bot/scripts exists
+  ansible.builtin.file:
+    path: "{{ bot_dir }}/scripts"
+    state: directory
+    mode: "0755"
+
+- name: Install bot/scripts tooling (audit + burn/viz/nostr crons; L8 migration)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/engine/{{ item }}"
+    dest: "{{ bot_dir }}/scripts/{{ item }}"
+    mode: "0755"
+  loop:
+    - lane_wiring_audit.py
+    - verify_fra_glm53_failover.py
+    # L8 (2026-10-05): these live in ~/.hermes/bot/scripts/ and are invoked by
+    # absolute path from the system crontab; ported here from the frozen
+    # hermes-bot tree so role 23 owns them (hermes-bot is no longer a checkout).
+    - run_burn_collector.sh
+    - send-viz-signal.sh
+    - kalman_nostr_publisher.sh

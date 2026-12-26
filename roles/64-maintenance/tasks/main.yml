@@ -1,0 +1,192 @@
+---
+# 64-maintenance — async maintenance pack (Phase P4).
+#
+# Recurring cleanup/validation runs on Hermes (async), not in the planning loop:
+#   * Go caches local (P1) — never on the sshfs mount
+#   * mount-health guard (P5)
+#   * mount-symlink advisory scan (P2)
+#   * tiering (N3) is server-provided at runtime; installed here for the timer.
+# Each job is a bounded oneshot writing to the journal; non-green escalates.
+- name: Install maintenance scripts
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [mount_health_guard.py, symlink_scan.py, tiering.py]
+  failed_when: false
+
+- name: Ensure Go caches are local (P1) — GOPATH
+  lineinfile:
+    path: "{{ home_dir }}/.config/go/env"
+    regexp: '^GOPATH='
+    line: "GOPATH={{ home_dir }}/gopath-local"
+    create: true
+  failed_when: false
+
+- name: Ensure Go caches are local (P1) — GOMODCACHE
+  lineinfile:
+    path: "{{ home_dir }}/.config/go/env"
+    regexp: '^GOMODCACHE='
+    line: "GOMODCACHE={{ home_dir }}/gopath-local/pkg/mod"
+    create: true
+  failed_when: false
+
+- name: Install maintenance unit files
+  copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop: [mount-health.service, mount-health.timer, symlink-scan.service, symlink-scan.timer]
+  register: mt_units
+  failed_when: false
+
+- name: Reload user systemd
+  systemd: { daemon_reload: true, scope: user }
+  when: mt_units.changed
+
+- name: Enable maintenance timers
+  systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+    scope: user
+  loop: [mount-health.timer, symlink-scan.timer]
+  failed_when: false
+
+# ── Fleet-health async job (Phase 3.3, t_0b25ccf3) ───────────────────────────
+# fleet_health.py is the `waste_ratio` sensor the bleed guard's efficiency check
+# reads (scripts/monitors/system-bleed-guard.py::_check_efficiency ->
+# ~/.hermes/bot/fleet_health.json, fresh within 1800s). The user systemd timer
+# that used to own it (role 23-state-health, every 2 min) went inactive on
+# 2026-09-30 and the sensor was stale from 2026-10-01, so the guard's efficiency
+# brake was blind. Register it as a bounded no_agent cron job here (Phase P4
+# async convention): oneshot, resource-niced, idempotent, writes a
+# machine-readable artifact, and never wakes the LLM. Runbook:
+# docs/RUNBOOK-fleet-health.md.
+- name: Ensure the fleet-health script dirs exist (default home + manager mirror)
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Install fleet_health.py (fleet-health async job)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item.f }}"
+    dest: "{{ item.d }}/{{ item.f }}"
+    mode: "0755"
+  loop:
+    - {f: fleet_health.py, d: "{{ hermes_home }}/scripts"}
+    - {f: fleet_health.py, d: "{{ hermes_home }}/profiles/manager/scripts"}
+  failed_when: false
+
+- name: Install fleet-health.sh wrapper (default home + manager mirror)
+  copy:
+    src: "{{ repo_dir }}/state/manager/scripts/fleet-health.sh"
+    dest: "{{ item }}/fleet-health.sh"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+
+- name: Check whether the fleet-health cron is registered
+  shell: >-
+    {{ hermes_bin }} cron list 2>/dev/null | grep -q 'fleet-health'
+    && echo present || echo absent
+  register: fh_cron
+  changed_when: false
+  failed_when: false
+
+- name: Register fleet-health cron (every 5 min; no_agent, local)
+  command: >-
+    {{ hermes_bin }} cron create --no-agent --script fleet-health.sh
+    --name fleet-health --deliver local "*/5 * * * *"
+  when: "'present' not in (fh_cron.stdout | default(''))"
+  changed_when: true
+  failed_when: false
+
+- name: Fleet-health job status
+  debug:
+    msg: "cron={{ fh_cron.stdout | default('?') }}"
+
+# ── session-reset guard job (D-176) ──────────────────────────────────────────
+# Enforces "no automatic context reset" (session_reset.mode: none) on hosts
+# WITHOUT configctl drift monitoring, and on UNDECLARED profiles configctl does
+# not render. Read-only check; pages the operator on any explicit non-none mode.
+# Machine-readable artifact: ~/.hermes/bot/session_reset_guard.json.
+# Runbook: docs/RUNBOOK-session-reset-guard.md; PR example-user/hermes-orchestration#427.
+- name: Install session_reset_guard.py (default home + manager mirror)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item.f }}"
+    dest: "{{ item.d }}/{{ item.f }}"
+    mode: "0755"
+  loop:
+    - {f: session_reset_guard.py, d: "{{ hermes_home }}/scripts"}
+    - {f: session_reset_guard.py, d: "{{ hermes_home }}/profiles/manager/scripts"}
+  failed_when: false
+
+- name: Install session-reset-guard.sh wrapper (default home + manager mirror)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/session-reset-guard.sh"
+    dest: "{{ item }}/session-reset-guard.sh"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+
+- name: Check whether the session-reset-guard cron is registered
+  shell: >-
+    {{ hermes_bin }} cron list 2>/dev/null | grep -q 'session-reset-guard'
+    && echo present || echo absent
+  register: sr_cron
+  changed_when: false
+  failed_when: false
+
+- name: Register session-reset-guard cron (daily 05:17; no_agent, local)
+  command: >-
+    {{ hermes_bin }} cron create --no-agent --script session-reset-guard.sh
+    --name session-reset-guard --deliver local "17 5 * * *"
+  when: "'present' not in (sr_cron.stdout | default(''))"
+  changed_when: true
+  failed_when: false
+
+- name: Session-reset-guard job status
+  debug:
+    msg: "cron={{ sr_cron.stdout | default('?') }}"
+
+# ── Card-hygiene tripwire (weekly) ───────────────────────────────────────────
+# Measures duplicate/fan-out card buildup (the 2026-10 flood: auto-decomposer +
+# non-idempotent generators). Report-only; empty stdout when healthy. See
+# docs/PLAN-card-hygiene-and-decomposer-reform.md + docs/RUNBOOK-card-hygiene.md.
+- name: Install card_hygiene_tripwire.py (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/card_hygiene_tripwire.py"
+    dest: "{{ item }}/card_hygiene_tripwire.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Check whether the card-hygiene cron is registered
+  shell: >-
+    {{ hermes_bin }} cron list 2>/dev/null | grep -q 'card-hygiene'
+    && echo present || echo absent
+  register: ch_cron
+  changed_when: false
+  failed_when: false
+
+- name: Register card-hygiene tripwire cron (weekly; no_agent, local)
+  command: >-
+    {{ hermes_bin }} cron create --no-agent --script card_hygiene_tripwire.py
+    --name card-hygiene --deliver local "17 6 * * 1"
+  when: "'present' not in (ch_cron.stdout | default(''))"
+  changed_when: true
+  failed_when: false
+
+- name: Card-hygiene job status
+  debug:
+    msg: "cron={{ ch_cron.stdout | default('?') }}"

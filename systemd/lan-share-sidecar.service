@@ -1,0 +1,25 @@
+[Unit]
+Description=LAN share sidecar — token-authed front for the flat router (t_d219612e)
+After=network-online.target zai-proxy.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.hermes/bot/src/lan-share-sidecar.py
+Environment=HOME=%h
+Environment=LAN_SHARE_PORT=9098
+Environment=LAN_SHARE_TOKEN_FILE=%h/.hermes/bot/lan_share_token
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+# Hardening: the sidecar needs no privileges beyond its socket + token read.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=%h/.hermes/bot
+ProtectHome=tmpfs
+
+[Install]
+WantedBy=default.target

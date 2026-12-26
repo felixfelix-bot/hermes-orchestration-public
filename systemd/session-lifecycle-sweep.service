@@ -1,0 +1,16 @@
+[Unit]
+Description=Tiered session-lifecycle sweep (archive >30d session digests, then prune)
+Documentation=file://%h/hermes-orchestration/plans/tiered-session-lifecycle-2026-09-07.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/bot/session-lifecycle-sweep.sh
+# The sweep takes its own flock (~/.hermes/state/session-archiver-gw.lock) so a
+# queued run cannot overlap a slow archive; a single global lock is what keeps
+# two profile loops from racing the gateway.
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+StandardOutput=journal
+StandardError=journal

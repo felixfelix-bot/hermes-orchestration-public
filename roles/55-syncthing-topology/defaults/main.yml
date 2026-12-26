@@ -1,0 +1,29 @@
+---
+# 55-syncthing-topology — keep the local mesh (node-a <-> node-b) and the
+# VPS mesh (VPS <-> VPS) isolated. A local<->VPS Syncthing link permanently
+# burns the metered home gateway (350 GB/mo), so each mesh forbids the other
+# mesh's device IDs, and local nodes disable relays / global announce / NAT.
+#
+# Idempotent: safe to re-run. Backs up config.xml is handled by the task
+# (copy is skipped when the file is unreadable as the running user → become).
+syncthing_script: "{{ repo_dir }}/scripts/fleet/syncthing_topology.py"
+
+# 2026-10-30: nodes where Syncthing is retired (operator decision after the
+# local mesh stopped being used). When true the role stops, disables and masks
+# the user unit and skips topology enforcement. node-b keeps the local mesh.
+syncthing_retired: false
+
+# Nodes on the metered local network (see inventory [hermes]).
+syncthing_local_nodes: ["node-b", "node-a"]
+
+# Device IDs of the local mesh.
+syncthing_mesh_local:
+  - "FDKWKOC-WYAIZRF-UOOLXRO-6V2MHE7-BJH2MAC-FHAQNAI-TOVK5ER-JPUDJQD"  # node-a (fleet)
+  - "F3ZBNGX-QKRVC6U-6RUCUBS-CCTYPEY-T6TVQ6J-OGLGMJ5-3P5BP6M-ZYNJ3Q3"  # node-b
+  - "27ZBNLH-IDYNKFY-HOPFWPA-BZX45BO-GYEXTTW-YI37NZE-Z6HJUYC-QP2W6QC"  # node-a (root)
+
+# Device IDs of the VPS mesh.
+syncthing_mesh_vps:
+  - "XZ4W24N-XSKW6EB-RWR7KX5-2NSQZIK-GT66W7U-LA3NV7L-WHIZ7TL-IBEERAQ"  # node-d
+  - "HTLUR3R-QWCGFUG-NH4KDML-KYGLBFF-HPYXSLN-B3KV46C-J5HE7FC-ABFIEQX"  # vps2 (203.0.113.128.226)
+  - "N5E5XGH-I56QRX3-K65GTK7-AR2C5AH-WQRNN4D-ARCDRTH-GSP5B6J-6WFMKAH"  # vps1 (66.92.204.38)

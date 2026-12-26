@@ -1,0 +1,9 @@
+[Unit]
+Description=Fleet postmortem/efficiency digest
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/fleet_digest.py --push --hours 24
+Environment=HOME=%h

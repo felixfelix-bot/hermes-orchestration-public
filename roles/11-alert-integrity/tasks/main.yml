@@ -1,0 +1,152 @@
+---
+# 11-alert-integrity — deploy the versioned unified-system-alert.sh + its
+# hermetic regression tests (D-128 §14.1/14.2/14.4).
+#
+# Fixes carried by the versioned script:
+#   * BALLOON-BOARD false positive: the kanbanstr board-sync cron prints
+#     "Board: balloon (kanbanstr id: balloon-board)" every cycle; the old
+#     `balloon.*board` matcher read that as a hardware signal.
+#   * DISPATCH false positive: the deprecated standalone hermes-dispatch unit
+#     is not probed; dispatch is resident in the long-lived gateway service.
+- name: Ensure manager scripts + tests dirs
+  file: { path: "{{ item }}", state: directory, mode: "0755" }
+  loop:
+    - "{{ cron_hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts/tests"
+
+# Card t_d2138f4f: the scheduler resolves a job's relative `script:` under
+# `_get_hermes_home()/scripts` — the scripts dir of the home that OWNS the job
+# ({{ cron_hermes_home }}), NOT "the profile scripts dir". These two jobs are
+# registered in that home, so their scripts must land there or every tick fails
+# with "Script not found". The manager-profile copy stays: the hermetic tests
+# below are installed next to it and anchor on `$HERE/../`, and state-sync
+# mirrors that dir into the repo.
+- name: Install versioned unified-system-alert.sh (cron home + manager mirror)
+  copy:
+    src: "{{ repo_dir }}/state/manager/scripts/unified-system-alert.sh"
+    dest: "{{ item }}/unified-system-alert.sh"
+    mode: "0755"
+  loop:
+    - "{{ cron_hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  register: usa
+
+- name: Install operator_alert.py beside the alert scripts that import it
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/operator_alert.py"
+    dest: "{{ item }}/operator_alert.py"
+    mode: "0755"
+  loop:
+    - "{{ cron_hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  # 2026-10-20: spatial_tier_resolution_alert.py does
+  #   sys.path.insert(0, <its own dir>); import operator_alert
+  # to post its operator alert. In the cron home (~/.hermes/scripts) the module sits
+  # beside it and the import works; the MANAGER-PROFILE copy of the script had no
+  # operator_alert.py next to it, so whenever a tier genuinely failed the alert could
+  # not be posted: "operator_alert unavailable: No module named 'operator_alert'" —
+  # a monitor failing exactly when it is needed most. Reproduced; deploying the module
+  # to both homes fixes it.
+
+- name: Install alert regression tests
+  copy:
+    src: "{{ repo_dir }}/tests/{{ item }}"
+    dest: "{{ hermes_home }}/profiles/manager/scripts/tests/{{ item }}"
+    mode: "0755"
+  loop:
+    - test_unified_system_alert_balloon.sh
+    - test_unified_system_alert_dispatch.sh
+
+# Registering through ensure_cron.py (not a bare `hermes cron create`) makes the
+# target home explicit (`--hermes-home {{ cron_hermes_home }}`), keeps the job
+# single-instance, and runs its deploy-time parity check: if the script is not
+# resolvable under that home, ensure_cron prints `WARN script` on STDERR and
+# exits 0 (a deliberate soft warning, t_a8401ded) — so the failed_when below is
+# what turns that warning into a failed converge instead of a silent 30-minute
+# `Script not found` loop.
+- name: Register unified-system-alert cron (every 2h, idempotent)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name unified-system-alert
+    --script unified-system-alert.sh --schedule '0 */2 * * *' --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: usa_cron
+  changed_when: "'created' in (usa_cron.stdout | default('')) or 'removed' in (usa_cron.stdout | default(''))"
+  failed_when: >-
+    (usa_cron.rc | default(1)) != 0
+    or 'WARN script' in (usa_cron.stderr | default('', true))
+
+- name: Run alert regression tests (hermetic)
+  shell: |
+    set -e
+    bash {{ hermes_home }}/profiles/manager/scripts/tests/test_unified_system_alert_balloon.sh
+    bash {{ hermes_home }}/profiles/manager/scripts/tests/test_unified_system_alert_dispatch.sh
+  register: usa_tests
+  changed_when: false
+  failed_when: usa_tests.rc != 0
+
+# ── HOME leak guard (14.3) ────────────────────────────────────────────────────
+# An mre-ci test exported HOME=$HOME/worktrees/mre-ci-fakehome; a cron child
+# inherited it and `hermes kanban` resolved ~ there. Deploy the guard into the
+# scripts dir of the home that owns the home-integrity job (t_d2138f4f) plus the
+# manager mirror, then run it now.
+- name: Install fleet_home_guard (cron home + manager mirror)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/fleet_home_guard.py"
+    dest: "{{ item }}/fleet_home_guard.py"
+    mode: "0755"
+  loop:
+    - "{{ cron_hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+
+- name: Purge leaked fake HOME dirs under worktrees
+  command: "python3 {{ cron_hermes_home }}/scripts/fleet_home_guard.py"
+  register: homeguard
+  changed_when: false
+  failed_when: false
+
+- name: Register home-integrity cron (every 30m, idempotent)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name home-integrity
+    --script fleet_home_guard.py --schedule '*/30 * * * *' --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: home_cron
+  changed_when: "'created' in (home_cron.stdout | default('')) or 'removed' in (home_cron.stdout | default(''))"
+  failed_when: >-
+    (home_cron.rc | default(1)) != 0
+    or 'WARN script' in (home_cron.stderr | default('', true))
+
+# Card t_a8401ded: an ENABLED cron job whose `script:` cannot be resolved by the
+# scheduler fails on EVERY tick, and with deliver=local the failure is captured
+# into cron/output/<id>/ and pushed nowhere. Six jobs (review-loop ×3, disk-guard,
+# decompose-guard, ngit-signing-followup) sat broken at a 15-minute cadence for
+# days this way. cron_script_guard.py is the missing alert path: silent while
+# every enabled job's script resolves, one message otherwise.
+# t_c33719b8: no failed_when here — a failed copy must fail the converge
+# (the dirs above are guaranteed, so there is no benign-failure excuse).
+- name: Install cron_script_guard.py (cron home + manager mirror)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/cron_script_guard.py"
+    dest: "{{ item }}/cron_script_guard.py"
+    mode: "0755"
+  loop:
+    - "{{ cron_hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+
+- name: Register cron-script-guard cron (every 30m, jittered, → operator)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name cron-script-guard
+    --script cron_script_guard.py --schedule '*/30 * * * *' --deliver origin
+    --jitter 5 --create-if-missing --hermes-bin {{ hermes_bin }}
+    --hermes-home {{ cron_hermes_home }}
+  register: csg
+  changed_when: "'created' in csg.stdout or 'removed' in csg.stdout"
+  failed_when: false
+
+- name: Alert-integrity status
+  debug:
+    msg: >-
+      unified-system-alert updated={{ usa.changed }}
+      cron={{ usa_cron.stdout | default('?') }} tests=OK
+      home_guard={{ homeguard.stdout | default('clean') }}"
+      script_guard={{ csg.stdout | default('n/a') }}

@@ -1,0 +1,18 @@
+# hermes-orchestration
+
+Language: Unknown
+Local path: /home/fleet/repos/hermes-orchestration
+
+## Quick Links
+- [llms.txt](llms.txt)
+
+## File Structure
+- plans/
+- llms.txt
+
+## Notes for AI Assistants
+This is the **hermes-orchestration** project written in Unknown.
+Read README.md for full documentation. Key configuration and entry points are listed in Quick Links above.
+
+## Infrastructure
+Host/service inventory: docs/INFRASTRUCTURE.md (skill devops/tollgate-infrastructure).

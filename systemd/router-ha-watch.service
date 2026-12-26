@@ -1,0 +1,6 @@
+[Unit]
+Description=Reconcile the shared-router lease (ADR-014)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/scripts/router_lease.py apply

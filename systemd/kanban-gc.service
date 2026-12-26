@@ -1,0 +1,19 @@
+[Unit]
+Description=Bound git-backed kanban loose-object growth (ADR-013)
+Documentation=file://%h/hermes-orchestration/docs/PLAN-kanban-inode-and-lab-runner-2026-10-06.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Nightly explicit gc. The repo runs with gc.auto=0 (role 51), so this is the
+# only thing that packs the kanban repo. flock serializes it with the on-
+# threshold gc inside `kanban_git.py sync`; nice/ionice keep it off the
+# critical path on a small host.
+ExecStart=/usr/bin/flock -w 600 %t/kanban-gc.lock /usr/bin/nice -n 15 /usr/bin/ionice -c3 %h/.hermes/scripts/kanban_gc.sh
+Environment=HOME=%h
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=3600
+StandardOutput=journal
+StandardError=journal

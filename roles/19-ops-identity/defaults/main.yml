@@ -1,0 +1,16 @@
+---
+# 19-ops-identity — provision the per-node Hermes ops identity (Phase U/W4).
+#
+# hermes_node_id (the Hermes-root election id) is derived from this key:
+# SHA-256(x-only pubkey)[:16]. Stored as raw hex (like the existing
+# ~/.hermes/keys/hermes-ops/<node>.{nsec,npub}); generated with the agent venv's
+# pynostr (no external nak dependency). Idempotent: never overwrites an existing
+# key. Set `ops_identity_enabled=true` (off for nodes that just consume).
+ops_identity_enabled: true
+ops_key_dir: "{{ hermes_home }}/keys/hermes-ops"
+ops_node: "{{ fleet_node | default(inventory_hostname) }}"
+ops_nsec_path: "{{ ops_key_dir }}/{{ ops_node }}.nsec"
+ops_npub_path: "{{ ops_key_dir }}/{{ ops_node }}.npub"
+# System python3 + its `cryptography` (secp256k1) — available on every node;
+# avoids depending on nak or the agent venv layout. Verified to match `nak`.
+ops_python: /usr/bin/python3

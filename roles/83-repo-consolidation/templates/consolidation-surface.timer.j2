@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly consolidation surface (clean draft PRs + diverged analysis)
+
+[Timer]
+OnCalendar={{ repo_consolidation_surface_schedule }}
+Persistent=true
+RandomizedDelaySec={{ repo_consolidation_surface_jitter | default(600) }}
+
+[Install]
+WantedBy=timers.target

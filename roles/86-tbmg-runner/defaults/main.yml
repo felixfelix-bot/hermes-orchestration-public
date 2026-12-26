@@ -1,0 +1,32 @@
+---
+# 86-tbmg-runner — the self-hosted GitHub Actions runner that drives the TBMG
+# Trust Pipeline (build -> OpenWrt VM lab -> physical bench).
+#
+# It lives on the unmetered build VPS and reaches the ELECTED router-bench
+# gateway over the private fips mesh (ADR-018) using a DEDICATED, per-machine
+# SSH keypair — never a shared fleet identity.
+#
+# Registration is repo-scoped. The short-lived registration token is minted at
+# deploy time from the controller's `gh` auth; no long-lived PAT is stored.
+tbmg_runner_repo: "OpenTollGate/tollgate-module-basic-go"
+# Optional operator-supplied registration token (freshly minted by an
+# account WITH repo admin, or read from a secret store). Empty = mint via the
+# controller's gh auth, which may not have repo-admin on every target repo.
+tbmg_registration_token: ""
+tbmg_runner_name: "node-c-tbmg"
+tbmg_runner_labels: "tbmg,tbmg-build,linux-x64"
+
+# Pinned actions-runner release (never "latest") + its published sha256.
+tbmg_runner_version: "2.338.0"
+tbmg_runner_sha256: "af4b794c1bc41d73d40535e3fe092a39f9679cd8d965954c2aca25a05ca41d32"
+tbmg_runner_tarball: "actions-runner-linux-x64-{{ tbmg_runner_version }}.tar.gz"
+tbmg_runner_url: "https://github.com/actions/runner/releases/download/v{{ tbmg_runner_version }}/{{ tbmg_runner_tarball }}"
+
+tbmg_runner_dir: "/opt/tbmg-runner"
+tbmg_runner_user: "{{ hermes_operator_user }}"
+tbmg_runner_docker_group: "docker"
+
+# Gateway reach over fips: the elected router-bench gateway, reached by a
+# dedicated per-machine key (least privilege — not the fleet mesh identity).
+tbmg_runner_gateway_host: "node-a"
+tbmg_runner_gateway_key: "{{ home_dir | default('/home/' ~ tbmg_runner_user) }}/.ssh/id_tbmg_gateway"

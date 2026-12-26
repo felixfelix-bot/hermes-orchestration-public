@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Canonical source: scripts/fleet/proteomics-run (repo) — installed to
+# ~/.hermes/scripts/proteomics-run by playbook-proteomics-runner.yml.
+#
+# The DEFAULT entry point for heavy proteomics work, so that "offload it" is not
+# a decision anyone has to remember to make. Offloading is the default; running
+# locally is the exception you have to type.
+#
+#   proteomics-run <tree> <command...>            offload, then bring output/ home
+#   proteomics-run --local <tree> <command...>    deliberate local run (nice/ionice)
+#
+# Examples:
+#   proteomics-run ~/repos/proteomics-pipeline make trip4-go-dotplot4
+#   proteomics-run ~/repos/proteomics-pipeline python3 -m pytest -q
+#   proteomics-run --local  ~/repos/proteomics-pipeline make list-data   # tiny, interactive
+#
+# If no runner is free, the dispatcher falls back to the same nice/ionice local
+# run and says so on stderr — the escape hatch above is for jobs that are *known*
+# to be too small to be worth a 600 MiB rsync.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OFFLOAD="$HERE/proteomics-offload.sh"
+[ -x "$OFFLOAD" ] || OFFLOAD="$HOME/.hermes/scripts/proteomics-offload.sh"
+if [ ! -x "$OFFLOAD" ]; then
+  echo "proteomics-run: dispatcher not found ($OFFLOAD); converge role 85-proteomics-runner" >&2
+  exit 3
+fi
+
+if [ "${1:-}" = "--local" ]; then
+  shift
+  SRC="${1:?usage: proteomics-run --local <tree> <command...>}"
+  shift
+  [ "$#" -gt 0 ] || set -- make
+  cd "$SRC" || exit 3
+  exec nice -n "${PROTEOMICS_NICE:-15}" ionice -c3 "$@"
+fi
+
+exec "$OFFLOAD" --sync-back "$@"

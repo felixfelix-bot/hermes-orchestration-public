@@ -1,0 +1,8 @@
+[Unit]
+Description=Fleet 24h zero-storm soak check
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/fleet_soak_check.py
+Environment=HOME=%h

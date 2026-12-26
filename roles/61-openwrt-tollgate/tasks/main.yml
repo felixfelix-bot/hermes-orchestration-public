@@ -1,0 +1,30 @@
+---
+# 61-openwrt-tollgate — install/refresh the tollgate-wrt .apk on the lab router.
+#
+# Runs the version-controlled script on the CONTROLLER (the script SSHs to the
+# router), so no OpenWrt-side ansible connection is needed. Package name is
+# `tollgate-wrt`; apk3 needs `--allow-untrusted` for the unsigned artifact
+# (feed-scoped rule does not apply). See scripts/router/ and
+# state/manager/skills/devops/openwrt-router-configuration/references/.
+- name: Install tollgate-wrt apk on the router
+  command: >-
+    {{ repo_dir }}/scripts/router/install-tollgate-apk.sh
+    --host {{ tollgate_router_host }} --url {{ tollgate_apk_url }}
+    {{ ('--sha256 ' ~ tollgate_apk_sha256) if tollgate_apk_sha256 else '' }}
+    {{ '--offline' if tollgate_apk_offline | bool else '' }}
+  environment:
+    TOLLGATE_ROUTER_HOST: "{{ tollgate_router_host }}"
+    TOLLGATE_ROUTER_USER: "{{ tollgate_router_user }}"
+    TOLLGATE_PKG: "{{ tollgate_pkg }}"
+  when: tollgate_action == 'install'
+  register: tginstall
+  changed_when: "'[ok]' in (tginstall.stdout | default(''))"
+
+- name: Remove tollgate-wrt apk from the router
+  command: "{{ repo_dir }}/scripts/router/remove-tollgate-apk.sh"
+  environment:
+    TOLLGATE_ROUTER_HOST: "{{ tollgate_router_host }}"
+    TOLLGATE_ROUTER_USER: "{{ tollgate_router_user }}"
+    TOLLGATE_PKG: "{{ tollgate_pkg }}"
+  when: tollgate_action == 'remove'
+  changed_when: true

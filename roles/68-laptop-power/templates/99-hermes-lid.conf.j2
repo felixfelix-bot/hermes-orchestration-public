@@ -1,0 +1,7 @@
+# Managed by Ansible — role 68-laptop-power. Do not edit in place.
+# A closed lid must NOT suspend this fleet laptop (operator requirement).
+[Login]
+HandleLidSwitch={{ laptop_lid_action }}
+HandleLidSwitchExternalPower={{ laptop_lid_action }}
+HandleLidSwitchDocked={{ laptop_lid_action }}
+IdleAction=ignore

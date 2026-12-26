@@ -1,0 +1,32 @@
+name: Public reference CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  tests-and-boundary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public check dependencies
+        run: python -m pip install --upgrade pip pytest ansible-core
+      - name: Run self-contained public reference tests
+        run: python -m pytest -q tests/test_public_reference.py
+      - name: Check public boundary and placeholder playbook
+        run: |
+          python scripts/publish/public_boundary_check.py .
+          ansible-playbook -i examples/localhost-demo/inventory.ini playbook-example-localhost.yml --check
+      - name: Scan tracked content
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

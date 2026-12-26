@@ -1,0 +1,21 @@
+ui = true
+
+storage "file" {
+  path = "{{ openbao_data_dir }}"
+}
+
+# Always keep loopback: the unseal unit and local tooling use 127.0.0.1.
+listener "tcp" {
+  address     = "127.0.0.1:8200"
+  tls_disable = true
+}
+{% if openbao_listen_addr not in ['127.0.0.1', 'localhost', ''] %}
+# Mesh listener (FIPS): reachable by the fleet, never the public internet.
+listener "tcp" {
+  address     = "{% if ':' in openbao_listen_addr %}[{{ openbao_listen_addr }}]{% else %}{{ openbao_listen_addr }}{% endif %}:8200"
+  tls_disable = true
+}
+{% endif %}
+
+api_addr     = "{{ openbao_addr }}"
+disable_mlock = true

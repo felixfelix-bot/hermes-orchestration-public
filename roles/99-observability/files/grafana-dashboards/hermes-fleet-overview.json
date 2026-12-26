@@ -1,0 +1,121 @@
+{
+  "uid": "hermes-fleet-overview",
+  "title": "Hermes fleet — lanes, quota, spend",
+  "tags": ["hermes", "fleet"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "1m",
+  "time": { "from": "now-24h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Quota divergence — proxy vs tracker (the 2026-11-13 bug)",
+      "description": "Two live readings of the same lane that disagreed for weeks. Non-zero means one code path is lying about quota. This is the panel that should have existed.",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "abs(hermes_lane_window_used_pct{source=\"proxy\",window=\"weekly\"} - on(lane) hermes_lane_window_used_pct{source=\"tracker\",window=\"weekly\"})",
+          "legendFormat": "{{lane}} divergence"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "custom": { "lineWidth": 2, "fillOpacity": 10 },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Lane effective price ($/M) — which lane the router prefers",
+      "description": "Cheapest-first selection. If an included lane's price crosses a paid lane's, traffic follows the paid one. That is how $41.86 went to DeepSeek while 2.04B tokens sat unused.",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "hermes_lane_effective_cost_per_m",
+          "legendFormat": "{{model}} / {{lane}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "currencyUSD", "custom": { "lineWidth": 2, "fillOpacity": 0 } },
+        "overrides": []
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Weekly window usage by lane",
+      "description": "How much of each subscription window is spent. Any window at 100% puts the lane in regime=exhausted.",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 7 },
+      "targets": [
+        {
+          "expr": "hermes_lane_window_used_pct{window=\"weekly\"}",
+          "legendFormat": "{{lane}} ({{source}})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "max": 110,
+          "custom": { "lineWidth": 2, "fillOpacity": 10 },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 80 },
+              { "color": "red", "value": 100 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Exhausted lanes (1 = exhausted)",
+      "description": "The regime flag that gates lane selection. A lane that flips to 1 stops taking traffic.",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 7 },
+      "targets": [{ "expr": "hermes_lane_exhausted", "legendFormat": "{{lane}}" }],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "max": 1, "custom": { "lineWidth": 2, "fillOpacity": 10 } },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Spend by lane ($ / 24h)",
+      "description": "What the fleet actually paid each upstream lane in the last 24h. An included lane carrying traffic should sit at $0.",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 14 },
+      "targets": [{ "expr": "hermes_lane_spend_usd_24h", "legendFormat": "{{lane}}" }],
+      "fieldConfig": {
+        "defaults": { "unit": "currencyUSD", "custom": { "lineWidth": 2, "fillOpacity": 20 } },
+        "overrides": []
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Calls by lane (24h)",
+      "description": "Volume per lane. Read against spend: high calls on a paid lane with an idle included lane is the failure shape.",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 14 },
+      "targets": [{ "expr": "hermes_lane_calls_24h", "legendFormat": "{{lane}}" }],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "lineWidth": 2, "fillOpacity": 10 } },
+        "overrides": []
+      }
+    }
+  ]
+}

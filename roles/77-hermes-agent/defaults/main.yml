@@ -1,0 +1,26 @@
+---
+# 77-hermes-agent — converge the runtime hermes-agent checkout to the fleet fork.
+#
+# The runtime at ~/.hermes/hermes-agent must track the fork's `main` (AGENTS.md).
+# Fresh/managed nodes are git checkouts (role 51 fast-forwards them); but nodes
+# installed from an old pip release have no .git and silently sit on an ancient
+# version (node-b was v0.17.0 while node-a ran v0.20.0). That gap is why node-b
+# could not emit X-Hermes-Session (agent/session_attribution.py absent → its
+# model calls landed as unattributed burn).
+#
+# This role bootstraps the checkout in place (venv is gitignored, so it is
+# preserved), fast-forwards to the fork ref, syncs Python deps, migrates config,
+# and restarts the gateway + scheduler. Idempotent: a current checkout is a no-op.
+#
+# Run: scripts/deploy.sh playbook-agent-upgrade.yml --limit node-b --no-check
+hermes_agent_dir: "{{ hermes_home }}/hermes-agent"
+hermes_agent_fork_url: "https://github.com/example-user/hermes-agent.git"
+hermes_agent_ref: "main"
+# Keep a one-time source tarball (excludes the venv) when bootstrapping a tree
+# that was never a git checkout, so a rollback is possible without the network.
+# Off by default: on a degraded disk the tar can be very slow, and the source is
+# retrievable from the fork (config/DB are never touched by this role).
+hermes_agent_backup: false
+hermes_agent_services:
+  - hermes-gateway.service
+  - fleet-scheduler.service

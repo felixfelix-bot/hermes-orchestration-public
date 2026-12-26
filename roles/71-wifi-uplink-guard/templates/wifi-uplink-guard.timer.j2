@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the WiFi uplink guard every {{ wifi_guard_interval_s }}s
+
+[Timer]
+OnBootSec={{ wifi_guard_interval_s }}
+OnUnitActiveSec={{ wifi_guard_interval_s }}
+AccuracySec=15
+Persistent=true
+
+[Install]
+WantedBy=timers.target

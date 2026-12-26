@@ -1,0 +1,12 @@
+---
+# 53-buzz-relay (ADR-015): federated NIP-29 relay fleet so the operator channel
+# is never one relay. Deployed on the `relays` group. Align the build with the
+# OrangeSync relay (strfry29) so group semantics match relay.orangesync.tech.
+relay_port: 7777
+relay_bind: "0.0.0.0"
+relay_name: "hermes-relay"
+relay_version: "0.9.6"
+relay_data_dir: /var/lib/strfry
+relay_conf: /etc/strfry.conf
+relay_enable_groups: true
+relay_public: true   # expose via Caddy/443 (also listed in public_ports.json)

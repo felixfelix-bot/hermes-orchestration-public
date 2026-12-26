@@ -1,0 +1,102 @@
+---
+# Hermes orchestration playbook — multi-host capable
+# Run: ansible-playbook -i inventory.ini playbook.yml [--limit managers|workers]
+
+- name: Manager node setup (ThinkPad — full stack)
+  hosts: managers
+  roles:
+    - 00-bootstrap
+    - 05-local-llm
+    - 06-token-optimization
+    - 06-graphify
+    - 07-agentmemory
+    - 10-monitors
+    - 20-kanban-boards
+    - 21-worktree-sync
+    - 22-priority-gc
+    - 23-state-sync
+    - 30-throttled-daemon
+    - 40-signal-escalation
+    - 50-spawn-worker
+    - 60-reports
+    - 70-retrospective
+    - 80-synergy-prana
+    - 90-treasurer
+    # D-128 governance (tiered gates, cross-family reviewers, consolidation, sweep)
+    - 14-reviewer-pool
+    - 15-quality-gates
+    - 16-consolidation
+    - 17-secret-sweep
+    - 18-fleet-balance
+    - 19-private-offload
+    - 20-operator-responder
+    - 25-worker-cascade
+    - 26-dispatch-balance
+    - 27-router-failover
+    - 29-live-router
+    # Kalman resource-pressure predictor engine (ADR-003) — install the engine on
+    # the manager path too; cadence is role 23's collector timer.
+    - 44-resource-pressure-kalman
+    # routstrd buy lane as a managed service (router-adjacent; self-gating, so a
+    # node without the lane is a no-op). See roles/51-routstrd-lane/README.md.
+    - 51-routstrd-lane
+    # Phase L repo-first enforcement + OpenCode config-as-code
+    - 51-repo-first
+    - 52-opencode-config
+    # D-128 monitor integrity: belief-vs-truth audits + alarm hygiene. These were
+    # only listed in playbook-governance.yml, which bootstrap_new_machine.sh does
+    # NOT run — so a fresh machine silently converged WITHOUT them. Listed here so
+    # the bootstrap path installs them too.
+    - 52-monitor-integrity
+    - 53-truth-audits
+
+- name: Worker node setup (remote machines — proxy + worker only)
+  hosts: workers
+  roles:
+    - 00-bootstrap
+    - 76-remote-bootstrap
+    - 75-remote-proxy
+    - 50-spawn-worker
+    # D-128 governance (symmetric)
+    - 14-reviewer-pool
+    - 15-quality-gates
+    - 16-consolidation
+    - 17-secret-sweep
+    - 18-fleet-balance
+    - 19-private-offload
+    - 20-operator-responder
+    - 25-worker-cascade
+    - 26-dispatch-balance
+    - 27-router-failover
+    # Kalman resource-pressure predictor engine (ADR-003), symmetric.
+    - 44-resource-pressure-kalman
+    # Phase L repo-first enforcement (symmetric)
+    - 51-repo-first
+
+- name: Syncthing topology (local mesh vs VPS mesh — never bridged)
+  hosts: hermes
+  gather_facts: false
+  roles:
+    - 55-syncthing-topology
+
+- name: Bandwidth meter + budget (local metered nodes)
+  hosts: fleet:workers
+  gather_facts: false
+  roles:
+    - 56-bandwidth-meter
+    - 58-disk-meter
+
+- name: Notes pipeline (authority=repo)
+  hosts: managers
+  gather_facts: false
+  roles:
+    - 57-notes-pipeline
+
+# One interchangeable runtime everywhere: ~/.hermes/hermes-agent is a fork
+# checkout at fork/main, so role 51-repo-first can fast-forward every node.
+# Reconciles the pip-vendored (node-b) and upstream-tracking (node-e) layouts.
+- name: Uniform Hermes runtime (fork checkout everywhere)
+  hosts: hermes
+  gather_facts: false
+  roles:
+    - 72-hermes-runtime-uniform

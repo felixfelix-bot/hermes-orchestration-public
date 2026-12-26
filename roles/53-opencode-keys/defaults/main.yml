@@ -1,0 +1,6 @@
+---
+# Controller-side directory holding the opencode secret files (*.key) to deploy.
+# Controller-scoped on purpose: the target's home_dir may differ from the
+# controller user (e.g. node-f -> /home/fleet vs controller /home/fleet),
+# and the fileglob lookup runs on the controller.
+opencode_secrets_src: "{{ lookup('env', 'HOME') }}/.config/opencode/secrets"

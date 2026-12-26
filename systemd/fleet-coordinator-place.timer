@@ -1,0 +1,12 @@
+[Unit]
+Description=Place ready cards on idle nodes every 2m
+
+[Timer]
+OnBootSec=120
+OnUnitActiveSec=120
+AccuracySec=15
+RandomizedDelaySec=20
+Persistent=true
+
+[Install]
+WantedBy=timers.target

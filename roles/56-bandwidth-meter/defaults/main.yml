@@ -1,0 +1,32 @@
+---
+# 56-bandwidth-meter — meter the metered gateway + attribute usage per
+# interface/service/container, and drive the 350 GB/month budget guard.
+bandwidth_meter_interval: "1min"
+bandwidth_meter_budget_gb: 350
+bandwidth_meter_cycle_day: 1
+bandwidth_meter_warn_pct: 70
+bandwidth_meter_pause_pct: 80
+# System services to attribute via IPAccounting (enabled by this role).
+bandwidth_meter_services:
+  # hermes_operator_user is a FACT — undefined when this role runs under a
+  # `gather_facts: false` play (it does: playbook.yml "Bandwidth meter"), which
+  # aborted the whole converge on node-a 2026-10-12. Use the connection var
+  # with an env fallback (same idiom as roles/51-routstrd-lane).
+  - syncthing@{{ hermes_operator_user | default(lookup('env', 'USER')) }}.service
+  - operator@example.com
+  - zai-proxy.service
+bandwidth_meter_python: /usr/bin/python3
+# Phase V (V0.1) — per-hour history to complement the per-cycle meter. vnstat
+# gives the hourly curve + anomaly view; bandwidth_meter stays authoritative for
+# per-scope cycle attribution.
+bandwidth_meter_vnstat: true
+# WAN containment (PLAN-wan-data-containment-20261007): metered-path scoping,
+# heavy-job detection, and NetBird (wt0) overlay-leak alerting. Per-host iface
+# lists live in host_vars (node-a, node-b).
+bandwidth_meter_include_interfaces: []
+bandwidth_meter_metered_interfaces: []
+bandwidth_meter_overlay_interfaces: ["wt0"]
+bandwidth_meter_heavy_sample_mb: 250
+bandwidth_meter_heavy_strikes: 2
+bandwidth_meter_alert_cmd: ""
+bandwidth_meter_overlay_daily_warn_gb: 1.0

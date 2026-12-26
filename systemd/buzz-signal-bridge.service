@@ -1,0 +1,17 @@
+[Unit]
+Description=Buzz <-> Signal group bridge (Protein-RNA research groups)
+After=network-online.target signal-cli.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.hermes/bot/buzz_signal_bridge.py
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

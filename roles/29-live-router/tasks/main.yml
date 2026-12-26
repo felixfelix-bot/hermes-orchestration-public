@@ -1,0 +1,943 @@
+---
+# 29-live-router — deploy the canonical flat-router + align model/aux config
+# (D-134). Owns the router modules so no stale copy (role 23) can clobber them.
+- name: Ensure bot dir
+  file: { path: "{{ bot_dir }}", state: directory, mode: "0755" }
+
+# 2026-12-17: fail a deploy from a stale worktree before it overwrites the
+# Fleet auto hooks with an old pre-trait proxy.
+- name: Assert deploy source is Fleet-auto capable
+  ansible.builtin.assert:
+    that:
+      - "'_AUTO_TIER_PROFILES' in lookup('file', repo_dir + '/scripts/engine/zai_proxy.py')"
+      - "'_auto_triage_request' in lookup('file', repo_dir + '/scripts/engine/zai_proxy.py')"
+    fail_msg: >-
+      deploy source {{ repo_dir }}/scripts/engine/zai_proxy.py lacks Fleet auto
+      hooks; refusing to overwrite the live router from a stale checkout
+
+- name: Deploy canonical router modules (single source of truth)
+  copy:
+    src: "{{ repo_dir }}/scripts/engine/{{ item }}"
+    dest: "{{ bot_dir }}/{{ item }}"
+    mode: "0755"
+    backup: yes
+  loop: "{{ router_engine_files }}"
+  loop_control: { label: "{{ item }}" }
+  notify: router-reload
+
+- name: Deploy operator-facing viz scripts (no router reload)
+  # The burn overview + its OpenAI Codex quota/traffic bridge are run by the
+  # hourly 'price-viz' cron from bot_dir, so they MUST be installed here —
+  # role 23's catch-all does not run on this node, and #329 shipped the files
+  # without a deploy owner (they stayed repo-only). No router-reload: a viz
+  # change must not restart the proxy.
+  copy:
+    src: "{{ repo_dir }}/scripts/engine/{{ item }}"
+    dest: "{{ bot_dir }}/{{ item }}"
+    mode: "0755"
+    backup: yes
+  loop:
+    - price_viz.py
+    - render_price_viz.sh
+    - codex_quota_bridge.py
+    # 2026-10-15: the router (and the real api_calls ledger) lives on node-a, so
+    # every other node's ~/.hermes/bot/zai_usage.db is a ~1.5k-row STUB. Without
+    # this refresher the daily viz renders ~0.3% of real traffic and the numbers
+    # still look plausible. Deployed here so the plot chain has a deploy owner.
+    - fetch_authoritative_usage.py
+    # 2026-10-15: the fleet spend + routing-health dashboards. Union resolution of
+    # the rebase conflict with the authoritative-usage refresher above -- both
+    # files are needed by the same loop, so neither side wins.
+    - fleet_spend_viz.py
+    # NOTE: send-viz-signal.sh is the missing link this task cannot own -- it
+    # installs into bot_dir/scripts/, not bot_dir/. See the dedicated tasks below.
+  loop_control: { label: "{{ item }}" }
+
+# kev_viz.py moved to scripts/fleet (the Kev work), but this role still listed
+# it under scripts/engine, so a converge failed before it could deploy the
+# router budget/config. Keep the visualizer on the same no-reload path.
+- name: Deploy Kev visualizer (fleet-owned)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/kev_viz.py"
+    dest: "{{ bot_dir }}/kev_viz.py"
+    mode: "0755"
+    backup: yes
+
+- name: Ensure the viz sender's install dir exists
+  file: { path: "{{ bot_dir }}/scripts", state: directory, mode: "0755" }
+
+- name: Deploy the viz sender under bot_dir/scripts (no router reload)
+  # Same missing-deploy-owner defect as the block above: the plot chain had a
+  # renderer but no installed sender. Kept in its own task because the dest dir
+  # differs from bot_dir. Verified by a live send, not by this task's `changed`.
+  copy:
+    src: "{{ repo_dir }}/scripts/engine/send-viz-signal.sh"
+    dest: "{{ bot_dir }}/scripts/send-viz-signal.sh"
+    mode: "0755"
+    backup: yes
+
+- name: Install signal-cli tunnel unit (digest sender -> node-f daemon)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/signal-cli-tunnel.service"
+    dest: "{{ home_dir }}/.config/systemd/user/signal-cli-tunnel.service"
+    mode: "0644"
+  register: signal_tunnel_unit
+
+- name: Reload user systemd (signal-cli tunnel)
+  ansible.builtin.systemd: { daemon_reload: true, scope: user }
+  when: signal_tunnel_unit.changed
+
+- name: Enable + start signal-cli tunnel
+  ansible.builtin.systemd:
+    name: signal-cli-tunnel.service
+    enabled: true
+    state: started
+    scope: user
+
+- name: Ensure matplotlib is present for the viz renderer
+  # price_viz.py imports matplotlib; if the venv lacks it the renderer throws
+  # ModuleNotFoundError, writes NO png, and the send then fails on a missing
+  # attachment -- a silent failure that still logs "Sending ...". Idempotent:
+  # `import matplotlib` is the check, so a warm venv is a no-op.
+  shell: |
+    set -eu
+    P="{{ hermes_venv_dir }}/bin/python"
+    [ -x "$P" ] || exit 0
+    if ! "$P" -c 'import matplotlib' 2>/dev/null; then
+      "$P" -m pip install --quiet matplotlib
+    fi
+  register: viz_mpl
+  changed_when: "'Successfully installed' in (viz_mpl.stdout | default(''))"
+  failed_when: false
+
+# D-138: the router's pricing/health engine (src/*) is now version-controlled
+# here and deployed, so it is Ansible-reproducible and clobber-safe.
+# NOTE: a recursive `copy` of this tree hangs on high-latency links (per-file
+# sftp); bundle it controller-side and transfer ONCE via unarchive instead.
+# IDEMPOTENCE (t_a8866a04 round 2): exclude __pycache__/*.pyc. They are
+# gitignored, so `git clean -fd` leaves them in the deploy worktree, and they
+# are REGENERATED on the target every time the proxy imports a module. That made
+# the unarchive's `tar --diff` report "Mod time differs" on every run ->
+# changed=1 forever (a false non-idempotence). The bundle carries source only.
+- name: Bundle the router engine package (controller, single transfer)
+  ansible.builtin.archive:
+    path: "{{ repo_dir }}/scripts/engine/src/"
+    dest: "/tmp/hermes-router-src.tgz"
+    format: gz
+    exclusion_patterns:
+      - "__pycache__"
+      - "**/__pycache__"
+      - "*.pyc"
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  run_once: true
+  check_mode: false   # the tarball must exist for the following unarchive in --check
+
+- name: Ensure the router engine package dir exists
+  # `unarchive` fails closed if the destination directory is absent. A freshly
+  # onboarded node (e.g. node-f) has no ~/.hermes/bot/src yet, so role 29 aborted
+  # here and every task AFTER it — including the model+base_url config apply —
+  # never ran, leaving the node unable to run a worker ("no API keys or
+  # providers found"). Create the dir first.
+  ansible.builtin.file:
+    path: "{{ bot_dir }}/src"
+    state: directory
+    mode: "0755"
+
+- name: Deploy canonical router engine package (src/)
+  ansible.builtin.unarchive:
+    src: "/tmp/hermes-router-src.tgz"
+    dest: "{{ bot_dir }}/src/"
+  notify: router-reload
+
+- name: Ensure the router config dir exists
+  # `src/ollama_quota_tracker.py` reads <bot_dir>/config/providers.yaml for the
+  # included-quota limits and silently falls back to hardcoded module constants
+  # when it is missing. The file did not exist anywhere until 2026-12-10, so the
+  # fallbacks were the only source of truth and no review could see or change
+  # them. Ship it as config-as-code so the caps are versioned and visible.
+  ansible.builtin.file:
+    path: "{{ bot_dir }}/config"
+    state: directory
+    mode: "0755"
+
+- name: Deploy router provider config (included-quota limits)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/engine/config/providers.yaml"
+    dest: "{{ bot_dir }}/config/providers.yaml"
+    mode: "0644"
+  notify: router-reload
+
+- name: Read back the deployed provider config
+  # In --check the file isn't written yet, so skip the readback; the assertion
+  # below is also guarded. The real apply reads and verifies the actual file.
+  ansible.builtin.command:
+    cmd: "python3 -c \"import yaml,sys; d=yaml.safe_load(open('{{ bot_dir }}/config/providers.yaml'))['ollama_cloud']; print(d['included_quota_tokens_session'], d['included_quota_tokens_weekly'])\""
+  register: _provider_cfg_readback
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Read the repo's provider config caps
+  ansible.builtin.command:
+    cmd: "python3 -c \"import yaml,sys; d=yaml.safe_load(open('{{ repo_dir }}/scripts/engine/config/providers.yaml'))['ollama_cloud']; print(d['included_quota_tokens_session'], d['included_quota_tokens_weekly'])\""
+  delegate_to: localhost
+  become: false
+  register: _provider_cfg_source
+  changed_when: false
+  check_mode: false
+
+- name: Assert the deployed caps are usable AND match the repo source
+  when: not ansible_check_mode
+  # Comparing read-back to source catches a stale or partially-copied file that
+  # would still parse: a positive-but-wrong number passes a "> 0" check while
+  # silently changing what counts as an exhausted quota window.
+  ansible.builtin.assert:
+    that:
+      - _provider_cfg_readback.stdout.split() | length == 2
+      - (_provider_cfg_readback.stdout.split()[0] | int) > 0
+      - (_provider_cfg_readback.stdout.split()[1] | int) > 0
+      - _provider_cfg_readback.stdout.split() == _provider_cfg_source.stdout.split()
+    fail_msg: >-
+      providers.yaml on {{ inventory_hostname }} does not match the repo
+      (deployed: {{ _provider_cfg_readback.stdout | default('') | trim }},
+      repo: {{ _provider_cfg_source.stdout | default('') | trim }})
+
+- name: Install router backup/config tooling (from scripts/fleet/)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [openbao_env_file.py, fleet_lkg.py, router_state_export.py, router_restore.sh,
+         lkg-snapshot.sh, router_config_apply.py, display_config_apply.py,
+         display_config_verify.py, compaction_config_apply.py,
+         operator_alert.py, model_registry.py, router_auto_guard.py,
+         converge_drain.sh, converge_request.sh,
+         # 2026-10-14: the session-attribution guard was tracked in git but listed
+         # in NO role's install list, so the proxy's fail-closed attribution share
+         # guard was absent on the node. Same D-141 "tracked but no deploy owner"
+         # drift this install list exists to prevent: explicit owner here.
+         session_attribution_guard.py]
+
+# 2026-10-14/15: the endpoint-model loader is the SAME D-141 drift class as the
+# guard above, but it lives at scripts/feed_historical_costs.py, NOT scripts/fleet/.
+# Listing it in the scripts/fleet/ loop above made the deploy DIE at runtime
+# ("Could not find or access .../scripts/fleet/feed_historical_costs.py") while the
+# filename-only contract test stayed green — so no role-29 converge could land.
+# It gets its own task keyed on its real source directory.
+- name: Install the endpoint-model loader (from scripts/)
+  copy:
+    src: "{{ repo_dir }}/scripts/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [feed_historical_costs.py]
+
+# §34: the lkg-snapshot cron resolves `lkg-snapshot.sh` in the manager scripts
+# dir, but the role installs it under $HERMES_HOME/scripts. A SYMLINK fails:
+# the cron runner resolves the real path and blocks anything outside the
+# profile scripts dir. Install a real wrapper file that execs the global script.
+- name: Install lkg-snapshot wrapper into the manager scripts dir
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/lkg-snapshot-profile.sh"
+    dest: "{{ hermes_home }}/profiles/manager/scripts/lkg-snapshot.sh"
+    mode: "0755"
+  failed_when: false
+
+- name: Apply global model + aux routing config (worker tier alias)
+  script: >-
+    {{ repo_dir }}/scripts/fleet/router_config_apply.py
+    --config {{ hermes_home }}/config.yaml
+    --model {{ router_model_global_tier }}
+    --compression-model {{ router_model_deepseek_flash_canonical }}
+    --base-url {{ router_proxy_base_url }}
+    --provider {{ router_model_provider }}
+  register: rc
+  changed_when: "'change(s)' in (rc.stdout | default('')) and '0 change(s)' not in (rc.stdout | default(''))"
+  failed_when: false
+
+# The manager is the interactive/operator-facing lane. It carries a TIER alias
+# (tier/manager-min = cheapest HEALTHY model meeting the manager minimums),
+# never a concrete pin, so one exhausted lane cannot take the manager down
+# (2026-10-09 Signal outage: pins 503'd, tier/manager-min resolved 200).
+- name: Apply manager model routing (manager tier alias)
+  script: >-
+    {{ repo_dir }}/scripts/fleet/router_config_apply.py
+    --config {{ hermes_home }}/profiles/manager/config.yaml
+    --model {{ router_model_manager_tier }}
+    --compression-model {{ router_model_deepseek_flash_canonical }}
+    --base-url {{ router_proxy_base_url }}
+    --provider {{ router_model_provider }}
+  register: rcm
+  changed_when: "'change(s)' in (rcm.stdout | default('')) and '0 change(s)' not in (rcm.stdout | default(''))"
+  failed_when: false
+  when: (hermes_home + '/profiles/manager/config.yaml') is exists
+
+# ── Worker inference config (2026-10-09) ─────────────────────────────────────
+# A node that runs the flat router must ALSO tell `hermes` to use it, and its
+# worker profiles need a (dummy) provider key so the provider gate passes — the
+# router injects the real upstream key. A freshly onboarded node (node-f) had
+# neither, so every offloaded worker died with "Hermes isn't configured yet --
+# no API keys or providers found", which then wrote the card back to `blocked`.
+# `router_config_apply.py` only edits model.default/aux — it does not set the
+# provider, so this seeds it explicitly. Gated by `worker_inference_seed`
+# (default off) so only worker nodes opt in.
+- name: Ensure hermes uses the local flat router (model.provider)
+  ansible.builtin.command: "{{ hermes_bin }} config set model.provider zai"
+  register: _wi_provider
+  changed_when: "'Set model.provider' in (_wi_provider.stdout ~ _wi_provider.stderr)"
+  failed_when: false
+  when: worker_inference_seed | default(false) | bool
+
+- name: Ensure hermes uses the local flat router (model.base_url)
+  ansible.builtin.command: "{{ hermes_bin }} config set model.base_url {{ router_proxy_base_url }}"
+  register: _wi_baseurl
+  changed_when: "'Set model.base_url' in (_wi_baseurl.stdout ~ _wi_baseurl.stderr)"
+  failed_when: false
+  when: worker_inference_seed | default(false) | bool
+
+- name: Seed a dummy provider key into worker profiles that lack one
+  ansible.builtin.shell: |
+    set -eu
+    seeded=0
+    for d in "{{ hermes_home }}"/profiles/worker-*/; do
+      [ -d "$d" ] || continue
+      f="$d/.env"
+      if [ -f "$f" ] && grep -q '^GLM_API_KEY=' "$f"; then continue; fi
+      printf 'GLM_API_KEY=proxy-injects-own-key\n' >> "$f"
+      chmod 0600 "$f" 2>/dev/null || true
+      seeded=$((seeded + 1))
+    done
+    echo "seeded=$seeded"
+  register: _wi_seed
+  changed_when: "'seeded=0' not in _wi_seed.stdout"
+  failed_when: false
+  when: worker_inference_seed | default(false) | bool
+
+# D-135/D-139: align operator-visibility display config (Signal must stay QUIET).
+# Only configs that EXIST are touched/verified: a worker node (node-b) has a
+# minimal ~/.hermes/config.yaml and no profiles/manager/config.yaml, so the
+# old unconditional two --config args made display_config_apply return -1
+# ("missing") and the D-139 verify fail closed on every converge.
+- name: Stat the display config files
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ hermes_home }}/config.yaml"
+    - "{{ hermes_home }}/profiles/manager/config.yaml"
+  register: display_cfg_stat
+  changed_when: false
+  failed_when: false
+
+- name: Build the list of existing display configs
+  ansible.builtin.set_fact:
+    router_display_configs: >-
+      {{ display_cfg_stat.results | default([])
+         | selectattr('stat.exists', 'defined')
+         | selectattr('stat.exists') | map(attribute='item') | list }}
+
+- name: Apply operator-visibility display config (idempotent, secret-safe)
+  script: >-
+    {{ repo_dir }}/scripts/fleet/display_config_apply.py
+    --config {{ item }}
+    --interval {{ display_signal_notify_interval }}
+  loop: "{{ router_display_configs }}"
+  loop_control: { label: "{{ item }}" }
+  register: dc
+  changed_when: "'change(s)' in (dc.stdout | default('')) and '0 change(s)' not in (dc.stdout | default(''))"
+  failed_when: false
+
+# D-139 deploy-time guarantee: fail the deploy if Signal is noisy, so no deploy
+# can silently re-enable the "⏳ Working — N min" spam.
+- name: Verify Signal is quiet (deploy-time guarantee)
+  command: >-
+    python3 {{ hermes_home }}/scripts/display_config_verify.py
+    {% for _c in router_display_configs %}--config {{ _c }} {% endfor %}
+  register: dcv
+  changed_when: false
+  failed_when: dcv.rc != 0
+  when: router_display_configs | length > 0
+
+# D-136: V4.1 context-registry aliases. The per-profile `model.context_length`
+# and the compaction valve are now config-as-code (config/desired/base +
+# profiles/*.delta.yaml, reconciled by configctl) — this only keeps the
+# model->window registry canonical.
+- name: Seed V4.1 context-registry aliases
+  script: >-
+    {{ repo_dir }}/scripts/fleet/compaction_config_apply.py
+    --registry {{ bot_dir }}/model_context_registry.json
+    --alias deepseek/deepseek-flash:1048576
+    --alias deepseek-flash:1048576
+    --alias deepseek/deepseek-v4.1-flash:1048576
+  register: cc
+  changed_when: "'change(s)' in (cc.stdout | default('')) and '0 change(s)' not in (cc.stdout | default(''))"
+  failed_when: false
+
+# D-138: fail-fast on a stalled provider stream (180s) so a hung upstream is
+# abandoned quickly instead of blocking the turn for 1800s.
+- name: Set fail-fast stream read timeout (manager env)
+  lineinfile:
+    path: "{{ hermes_home }}/profiles/manager/.env"
+    regexp: '^HERMES_STREAM_READ_TIMEOUT='
+    line: 'HERMES_STREAM_READ_TIMEOUT=180'
+    create: yes
+    mode: "0600"
+  failed_when: false
+
+# D-138: model fallback map (healthy different model when a pool is all-∞).
+# F4 (2026-10-19): the router's managed registries are authority=repo and
+# read-only on the node. 0444 is advisory against accidental in-place writes
+# (the owner can chmod); the enforced detection is the repo-drift audit
+# (repo_drift_cron.sh), and the sanctioned edit path is the repo -> PR ->
+# converge (or scripts/fleet/router_config_edit.sh for a reasoned, audited,
+# TEMPORARY live test). A hand-edit is DRIFTED_LIVE_NEWER and the next converge
+# restores this copy.
+- name: Install model fallback map
+  copy:
+    src: "{{ repo_dir }}/state/fleet/model_fallbacks.json"
+    dest: "{{ bot_dir }}/model_fallbacks.json"
+    mode: "0444"
+    backup: yes
+  notify: router-reload
+
+# N2/N3: benchmark + tier registries are canonical config (gates read them).
+- name: Install model benchmark + tier registries (canonical, read-only)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/{{ item }}"
+    dest: "{{ bot_dir }}/{{ item }}"
+    mode: "0444"
+    backup: yes
+  loop:
+    - model_benchmarks.yaml
+    - model_tiers.yaml
+    - model_context.yaml
+    - capability_policy.yaml
+    - kev_dispatch_gate.json
+    - router_queue.json   # static queue + congestion knobs (read per request)
+    - flex_policy.json    # flex service_tier classes + flex-capable lanes (2026-10-12)
+  notify: router-reload
+
+# peak_schedule.json / cn_holidays.json (2026-10-11, pr/peak-price-dispatch):
+# the provider time-of-day schedule + off-peak holiday calendar, read by
+# scripts/engine/peak_schedule.py. These are SEED-ONLY (force: no): the weekly
+# `peak-schedule-watch` cron refreshes the live files from the providers' docs +
+# the CN holiday source, and a converge must NOT clobber that refresh with the
+# stale repo seed. Seed a fresh host from the committed copy once.
+- name: Seed peak schedule + holiday calendar (seed-only; watcher owns live)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/{{ item }}"
+    dest: "{{ bot_dir }}/{{ item }}"
+    mode: "0644"
+    force: no
+  loop:
+    - peak_schedule.json
+    - cn_holidays.json
+  notify: router-reload
+
+# ADR-012/014/015/016: fleet topology + role/relay/router/public-port config.
+- name: Install fleet interchangeability configs (canonical)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/{{ item }}"
+    dest: "{{ bot_dir }}/{{ item }}"
+    mode: "0644"
+    backup: yes
+  loop: [nodes.json, roles.json, relays.json, router.json, public_ports.json]
+  failed_when: false
+
+# 2026-09-27 (pr/or-permodel-pin): versioned configuration-as-code for the
+# OpenRouter upstream pin. zai_proxy._or_provider_preference() reads this file
+# per request and sends `provider.order` + allow_fallbacks so OpenRouter holds a
+# cache-eligible model on a cache-capable upstream instead of rotating per
+# request and forfeiting the prefix cache (measured ~26x per-call cost
+# difference; see the file's own `purpose`/`notes`). The engine never hardcodes
+# the upstream list. Kill switch (NOT deployed — presence means disabled):
+# ~/.hermes/bot/.disable_or_provider_pin
+- name: Install OpenRouter upstream-order config (canonical, config-as-code)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/or_upstream_order.json"
+    dest: "{{ bot_dir }}/or_upstream_order.json"
+    mode: "0644"
+    backup: yes
+  notify: router-reload
+
+# 2026-10-12 (pr/or-rates-cac): versioned configuration-as-code for the
+# OpenRouter per-model RATES. zai_proxy._or_model_rates_config() reads this
+# file per request (short-TTL cache, the exact pattern of
+# or_upstream_order.json above) so _get_provider_cost prices the OR lane from
+# the deployed card, not a frozen Python dict. A price update is a data edit +
+# redeploy — never a Python edit + engine restart (that was the 8-violation F1
+# drift this kills). Missing/corrupt file falls back to the hard-coded
+# _OPENROUTER_MODEL_RATES seed in the engine (never breaks the request).
+# The F1 price audit reads this file as its default openrouter claim.
+- name: Install OpenRouter per-model rates config (canonical, config-as-code)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/or_model_rates.json"
+    dest: "{{ bot_dir }}/or_model_rates.json"
+    mode: "0644"
+    backup: yes
+  notify: router-reload
+
+
+# 2026-09-27 (pr/price-based-allocation): the market router's allocation policy
+# is config-as-code. The engine reads these three files at request time from the
+# bot dir; nothing about scarcity/fungibility/substitution is hardcoded.
+#   lane_capacity.json      — per-lane capacity/window/truth source
+#   lane_model_coverage.json— per-lane catalog + lane_scarcity (derived)
+#   allocation_policy.json  — the knobs (curve, k, floors, hysteresis)
+# Kill switch (NOT deployed — presence means disabled):
+# ~/.hermes/bot/.disable_price_allocation
+- name: Install price-based allocation policy configs (canonical, config-as-code)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/{{ item }}"
+    dest: "{{ bot_dir }}/{{ item }}"
+    mode: "0644"
+    backup: yes
+  loop: [allocation_policy.json, lane_capacity.json, lane_model_coverage.json, model_budget.json, model_rates.json]
+  notify: router-reload
+
+- name: Install task-type quality bands (canonical)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/quality_bands.yaml"
+    dest: "{{ bot_dir }}/quality_bands.yaml"
+    mode: "0644"
+    backup: yes
+
+# 2026-12-16: canonical context windows consumed by OpenCode catalog generation
+# and automatic compaction. Same source configctl reconciles; keep the live file
+# deterministic across focused router deploys too.
+- name: Install canonical model context registry
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/config/desired/router/model_context_registry.json"
+    dest: "{{ bot_dir }}/model_context_registry.json"
+    mode: "0644"
+    backup: yes
+
+# 2026-10-29 burn stop: the router enforces a per-worker-session spend cap.
+# The engine reads this at request time; the module is in router_engine_files.
+- name: Install per-session worker budget (canonical)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/session_budget.json"
+    dest: "{{ bot_dir }}/session_budget.json"
+    mode: "0644"
+    backup: yes
+
+- name: Install digest panel list (canonical)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/digest_plots.json"
+    dest: "{{ bot_dir }}/digest_plots.json"
+    mode: "0644"
+    backup: yes
+
+# 2026-10-09 (wt/openai-lean-hardening): the OpenAI Codex weekly-window HARD CAP
+# is REMOVED. `flat_router._codex_budget_exceeded()` was deleted: ADR-021 makes
+# quota a PRICE (via `_codex_scarcity`, +inf only at `hard_cap`), not a binary
+# lock at 20%. The retired config must be DELETED on converge — a copy task
+# cannot remove a file, and a stale `codex_budget.json` left in the bot dir is
+# exactly the drift this change exists to end.
+# `.disable_codex_budget` is now a no-op; keep it only if a rollback needs it.
+- name: Remove the retired Codex weekly budget cap (deleted config)
+  file:
+    path: "{{ bot_dir }}/codex_budget.json"
+    state: absent
+  notify: router-reload
+
+
+# Phase H: routstr readiness gate — version-controlled so the false-regression
+# fix (PASS->UNVERIFIED is not a regression; gate1 FAIL requires a scored verdict)
+# can't drift live-only.
+- name: Install routstr readiness gate (manager + fleet scripts dirs)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/routstr-readiness-check.sh"
+    dest: "{{ item }}/routstr-readiness-check.sh"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/profiles/manager/scripts"
+    - "{{ hermes_home }}/scripts"
+  failed_when: false
+
+# Phase K (2026-09-17): capacity-aware admission + cheapest cross-family reviewer.
+# Phase R: renamed zai-quota-gate -> dispatch-gate (+ a deprecated shim keeps
+# legacy callers working).
+- name: Install capacity-aware dispatch gate + legacy shim (manager + fleet scripts)
+  copy:
+    src: "{{ repo_dir }}/scripts/engine/{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "0755"
+  loop:
+    - { src: "dispatch-gate.sh", dest: "{{ hermes_home }}/profiles/manager/scripts/dispatch-gate.sh" }
+    - { src: "dispatch-gate.sh", dest: "{{ hermes_home }}/scripts/dispatch-gate.sh" }
+    - { src: "zai-quota-gate.sh", dest: "{{ hermes_home }}/profiles/manager/scripts/zai-quota-gate.sh" }
+    - { src: "zai-quota-gate.sh", dest: "{{ hermes_home }}/scripts/zai-quota-gate.sh" }
+  failed_when: false
+
+- name: Install reviewer selector (fleet + manager scripts)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/reviewer_assign.py"
+    dest: "{{ item }}/reviewer_assign.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Install review family priority config (canonical)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/review_family_priority.json"
+    dest: "{{ bot_dir }}/review_family_priority.json"
+    mode: "0644"
+    backup: yes
+  failed_when: false
+
+- name: Install Codex drain-fallback config (canonical)
+  # Bounded Codex fallback for spatial/review requests (pr/codex-drain-fallback).
+  # Read at request time by _proxy; a config change takes effect without restart.
+  copy:
+    src: "{{ repo_dir }}/state/fleet/drain_fallback.json"
+    dest: "{{ bot_dir }}/drain_fallback.json"
+    mode: "0644"
+    backup: yes
+  failed_when: false
+
+- name: Install zai-proxy unit (live-routing enable + LKG snapshot on start)
+  copy:
+    src: "{{ repo_dir }}/systemd/zai-proxy.service"
+    dest: "{{ home_dir }}/.config/systemd/user/zai-proxy.service"
+    mode: "0644"
+  register: px_unit
+
+# ADR-020 / deadlock-2026-10-08: install the materializer, the refresh timer, and
+# the decoupled reload units. The timer and the proxy-restarting ExecStartPost
+# were live-only before this; the ExecStartPost deadlocked against zai-proxy's
+# After=openbao-env.service ordering. The reload is now a PathChanged watcher
+# (openbao-providers-reload.path) + a oneshot; deploying here overwrites the
+# hand edit.
+- name: Install OpenBao materializer, refresh timer and reload units
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ proxy_user_systemd_dir }}/{{ item }}"
+    mode: "0644"
+    backup: yes
+  loop: "{{ router_openbao_env_units }}"
+  loop_control: { label: "{{ item }}" }
+  register: openbao_env_units_result
+  notify: router-reload
+
+# Strict (no failed_when: false): deploying the timer/path IS the fix — a silent
+# failure would let the deadlock-capable hand-edited unit stay live (2026-10-08
+# cold-review finding).
+- name: Reload user systemd for the OpenBao env units
+  command: systemctl --user daemon-reload
+  when: openbao_env_units_result.changed
+  changed_when: false
+
+- name: Enable the OpenBao refresh timer and reload path
+  # enable --now is idempotent; no changed_when tracking (the timer's own
+  # activity is not a config converge signal and must not restart the proxy).
+  command: "systemctl --user enable --now {{ item }}"
+  loop: "{{ router_openbao_env_enable }}"
+  loop_control: { label: "{{ item }}" }
+  changed_when: false
+
+# D-141: the proxy's env gates (pricing phases, resilience, spend cap) are NOT
+# in the unit file — systemd folds them in from zai-proxy.service.d/*.conf.
+# They used to be live-only hand edits (`cat > .../spend-cap.conf` in
+# scripts/engine/lower-spend-cap.sh), so a rebuilt node silently lost the whole
+# routing/pricing configuration. Canonical copies live in
+# systemd/zai-proxy.service.d/ in this repo and are deployed from here.
+- name: Ensure zai-proxy drop-in dir
+  ansible.builtin.file:
+    path: "{{ proxy_user_systemd_dir }}/zai-proxy.service.d"
+    state: directory
+    mode: "0755"
+
+- name: Deploy zai-proxy env-gate drop-ins (pricing phases, resilience, spend cap)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/zai-proxy.service.d/{{ item }}"
+    dest: "{{ proxy_user_systemd_dir }}/zai-proxy.service.d/{{ item }}"
+    mode: "0644"
+    backup: yes
+  loop: "{{ router_proxy_dropins }}"
+  loop_control: { label: "{{ item }}" }
+  notify: router-reload
+
+- name: Reload user systemd
+  command: systemctl --user daemon-reload
+  when: px_unit.changed
+  changed_when: false
+  failed_when: false
+
+- name: Register LKG snapshot cron (*/15, idempotent)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name lkg-snapshot
+    --script lkg-snapshot.sh --schedule '*/15 * * * *' --deliver local
+    --jitter 5 --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: lkg
+  changed_when: "'created' in lkg.stdout or 'removed' in lkg.stdout"
+  failed_when: false
+
+- name: Detect active proxy (verification only where it runs)
+  command: systemctl --user is-active zai-proxy.service
+  register: px
+  changed_when: false
+  failed_when: false
+
+# D-142: this smoke performs a FULL router dispatch, so its duration is the
+# router's, not curl's. With every subscription dry, the dispatch walks
+# unavailable lanes with unbounded 429 backoff (up to 30s each), which blew the
+# old 45s cap and returned HTTP 000 — failing the ENTIRE deploy for a reason
+# unrelated to the change being verified (observed 2026-09-27: ok=27 changed=0,
+# then this assert failed and rc=2). Two attempts at 150s, and report WHICH lane
+# and model served it so a genuine failure is diagnosable instead of a bare 000.
+- name: Smoke the V4.1 route (active nodes only)
+  shell: |
+    for attempt in 1 2; do
+      code=$(curl -s -o /tmp/router_smoke_body -D /tmp/router_smoke_hdr -w '%{http_code}' -m 150 \
+        http://127.0.0.1:9099/v1/chat/completions \
+        -H 'Content-Type: application/json' \
+        -d '{"model":"deepseek-flash","messages":[{"role":"user","content":"ok"}],"max_tokens":2}')
+      if [ "$code" = "200" ]; then break; fi
+      sleep 5
+    done
+    lane=$(grep -i '^x-\(failover-\)\?provider:' /tmp/router_smoke_hdr 2>/dev/null | tail -1 | tr -d '\r' | awk '{print $2}')
+    served=$(grep -o '"model":"[^"]*"' /tmp/router_smoke_body 2>/dev/null | head -1 | cut -d'"' -f4)
+    rm -f /tmp/router_smoke_body /tmp/router_smoke_hdr
+    echo "${code} lane=${lane:-none} served_as=${served:-none}"
+  register: smoke
+  when: px.stdout == "active"
+  changed_when: false
+  failed_when: false
+
+- name: Assert router smoke passes (active nodes only)
+  assert:
+    that: smoke.stdout.split()[0] == "200"
+    fail_msg: >-
+      router smoke for deepseek-flash failed after 2 attempts of up to 150s each:
+      {{ smoke.stdout }} — if the proxy is healthy and this reads 000, the dispatch
+      exceeded the timeout (with all subscriptions dry the router walks lanes with
+      unbounded 429 backoff), which is a capacity condition, not a code fault
+  # The deepseek-flash smoke is a manager-lane check; a worker node often has
+  # dry deepseek lanes but serves worker tiers (glm-*), so hard-failing there is
+  # a false negative (observed on node-f). Only the provisioner (manager) node
+  # hard-asserts; worker nodes run the config tasks above and move on.
+  when: px.stdout == "active" and (fleet_group_provisioner | default(false) | bool)
+
+# D-141 deploy-time guarantee. The env gates are module-level constants in
+# live_router.py, i.e. read at IMPORT time — a daemon-reload alone applies
+# nothing. So: flush the pending router-reload handlers (daemon-reload +
+# restart) NOW, then prove every expected gate is present in the RUNNING
+# process env. Without the flush the check would certify the old process and a
+# fresh node's first converge would both restart late and verify stale state.
+- name: Flush pending router-reload handlers before the gate check
+  ansible.builtin.meta: flush_handlers
+
+- name: Detect active proxy (post-restart)
+  command: systemctl --user is-active zai-proxy.service
+  register: px_env_active
+  changed_when: false
+  failed_when: false
+
+- name: Read the running proxy's process environment (active nodes only)
+  ansible.builtin.shell: |
+    pid=$(systemctl --user show zai-proxy.service -p MainPID --value)
+    if [ -z "$pid" ] || [ "$pid" = "0" ]; then
+      echo "NO-PID"
+      exit 0
+    fi
+    tr '\0' '\n' < "/proc/$pid/environ"
+  register: px_env
+  changed_when: false
+  failed_when: false
+  when: px_env_active.stdout == "active"
+
+# Fail closed: a drop-in on disk that never reached the process means the
+# pricing/resilience/spend-cap config is silently inactive. Check the process,
+# not `systemctl show -p Environment` (the latter reports the merge, not what
+# the running code imported).
+- name: Assert every expected gate is live in the running proxy
+  assert:
+    that:
+      - "item in px_env.stdout_lines"
+    fail_msg: >-
+      gate '{{ item }}' is missing from the RUNNING zai-proxy process env —
+      drop-in deployed but not applied. Check:
+      systemctl --user show zai-proxy.service -p Environment
+  loop: "{{ router_proxy_expected_env }}"
+  loop_control: { label: "{{ item }}" }
+  when:
+    - px_env_active.stdout == "active"
+    - px_env.rc is defined and px_env.rc == 0
+    # A worker node's proxy may not yet carry the pricing/resilience gates;
+    # hard-failing there aborts the whole converge (and every role after 29) on
+    # an otherwise-usable node. Only the provisioner (manager) hard-asserts.
+    - fleet_group_provisioner | default(false) | bool
+
+# Sustained-all-exhausted watchdog: restart the proxy if it is ALIVE but the
+# canonical model keeps failing (in-memory latch livelock; D-140+ mitigates,
+# this is defense-in-depth). The job is registered in `{{ cron_hermes_home }}`,
+# so the copy the scheduler executes must live in that home's scripts dir
+# (t_d2138f4f: it was only in the manager profile dir, so every */5 tick failed
+# with "Script not found"); the manager mirror copy stays for the profile.
+- name: Ensure proxy-watchdog script dirs exist
+  file: { path: "{{ item }}", state: directory, mode: "0755" }
+  loop:
+    - "{{ cron_hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+
+- name: Install proxy watchdog (cron home + manager mirror)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/proxy_watchdog.sh"
+    dest: "{{ item }}/proxy-watchdog.sh"
+    mode: "0755"
+  loop:
+    - "{{ cron_hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+
+- name: Install router-reload guard (cron home + manager mirror)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/router_reload.sh"
+    dest: "{{ item }}/router_reload.sh"
+    mode: "0755"
+  loop:
+    - "{{ cron_hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+
+- name: Register proxy-watchdog cron (*/5, idempotent)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name proxy-watchdog
+    --script proxy-watchdog.sh --schedule '*/5 * * * *' --deliver local
+    --jitter 2 --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: pw
+  changed_when: "'created' in (pw.stdout | default('')) or 'removed' in (pw.stdout | default(''))"
+  failed_when: >-
+    (pw.rc | default(1)) != 0
+    or 'WARN script' in (pw.stderr | default('', true))
+
+# ADR-005/D-134: auto-converge the live router from origin/master. Runs on the
+# controller node only (it must reach every fleet node); idempotent, so a
+# converged fleet causes no change and no proxy restart.
+# t_c33719b8 (finding 11): the second copy target used to be
+# `{{ hermes_home }}/scripts` — a dir this role never creates, so on a host
+# where the homes diverge the copy relied on some other role having made it,
+# and its old failed_when:false swallowed the miss. Both targets are now the
+# dirs `Ensure proxy-watchdog script dirs exist` guarantees, and a failed
+# copy fails the converge.
+- name: Install run-converge.sh (cron home + manager mirror)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/run-converge.sh"
+    dest: "{{ item }}/run-converge.sh"
+    mode: "0755"
+  loop:
+    - "{{ cron_hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+
+- name: Register hermes-converge cron (controller only, every 6h)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name hermes-converge
+    --script run-converge.sh --schedule '23 */6 * * *' --deliver local
+    --jitter 5 --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: hc
+  changed_when: "'created' in hc.stdout or 'removed' in hc.stdout"
+  failed_when: false
+  when: fleet_converge | default(false) | bool
+
+# 2026-10-25 (hy4/deepseek split): OpenRouter is the sole carrier for
+# tencent/hy4-preview and the cross-family fallback. Its credit balance must be
+# collected every 5 min so quota_state['openrouter'] (and the +inf pressure
+# gate) sees live credits. The hand-written crontab entry was frozen on
+# 2026-10-19, leaving a 6-day-old snapshot while the router kept routing.
+- name: User crontab — OpenRouter credit-balance collector (every 5 min)
+  cron:
+    name: "openrouter-balance-collector"
+    minute: "*/5"
+    job: >-
+      /bin/bash {{ home_dir }}/merchant-routing-engine/scripts/openrouter_balance_cron.sh
+      >> {{ home_dir }}/merchant-routing-engine/logs/openrouter_balance_collector.log 2>&1
+    state: present
+  when: inventory_hostname == "node-a"
+  failed_when: false
+
+# The hourly viz chain was hand-written before this change (comment-labelled
+# crontab lines, no deploy owner). Adopt it into IaC: remove the legacy lines
+# once, then let the named cron entries own them.
+- name: Remove legacy hand-written viz cron lines
+  ansible.builtin.shell: |
+    set -eu
+    tmp="$(mktemp)"
+    crontab -l 2>/dev/null | grep -v -E '# (hourly-price-viz|hourly-kanban-viz|daily-viz-digest)$' > "$tmp" || true
+    crontab "$tmp"
+    rm -f "$tmp"
+  changed_when: false
+  failed_when: false
+
+- name: Ensure hourly price-viz cron
+  ansible.builtin.cron:
+    name: "hourly-price-viz"
+    minute: "39"
+    job: "{{ hermes_home }}/scripts/bulk-serial.sh /bin/bash {{ bot_dir }}/render_price_viz.sh >> {{ home_dir }}/.hermes/viz/render.log 2>&1"
+
+- name: Ensure hourly kanban-viz cron
+  ansible.builtin.cron:
+    name: "hourly-kanban-viz"
+    minute: "5"
+    job: "{{ hermes_home }}/scripts/bulk-serial.sh /bin/sh -c '{{ hermes_venv_dir }}/bin/python3 {{ bot_dir }}/kanban_viz.py >> {{ home_dir }}/.hermes/viz/kanban-render.log 2>&1'"
+
+- name: Ensure daily viz digest cron
+  ansible.builtin.cron:
+    name: "daily-viz-digest"
+    minute: "45"
+    hour: "3"
+    job: "/bin/bash {{ bot_dir }}/scripts/send-viz-signal.sh --digest >> {{ home_dir }}/.hermes/viz/send.log 2>&1"
+
+# 2026-12-16: periodic drift + live smoke guard with operator alerting.
+- name: Install Fleet auto guard systemd units
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - fleet-auto-guard.service
+    - fleet-auto-guard.timer
+  register: fleet_auto_guard_units
+
+- name: Reload user systemd (Fleet auto guard)
+  ansible.builtin.systemd: { daemon_reload: true, scope: user }
+  when: fleet_auto_guard_units.changed | default(false) and not ansible_check_mode
+
+- name: Enable + start Fleet auto guard timer
+  ansible.builtin.systemd:
+    name: fleet-auto-guard.timer
+    enabled: true
+    state: started
+    scope: user
+  when: not ansible_check_mode
+
+- name: Verify deployed Fleet auto files match repo (drift guard)
+  command: >-
+    python3 {{ repo_dir }}/scripts/fleet/router_auto_guard.py
+    --repo-dir {{ repo_dir }} --bot-dir {{ bot_dir }}
+  register: router_auto_guard
+  changed_when: false
+  failed_when: router_auto_guard.rc != 0
+
+
+# Operator-declared permanent lane retirements. The proxy checks these flags on
+# every request, so no proxy restart is necessary to enforce the decision.
+- name: Materialize retired router lane flags
+  ansible.builtin.copy:
+    content: ""
+    dest: "{{ bot_dir }}/.key_disabled_{{ item.key }}"
+    mode: "0600"
+  loop: "{{ router_retired_lanes | dict2items }}"
+
+- name: Materialize retired router lane metadata
+  ansible.builtin.copy:
+    content: >-
+      {{ {'placed_by': (item.value.placed_by | default('operator')), 'reason':
+      (item.value.reason | default('operator-retired')), 'expiry':
+      (item.value.expiry | default(none))} | to_json }}
+    dest: "{{ bot_dir }}/.key_disabled_{{ item.key }}.meta"
+    mode: "0600"
+  loop: "{{ router_retired_lanes | dict2items }}"
+
+- name: Router status
+  debug:
+    msg: "router deployed; config: {{ rc.stdout_lines | default([]) }}; smoke={{ smoke.stdout | default('n/a') }}"

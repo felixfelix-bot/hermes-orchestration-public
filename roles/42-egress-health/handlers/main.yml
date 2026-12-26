@@ -1,0 +1,12 @@
+---
+- name: Reload user systemd
+  command: systemctl --user daemon-reload
+  listen: egress-health-reload
+  changed_when: false
+  failed_when: false
+
+- name: Restart egress health timer
+  command: systemctl --user restart egress-health.timer
+  listen: egress-health-reload
+  changed_when: false
+  failed_when: false

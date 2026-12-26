@@ -1,0 +1,6 @@
+---
+# Opt-in: set hermes_worktrees_data_dir on a host to keep ~/worktrees on a
+# separate filesystem (bind-mounted at the canonical path). Empty = disabled.
+hermes_worktrees_data_dir: ""
+# One-time seed of the data dir from the legacy ~/worktrees before cutover.
+hermes_worktrees_migrate: false

@@ -1,0 +1,187 @@
+---
+# 16-router-mesh tasks (idempotent). Additive: never stops the local router.
+# Whole role gated on router_mesh_enabled (see defaults) to avoid colliding with
+# role 17-root-active's share units on nodes that use the election.
+#
+# SECURITY (audit 2026-12-04 C2): this role used to render a socat relay and an
+# UNscoped `tcp dport 9099 accept`. Both are gone. The transport is now
+# scripts/fleet/router_mesh_relay.py — the same program role 17 installs, so
+# there is exactly ONE implementation of the mesh seam and no way to enable a
+# variant that skips the token. The ingress rule is source-scoped like role 17's.
+
+- name: Share the flat router over the FIPS mesh
+  when: router_mesh_enabled | bool
+  block:
+    - name: Install the mesh relay
+      ansible.builtin.copy:
+        src: "{{ repo_dir }}/scripts/fleet/router_mesh_relay.py"
+        dest: "{{ scripts_dir }}/router_mesh_relay.py"
+        mode: "0755"
+
+    - name: Ensure user systemd dir
+      ansible.builtin.file: { path: "{{ home_dir }}/.config/systemd/user", state: directory, mode: "0755" }
+
+    - name: Ensure the router token path exists
+      ansible.builtin.file:
+        path: "{{ router_mesh_token_file | dirname }}"
+        state: directory
+        mode: "0755"
+
+    - name: Install the operator-pinned router token (when provided)
+      ansible.builtin.copy:
+        content: "{{ router_mesh_token }}\n"
+        dest: "{{ router_mesh_token_file }}"
+        mode: "0600"
+      no_log: true
+      when: router_mesh_token | length > 0
+
+    - name: Mint the router token on the first converge (never overwrites)
+      # Leader only. Minting on every node yields a different secret per node and
+      # 401s the whole mesh while the converge still reports green.
+      ansible.builtin.shell: >-
+        umask 077;
+        if [ ! -s {{ router_mesh_token_file }} ]; then
+          openssl rand -hex -out {{ router_mesh_token_file }} 32;
+        fi;
+        chmod 600 {{ router_mesh_token_file }}
+      args:
+        creates: "{{ router_mesh_token_file }}"
+      no_log: true
+      when:
+        - router_mesh_token | length == 0
+        - router_mesh_role == 'leader'
+        - not ansible_check_mode
+
+    - name: Take the leader's router token for a follower (never overwrites)
+      # Role 17-root-active is normally the provisioning authority for this file.
+      # This path exists for a node that runs role 16 instead; the controller
+      # reads the leader's copy and distributes it, so both transports share ONE
+      # credential rather than inventing a second one.
+      ansible.builtin.slurp:
+        src: "{{ router_mesh_leader_token_file }}"
+      delegate_to: "{{ router_mesh_leader_host }}"
+      register: router_mesh_token_blob
+      no_log: true
+      failed_when: false
+      when:
+        - router_mesh_token | length == 0
+        - router_mesh_role == 'follower'
+        - not ansible_check_mode
+
+    - name: Write the leader's router token on a follower (never overwrites)
+      ansible.builtin.copy:
+        content: "{{ router_mesh_token_blob.content | b64decode }}"
+        dest: "{{ router_mesh_token_file }}"
+        mode: "0600"
+        force: false
+      no_log: true
+      when:
+        - router_mesh_token | length == 0
+        - router_mesh_role == 'follower'
+        - router_mesh_token_blob is defined
+        - (router_mesh_token_blob.content | default('')) | length > 0
+        - not ansible_check_mode
+
+    - name: Resolve the FIPS address (leader)
+      ansible.builtin.shell: "ip -6 -o addr show dev fips0 scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1"
+      register: router_mesh_fips_addr
+      changed_when: false
+      when: router_mesh_role == 'leader'
+
+    - name: Share the local router on the FIPS address (leader)
+      ansible.builtin.copy:
+        dest: "{{ home_dir }}/.config/systemd/user/router-share-forward.service"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Share the flat router over the FIPS mesh (token-authed)
+          After=network-online.target
+          [Service]
+          Type=simple
+          ExecStart=/usr/bin/python3 {{ scripts_dir }}/router_mesh_relay.py --mode serve --listen {{ router_mesh_fips_addr.stdout | trim }} --port {{ router_mesh_port }} --upstream 127.0.0.1 --upstream-port {{ router_mesh_port }}
+          Restart=always
+          RestartSec=2
+          [Install]
+          WantedBy=default.target
+      register: router_mesh_share_unit
+      when: router_mesh_role == 'leader' and (router_mesh_fips_addr.stdout | trim) | length > 0
+
+    - name: Derive the mesh ingress allowlist from the roster
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_python_interpreter | default('/usr/bin/python3') }}"
+          - "{{ scripts_dir }}/hermes_node_id.py"
+          - "--cidrs"
+          - "{{ (router_mesh_roster | map(attribute='fips_npub') | list) | join(',') }}"
+      register: router_mesh_cidrs
+      changed_when: false
+      when: router_mesh_role == 'leader'
+
+    - name: Allow the router port inbound on fips0 (leader, source-scoped)
+      # Unscoped before the audit: the whole mesh could reach the LLM router.
+      # An empty roster refuses rather than degrading to mesh-wide.
+      ansible.builtin.copy:
+        dest: /etc/fips/fips.d/40-router.nft
+        mode: "0644"
+        content: |
+          # Managed by Ansible — role 16-router-mesh. Source-scoped on purpose.
+          {% for cidr in (router_mesh_cidrs.stdout_lines | default([])) %}
+          ip6 saddr {{ cidr }} tcp dport {{ router_mesh_port }} ct state new accept
+          {% endfor %}
+      become: true
+      when: router_mesh_role == 'leader'
+      notify: reload fips firewall
+
+    - name: Refuse to write an unscoped mesh rule set (fail closed)
+      ansible.builtin.assert:
+        that: (router_mesh_cidrs.stdout_lines | default([]) | length) > 0
+        fail_msg: >-
+          40-router.nft would be empty: no mesh peers were resolved from
+          {{ router_mesh_nodes_file }}. Refusing to write an uncovered rule set.
+      when: router_mesh_role == 'leader'
+
+    - name: Forward local 9099 to the leader over the mesh (follower)
+      ansible.builtin.copy:
+        dest: "{{ home_dir }}/.config/systemd/user/router-forward.service"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Local flat-router forward to the FIPS leader (token-authed)
+          After=network-online.target
+          [Service]
+          Type=simple
+          # ROUTER_LEADER/ROUTER_PORT are rewritten by root_watch.py on failover.
+          EnvironmentFile=-%h/.config/router-forward.env
+          # %%s is escaped: bare %s is a systemd specifier for the user shell.
+          ExecStart=/bin/sh -c 'exec /usr/bin/python3 {{ scripts_dir }}/router_mesh_relay.py --mode inject --listen 127.0.0.1 --port ${ROUTER_PORT:-{{ router_mesh_port }}} --upstream $(printf "%%s" "${ROUTER_LEADER:-[{{ router_mesh_leader }}]}" | tr -d "[]") --upstream-port ${ROUTER_PORT:-{{ router_mesh_port }}}'
+          Restart=always
+          RestartSec=2
+          [Install]
+          WantedBy=default.target
+        # The listener is loopback ONLY: a token-injecting listener on a
+        # routable address would be a confused deputy (the old socat bound *).
+      register: router_mesh_forward_unit
+      when: router_mesh_role == 'follower'
+
+    - name: Point the model base_url at the local router endpoint
+      ansible.builtin.lineinfile:
+        path: "{{ hermes_home }}/config.yaml"
+        regexp: '^\s{2}base_url:\s*.*$'
+        line: "  base_url: {{ router_mesh_model_base_url }}"
+        insertafter: '^model:'
+      failed_when: false
+
+    - name: Reload user systemd
+      ansible.builtin.systemd: { daemon_reload: true, scope: user }
+
+    - name: Enable the router-mesh unit
+      # `state: started` alone would leave the OLD socat process serving the port
+      # after the unit file was replaced (start on an active unit is a no-op), so
+      # a converge would report success while the unauthenticated relay kept
+      # running. Restart on a content change, then ensure it is up.
+      ansible.builtin.systemd:
+        name: "{{ 'router-share-forward.service' if router_mesh_role == 'leader' else 'router-forward.service' }}"
+        enabled: true
+        state: "{{ 'restarted' if ((router_mesh_share_unit.changed | default(false)) or (router_mesh_forward_unit.changed | default(false))) else 'started' }}"
+        scope: user
+      failed_when: false

@@ -1,0 +1,7 @@
+[Unit]
+Description=Disk meter sample ({{ disk_meter_interval }})
+
+[Service]
+Type=oneshot
+Environment=HERMES_HOME={{ hermes_home }}
+ExecStart={{ disk_meter_python }} {{ scripts_dir }}/disk_meter.py --once --path {{ disk_meter_path }}

@@ -1,0 +1,55 @@
+---
+# 92-ephemeral-buildbox — pinned, reproducible Node + Bun toolchain for an
+# EPHEMERAL off-box build host (inr2.cashu.exchange).
+#
+# Same contract as roles/79-build-runner (the persistent runners), deliberately
+# duplicated rather than shared so the tested role 79 is untouched: the pinned
+# versions, checksums, layout, serialized lock and read-back verification are
+# identical, and scripts/fleet/build-offload.sh dispatches to both.
+#
+# Difference from 79: this host is TORN DOWN AND REBUILT, so it holds no durable
+# fleet identity (no NetBird/OpenBao/nostr/kanban) and this role does nothing
+# fleet-role-shaped — no service restarts, no secrets, no membership in
+# [hermes]/[fleet]. It is a capability-scoped big box, reached controller→box.
+# See docs/PLAN-ephemeral-buildbox.md + docs/RUNBOOK-ephemeral-vps.md.
+
+# ── pinned toolchain (keep in lockstep with 79-build-runner) ────────────────
+build_runner_node_version: "22.23.3"
+build_runner_bun_version: "1.4.2"
+
+# Keyed by `ansible_facts['architecture']` (= uname -m on Debian/Ubuntu).
+build_runner_node_arch:
+  x86_64: x64
+  aarch64: arm64
+build_runner_bun_arch:
+  x86_64: x64
+  aarch64: aarch64
+
+# sha256 of the upstream release assets (same pins as role 79).
+build_runner_node_sha256:
+  x86_64: df450af89261115ef9f9e3830c3eeb2cc9213b63c720b1af623cb5dcbe2e02de
+  aarch64: a44aeb94849a299b22df10b9e622ec2f605c2183501bc40590705131de7c740f
+build_runner_bun_sha256:
+  x86_64: 36368faef7527875d5ffa52e53cd48021741f2a83eb6208a8dd64068d422a913
+  aarch64: 54328bbc2d9c8e0c9f892c544d66c57a83b84139e34909e5ee81758f1ac8fda7
+
+build_runner_os: linux
+
+# ── layout (identical to 79 so build-offload.sh needs no per-host branches) ──
+build_runner_prefix: /usr/local
+build_runner_lib: /usr/local/lib
+build_runner_root: /srv/hermes-build
+
+build_runner_node_root: "{{ build_runner_lib }}/nodejs-{{ build_runner_node_version }}"
+build_runner_bun_root: "{{ build_runner_lib }}/bun-{{ build_runner_bun_version }}"
+
+build_runner_lock_wait: 1800
+build_runner_nice: 15
+
+# Abandoned /srv/hermes-build/<label> stages older than this are reaped (a killed
+# controller on an ephemeral box is likely: the box itself may vanish).
+build_runner_reap_age_minutes: 720
+
+# ── ephemeral-specific ──────────────────────────────────────────────────────
+# The runner user owns the build root (flock is taken by the invoking user).
+build_runner_user: "{{ ansible_user | default('ubuntu') }}"

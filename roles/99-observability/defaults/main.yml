@@ -1,0 +1,101 @@
+---
+# 99-observability — the fleet's metrics pipeline (Prometheus + Grafana), and
+# node_exporter on every node.
+#
+# WHY THIS ROLE EXISTS (2026-11-30)
+#
+# Before this role the fleet had NO time-series layer. Observability was ~120
+# cron monitors writing text lines, plus three static "nsite" dashboards
+# published as HTML to nostr relays every 15 minutes. Those are POINT-IN-TIME:
+# they show the current value and retain nothing.
+#
+# That is exactly why the 2026-11-13 quota bug was invisible for weeks.
+# `ollama_quota_tracker.get_quota_status()` read weekly 60.37% / monthly 142.67%
+# while `zai_proxy._get_ollama_quota_status()` read weekly 0.00% / monthly 0.00%
+# from the same function and the same DB. Two readings, both live, disagreeing —
+# and nothing recorded either one long enough for the divergence to be seen. It
+# was found by a human comparing two terminals, not by a monitor.
+#
+# A divergence like that is a ONE-LINE PromQL alert once both readings are
+# scraped. That is the whole point of this role: make the fleet's own numbers
+# retainable so its failures become graphable and alertable instead of
+# anecdotal.
+
+# ── Where the stack lives ────────────────────────────────────────────────────
+# node-b holds the store, not node-f. Two reasons:
+#   * capacity — 164G free / 8.3G avail vs node-f's 93G / 4.4G, and node-f is
+#     already the busiest control node;
+#   * SURVIVAL — the HA design (docs/plans/hermes-control-plane-ha-2026-10-28.md)
+#     puts the control plane on a VM that fails over between hosts. node-b is
+#     explicitly EXCLUDED from placement, so a metrics store there outlives a
+#     control-plane failover. A store on the control plane would lose the
+#     history of the outage it was supposed to explain.
+observability_server: "{{ observability_server_default | default('node-b') }}"
+
+# Every node runs node_exporter (it is 10MB, needs no root beyond its own unit,
+# and a missing exporter is a blind spot precisely when you need it). The
+# server-side stack is gated to `observability_server` by the per-node check.
+observability_node_exporter_enabled: true
+
+observability_version: "1.0.0"
+
+# ── Ports ────────────────────────────────────────────────────────────────────
+# Chosen to avoid the fleet's taken ports: 9099 (zai-proxy), 9110 (coordinator),
+# 8008/8009 (routstrd/tunnel), 3000/3001/3002 (dashboards + tollgate gateway),
+# 6167 (conduit), 9000-9102 (hermes web UIs), 22022 (ephemeral runner).
+observability_node_exporter_port: 9100
+# Used when the default port is already bound (node-b runs resource-monitor on
+# :9100). The role detects the collision and switches rather than restart-looping.
+observability_node_exporter_alt_port: 9101
+# Bind address for node_exporter. Loopback by default: the metrics host scrapes
+# it through a per-node SSH tunnel (role 88), so the port never needs to be open
+# on the network. Override per host only with a reason.
+observability_node_exporter_bind: "{{ observability_node_exporter_bind_default | default('127.0.0.1') }}"
+observability_prometheus_port: 9090
+observability_grafana_port: 3005
+# The sidecar that translates the router's JSON into Prometheus text. It runs on
+# the metrics server (it reaches the proxy over the mesh) and is scraped by
+# Prometheus on localhost.
+observability_exporter_port: 9101
+
+# ── Retention ────────────────────────────────────────────────────────────────
+# 30d at the fleet's cardinality is a few hundred MB. The quota-divergence bug
+# ran for weeks, so a retention shorter than ~30d would forget the incidents it
+# exists to catch.
+observability_retention: "30d"
+
+# ── Scrape targets ───────────────────────────────────────────────────────────
+# The fleet nodes that should be scraped, as "host:port" pairs. Kept explicit
+# rather than derived from inventory so a new node is a deliberate edit and the
+# file stays greppable.
+observability_scrape_targets: >-
+  {{ observability_scrape_targets_default | default([]) }}
+
+# ── Alert delivery ───────────────────────────────────────────────────────────
+# A monitor with no reader is how "Pricing health monitor" died 15 times
+# unnoticed (see role 52's defaults). Alerts deliver to the OPERATOR's Signal
+# group, never to `local`.
+observability_alert_deliver: "{{ monitor_operator_deliver_fleet | default('origin') }}"
+
+# ── Binary provenance ────────────────────────────────────────────────────────
+# Pinned versions + sha256 of the release tarballs, verified against the
+# projects' own published checksum files on 2026-11-30. Fetching a floating
+# "latest" makes a converge non-reproducible and lets an upstream change alter
+# behaviour with no diff in this repo.
+#
+# NOTE: grafana publishes no sha256sums file, so its hash was computed from the
+# downloaded artefact and is pinned here as the expected value — the role
+# verifies downloads against THESE hashes, which is what makes the pin useful.
+observability_binaries:
+  node_exporter:
+    version: "1.8.2"
+    url: "https://github.com/prometheus/node_exporter/releases/download/v1.8.2/node_exporter-1.8.2.linux-amd64.tar.gz"
+    sha256: "6809dd0b3ec45fd6e992c19071d6b5253aed3ead7bf0686885a51d85c6643c66"
+  prometheus:
+    version: "2.54.1"
+    url: "https://github.com/prometheus/prometheus/releases/download/v2.54.1/prometheus-2.54.1.linux-amd64.tar.gz"
+    sha256: "31715ef65e8a898d0f97c8c08c03b6b9afe485ac84e1698bcfec90fc6e62924f"
+  grafana:
+    version: "11.2.0"
+    url: "https://dl.grafana.com/oss/release/grafana-11.2.0.linux-amd64.tar.gz"
+    sha256: "a7e717b78c11e37b147994fc04655da5f434280e1f01ceb84e8f38ca7fdef050"

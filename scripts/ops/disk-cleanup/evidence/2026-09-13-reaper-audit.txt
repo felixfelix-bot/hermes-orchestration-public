@@ -1,0 +1,46 @@
+== reaper plan audit  2026-09-13T05:28:26+05:30 ==
+plan: /home/fleet/reaper-real-dry.plan
+kanban root: /home/fleet/.hermes/kanban
+--- /home/fleet/worktrees/meshcore-2739/.pio (1986M, orphan)
+    du 1986	/home/fleet/worktrees/meshcore-2739/.pio
+    dir_mtime 2026-09-04 15:59:24.248313021 +0530
+    card_reference NONE (orphan: no card claims this path or an ancestor)
+    open_fds 0
+    live_procs 0
+--- /home/fleet/reviews/market-pr1235/market/node_modules (1037M, orphan)
+    du 1037	/home/fleet/reviews/market-pr1235/market/node_modules
+    dir_mtime 2026-08-19 15:56:30.198782095 +0530
+    card_reference NONE (orphan: no card claims this path or an ancestor)
+    open_fds 0
+    live_procs 0
+--- /home/fleet/reviews/pr1144/repo/node_modules (1037M, orphan)
+    du 1037	/home/fleet/reviews/pr1144/repo/node_modules
+    dir_mtime 2026-08-18 21:21:12.476304974 +0530
+    card_reference NONE (orphan: no card claims this path or an ancestor)
+    open_fds 0
+    live_procs 0
+--- /home/fleet/worktrees/pr1254/node_modules (977M, orphan)
+    du 977	/home/fleet/worktrees/pr1254/node_modules
+    dir_mtime 2026-08-30 23:43:14.590739811 +0530
+    card_reference NONE (orphan: no card claims this path or an ancestor)
+    open_fds 0
+    live_procs 0
+--- /home/fleet/worktrees/pr1257-review-fix/node_modules (977M, orphan)
+    du 977	/home/fleet/worktrees/pr1257-review-fix/node_modules
+    dir_mtime 2026-09-01 20:26:13.508822035 +0530
+    card_reference NONE (orphan: no card claims this path or an ancestor)
+    open_fds 0
+    live_procs 0
+--- /home/fleet/.hermes/.worktrees/t_fde472a5/target (350M, terminal:done)
+    du 350	/home/fleet/.hermes/.worktrees/t_fde472a5/target
+    dir_mtime 2026-07-08 07:24:21.195687002 +0530
+    card(microfips) t_fde472a5 done worktree :: /home/fleet/.hermes/.worktrees/t_fde472a5
+    open_fds 0
+    live_procs 0
+--- /home/fleet/worktrees/tunnelsats-t1/node_modules (130M, orphan)
+    du 130	/home/fleet/worktrees/tunnelsats-t1/node_modules
+    dir_mtime 2026-09-04 15:12:47.412382915 +0530
+    card_reference NONE (orphan: no card claims this path or an ancestor)
+    open_fds 0
+    live_procs 0
+== audit end 2026-09-13T05:28:52+05:30 ==

@@ -1,0 +1,26 @@
+---
+# 51-routstrd-lane handlers. Same shape as role 29's `router-reload`: reload is
+# always safe, the restart is conditional on the unit actually running (no-op on
+# a node that does not host the lane).
+#
+# Both are gated on routstrd_lane_manage_service: the sandbox idempotency test
+# (tests/run_routstrd_lane_idempotency.sh) renders the unit under a throwaway
+# HOME but talks to the SAME real user systemd manager — an ungated restart
+# handler would bounce the production lane.
+- name: Reload user systemd (routstrd lane)
+  command: systemctl --user daemon-reload
+  listen: routstrd-lane-reload
+  when: routstrd_lane_manage_service | bool
+  changed_when: false
+  failed_when: false
+
+# Restart only where the lane runs. On a first converge the unit is not active
+# yet, so the enable/start task below brings it up with the deployed file.
+- name: Restart routstrd buy lane (active nodes only)
+  shell: >-
+    systemctl --user is-active {{ routstrd_lane_service }} >/dev/null 2>&1
+    && systemctl --user restart {{ routstrd_lane_service }} || true
+  listen: routstrd-lane-reload
+  when: routstrd_lane_manage_service | bool
+  changed_when: false
+  failed_when: false

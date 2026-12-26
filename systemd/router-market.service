@@ -1,0 +1,14 @@
+[Unit]
+Description=Export and replicate global router market state to peer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/hermes-orchestration/scripts/fleet/export_market_state.py
+ExecStart=%h/hermes-orchestration/scripts/fleet/sync_market_state.sh
+Environment=HOME=%h
+Environment=ROUTER_NODE=node-a
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+StandardOutput=journal
+StandardError=journal

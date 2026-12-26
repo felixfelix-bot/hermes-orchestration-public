@@ -1,0 +1,7 @@
+[Unit]
+Description=Bandwidth meter sample ({{ bandwidth_meter_interval }})
+
+[Service]
+Type=oneshot
+Environment=HERMES_HOME={{ hermes_home }}
+ExecStart={{ bandwidth_meter_python }} {{ scripts_dir }}/bandwidth_meter.py --once

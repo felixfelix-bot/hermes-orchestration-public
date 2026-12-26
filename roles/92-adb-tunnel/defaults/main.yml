@@ -1,0 +1,28 @@
+---
+# 92-adb-tunnel — durable adb access from the driver host to the emulator host.
+#
+# WHY BOTH UNITS (verified live 2026-10-13)
+# -----------------------------------------
+# The WhatsApp registration driver runs on the DRIVER host (node-a) and
+# reaches the EMULATOR host's adb server (node-b:5037) through an ssh forward
+# (`ADB_SERVER_SOCKET=tcp:127.0.0.1:<port>`). Two traps were measured:
+#
+#   1. `ssh -L` on the driver host binds `[::1]` ONLY (its ssh config has
+#      `AddressFamily inet6`), while android's bundled `adb37` dials
+#      `127.0.0.1` -> "Connection refused". Binding the IPv4 literal outright
+#      FAILS: `getaddrinfo(127.0.0.1): Address family for hostname not
+#      supported`; a bare `-L <port>:...` works but stays v6-only.
+#   2. A bare `nohup ssh -f -N` dies with the session that started it.
+#
+# FIX: run the ssh forward as a systemd UNIT (survives sessions/reboots) and
+# bridge IPv4 -> IPv6 with socat on a second port, then point
+# `ADB_SERVER_SOCKET` at the v4 port.
+#
+# Self-gating: a host is untouched unless `adb_tunnel_enabled: true`.
+adb_tunnel_enabled: false
+adb_tunnel_remote_host: node-b
+adb_tunnel_remote_port: 5037
+adb_tunnel_v6_port: 15037
+adb_tunnel_v4_port: 15038
+adb_tunnel_ssh_bin: /usr/bin/ssh
+adb_tunnel_socat_bin: /usr/bin/socat

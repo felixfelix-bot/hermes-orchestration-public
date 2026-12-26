@@ -1,0 +1,14 @@
+[Unit]
+Description=Hermes session hygiene report (WS4)
+After=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=60
+ExecStart=%h/.hermes/scripts/session_hygiene_report.py --json --out %h/.hermes/logs/session-hygiene.json
+Environment=HOME=%h
+Environment=PATH=%h/.hermes/hermes-agent/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Nice=19
+CPUWeight=10
+IOWeight=10
+MemoryMax=128M

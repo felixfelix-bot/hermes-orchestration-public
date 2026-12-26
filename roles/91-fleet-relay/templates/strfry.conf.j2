@@ -1,0 +1,14 @@
+# Managed by Ansible — role 91-fleet-relay. Do not edit in place.
+#
+# strfry is the relay ENGINE and listens on the loopback ONLY. The mesh-facing
+# edge is nginx (see nginx.conf.j2), which binds the node's FIPS address. That
+# split is the isolation: strfry is never reachable from any interface.
+db = "{{ relay_data_dir }}"
+relay {
+    bind = "{{ relay_strfry_bind }}"
+    port = {{ relay_strfry_port }}
+    info {
+        name = "{{ relay_name }}"
+        description = "hermes fleet node relay (mesh-only, ws://NPUB.fips)"
+    }
+}

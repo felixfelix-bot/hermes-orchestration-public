@@ -1,0 +1,301 @@
+---
+# 81-kanban-classifier — async card pre-classification cache (WS5A).
+#
+# The worker is deliberately a low-priority oneshot: it scans kanban DBs
+# read-only, classifies changed/new cards, and writes a sidecar cache. Dispatch
+# only reads the cache; a missing/stale row falls back to deterministic
+# `task_capabilities.classify_task()`. Never write to the kanban DB here.
+- name: Install async card classifier
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/task_classifier.py"
+    dest: "{{ hermes_home }}/scripts/task_classifier.py"
+    mode: "0755"
+
+- name: Install Kev Decisions API client
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/kev_decisions.py"
+    dest: "{{ hermes_home }}/scripts/kev_decisions.py"
+    mode: "0755"
+
+- name: Install classifier policy
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/classifier.yaml"
+    dest: "{{ bot_dir }}/classifier.yaml"
+    mode: "0644"
+  register: kc_policy
+
+- name: Install classifier service + timer
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - kanban-classifier.service
+    - kanban-classifier.timer
+  register: kc_units
+
+- name: Reload user systemd (classifier units)
+  ansible.builtin.systemd: { daemon_reload: true, scope: user }
+  when: kc_units.changed or kc_policy.changed
+
+- name: Enable + start the classifier timer
+  ansible.builtin.systemd:
+    name: kanban-classifier.timer
+    enabled: true
+    state: started
+    scope: user
+  when: kanban_classifier_enabled | default(true) | bool
+
+- name: Install Kev model/dispatch policy (shadow)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/kev_model_policy.py"
+    dest: "{{ hermes_home }}/scripts/kev_model_policy.py"
+    mode: "0755"
+
+- name: Install Kev policy service + timer
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - kanban-model-policy.service
+    - kanban-model-policy.timer
+  register: kmp_units
+
+- name: Reload user systemd (Kev policy units)
+  ansible.builtin.systemd: { daemon_reload: true, scope: user }
+  when: kmp_units.changed
+
+- name: Enable + start the Kev policy timer
+  ansible.builtin.systemd:
+    name: kanban-model-policy.timer
+    enabled: true
+    state: started
+    scope: user
+  when: kanban_model_policy_enabled | default(true) | bool
+
+- name: Ensure fleet state dir exists (Kev outcomes)
+  ansible.builtin.file:
+    path: "{{ hermes_home }}/state/fleet"
+    state: directory
+    mode: "0755"
+
+- name: Install quality-band + capability modules (bot/src)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/engine/src/{{ item }}"
+    dest: "{{ bot_dir }}/src/{{ item }}"
+    mode: "0644"
+  loop:
+    - quality_bands.py
+    - task_capabilities.py
+    - capability_candidates.py
+  failed_when: false
+
+- name: Install quality-band + capability modules (scripts dir)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/engine/src/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0644"
+  loop:
+    - quality_bands.py
+    - task_capabilities.py
+    - capability_candidates.py
+  failed_when: false
+
+- name: Install task-type quality bands
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/quality_bands.yaml"
+    dest: "{{ bot_dir }}/quality_bands.yaml"
+    mode: "0644"
+
+- name: Install Kev backend policy
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/kev_backends.yaml"
+    dest: "{{ bot_dir }}/kev_backends.yaml"
+    mode: "0644"
+
+- name: Install Kev band/outcome helpers
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop:
+    - quality_band_assign.py
+    - quality_band_report.py
+    - kev_outcome_join.py
+    - kev_recalibrate.py
+    - clear_model_pins.py
+    - kev_backends.py
+    - kev_decision_corpus.py
+    - kev_bench_backends.py
+
+- name: Install model quality results
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/model_quality_results.json"
+    dest: "{{ hermes_home }}/state/fleet/model_quality_results.json"
+    mode: "0644"
+
+- name: Ensure Kev attribution PID maps exist
+  ansible.builtin.file:
+    path: "{{ bot_dir }}/{{ item }}"
+    state: touch
+    mode: "0644"
+  loop:
+    - worker_runs.jsonl
+    - remote_worker_runs.jsonl
+
+- name: Ensure Kev outcome join cron (hourly :25)
+  ansible.builtin.cron:
+    name: "kev-outcome-join"
+    minute: "25"
+    job: "cd {{ hermes_home }}/scripts && {{ hermes_home }}/hermes-agent/venv/bin/python3 kev_outcome_join.py --hours 168 >> {{ bot_dir }}/kev_outcome_join.log 2>&1"
+
+- name: Ensure Kev auto-recalibration cron (daily 04:10)
+  ansible.builtin.cron:
+    name: "kev-recalibrate"
+    minute: "10"
+    hour: "4"
+    job: "cd {{ hermes_home }}/scripts && {{ hermes_home }}/hermes-agent/venv/bin/python3 kev_recalibrate.py --apply >> {{ bot_dir }}/kev_recalibrate.log 2>&1"
+
+- name: Ensure Kev PID-map push cron (hourly :15)
+  ansible.builtin.cron:
+    name: "kev-attribution-map-push"
+    minute: "15"
+    job: "scp -q {{ bot_dir }}/worker_runs.jsonl {{ bot_dir }}/remote_worker_runs.jsonl node-f:/home/fleet/.hermes/bot/ 2>/dev/null"
+
+- name: Ensure Kev attribution-output pull cron (hourly :21)
+  ansible.builtin.cron:
+    name: "kev-attribution-outputs-pull"
+    minute: "21"
+    job: "scp -q node-f:/home/fleet/.hermes/state/fleet/kev_task_calls.jsonl node-f:/home/fleet/.hermes/state/fleet/kev_model_costs.json {{ hermes_home }}/state/fleet/ 2>/dev/null"
+
+- name: Install OpenRouter batch client + queue worker
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop:
+    - openrouter_batch.py
+    - batch_queue.py
+
+- name: Install batch queue service + timer
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - kanban-batch-queue.service
+    - kanban-batch-queue.timer
+  register: kbq_units
+
+- name: Reload user systemd (batch queue units)
+  ansible.builtin.systemd: { daemon_reload: true, scope: user }
+  when: kbq_units.changed
+
+- name: Enable + start the batch queue timer
+  ansible.builtin.systemd:
+    name: kanban-batch-queue.timer
+    enabled: true
+    state: started
+    scope: user
+  when: kanban_batch_queue_enabled | default(true) | bool
+
+- name: Install batch policy (answer-only allowlist + caps)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/batch_policy.yaml"
+    dest: "{{ bot_dir }}/batch_policy.yaml"
+    mode: "0644"
+
+- name: Install batch producer + result consumer
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop:
+    - batch_producer.py
+    - batch_result_consumer.py
+
+- name: Install batch producer/consumer units
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - kanban-batch-producer.service
+    - kanban-batch-producer.timer
+    - kanban-batch-consumer.service
+    - kanban-batch-consumer.timer
+  register: kbc_units
+
+- name: Reload user systemd (batch producer/consumer units)
+  ansible.builtin.systemd: { daemon_reload: true, scope: user }
+  when: kbc_units.changed
+
+- name: Enable + start the batch producer/consumer timers
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+    scope: user
+  loop:
+    - kanban-batch-producer.timer
+    - kanban-batch-consumer.timer
+  when: kanban_batch_queue_enabled | default(true) | bool
+
+- name: Install backlog triage tool + policy
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/backlog_triage.py"
+    dest: "{{ hermes_home }}/scripts/backlog_triage.py"
+    mode: "0755"
+
+- name: Install backlog repair tool
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/backlog_repair.py"
+    dest: "{{ hermes_home }}/scripts/backlog_repair.py"
+    mode: "0755"
+
+- name: Install needs_input triage report generator
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/needs_input_triage.py"
+    dest: "{{ hermes_home }}/scripts/needs_input_triage.py"
+    mode: "0755"
+
+- name: Install backlog repair policy
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/backlog_repair.yaml"
+    dest: "{{ bot_dir }}/backlog_repair.yaml"
+    mode: "0644"
+
+- name: Install backlog triage policy
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/backlog_triage.yaml"
+    dest: "{{ bot_dir }}/backlog_triage.yaml"
+    mode: "0644"
+
+- name: Install backlog triage units
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - kanban-backlog-triage.service
+    - kanban-backlog-triage.timer
+  register: kbt_units
+
+- name: Reload user systemd (backlog triage units)
+  ansible.builtin.systemd: { daemon_reload: true, scope: user }
+  when: kbt_units.changed
+
+- name: Enable + start the weekly backlog triage timer
+  ansible.builtin.systemd:
+    name: kanban-backlog-triage.timer
+    enabled: true
+    state: started
+    scope: user
+  when: kanban_backlog_triage_enabled | default(true) | bool
+
+- name: Install realtime Kev dispatch gate (opt-in)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/kev_dispatch_gate.py"
+    dest: "{{ hermes_home }}/scripts/kev_dispatch_gate.py"
+    mode: "0755"

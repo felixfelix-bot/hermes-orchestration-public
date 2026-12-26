@@ -1,0 +1,223 @@
+---
+# 26-dispatch-balance — D-131: fleet-aware local dispatch gate, self-assigning CI
+# lease, and node-local CI concurrency (replaces cross-node controller).
+- name: Install dispatch/CI balance modules
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [fleet_dispatch_gate.py, ci_lease.py, ci_concurrency_nodeaware.py]
+
+# Local dispatch schedule (STAGGER-DISPATCH). The gate, dispatcher, and board
+# policy are all version-controlled here so the cron can be reproduced on a
+# fresh node. The dispatcher itself fails CLOSED when dispatch_gate.py is
+# missing, so these copies are the critical path.
+- name: Ensure dispatch config dir
+  ansible.builtin.file:
+    path: "{{ hermes_home }}/scripts/config"
+    state: directory
+    mode: "0755"
+
+- name: Install local dispatch gate + staggered dispatcher
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [dispatch_gate.py, staggered-dispatch.sh]
+
+- name: Install dispatch policy (board list + resource floors)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/dispatch_policy.json"
+    dest: "{{ hermes_home }}/scripts/config/dispatch_policy.json"
+    mode: "0644"
+
+- name: Install project lifecycle registry
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/projects.json"
+    dest: "{{ bot_dir }}/projects.json"
+    mode: "0644"
+    backup: yes
+
+- name: Install stale work guard
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/stale_work_guard.py"
+    dest: "{{ hermes_home }}/scripts/stale_work_guard.py"
+    mode: "0755"
+    backup: yes
+
+- name: Install stale provenance sidecar
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/stale_provenance.py"
+    dest: "{{ hermes_home }}/scripts/stale_provenance.py"
+    mode: "0755"
+    backup: yes
+
+- name: Install daily stale report wrapper
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/stale_report.sh"
+    dest: "{{ item }}/stale_report.sh"
+    mode: "0755"
+    backup: yes
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Install stale batch controller
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/stale_batch.py"
+    dest: "{{ hermes_home }}/scripts/stale_batch.py"
+    mode: "0755"
+    backup: yes
+
+# The active Hermes cron scheduler is node-f. Board-local report/archive work
+# must run on node-a, where the boards live, so use systemd timers here
+# instead of a manager cron store that never fires.
+- name: Install stale report + archive units
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - stale-work-report.service
+    - stale-work-report.timer
+    - stale-batch-archive.service
+    - stale-batch-archive.timer
+  register: stale_units
+
+- name: Reload user systemd (stale report/archive)
+  ansible.builtin.systemd:
+    daemon_reload: true
+    scope: user
+  when: stale_units.changed
+
+- name: Enable stale report + archive timers (board owner only)
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+    scope: user
+  loop:
+    - stale-work-report.timer
+    - stale-batch-archive.timer
+  when: inventory_hostname == 'node-a'
+
+# One-shot check-in scripts are installed on the node that runs the Signal
+# gateway and the active Hermes scheduler.
+- name: Install check-in reminder scripts (node-f only)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+    backup: yes
+  loop:
+    - checkin_20261030.sh
+    - checkin_20261105.sh
+    - checkin_20261030_followup.sh
+    - checkin_20261031.sh
+    - archive_reminder_20261112.sh
+    - archive_confirm_20261113.sh
+    - ops_issue_agentmemory_20261031.sh
+    - ops_issue_soak_20261031.sh
+    - ops_issue_nightly_sweep_20261101.sh
+    - tollgate_client_session_20261101.sh
+    - ops_issue_xfamily_review_20261102.sh
+    - ops_issue_node-a_units_20261103.sh
+  when: inventory_hostname == 'node-f'
+
+- name: Register one-shot check-in follow-ups and archive reminders (node-f only)
+  ansible.builtin.command:
+    cmd: >-
+      python3 {{ repo_dir }}/scripts/governance/ensure_cron.py
+      --name {{ item.name }}
+      --script {{ item.script }}
+      --schedule "{{ item.schedule }}"
+      --deliver "{{ checkin_signal_deliver }}"
+      --repeat 1
+      --create-if-missing
+      --hermes-home {{ hermes_home }}/profiles/manager
+      --hermes-bin {{ hermes_bin }}
+  loop: "{{ checkin_one_shot_jobs }}"
+  register: checkin_oneshot
+  changed_when: >-
+    'created' in (checkin_oneshot.stdout | default('')) or
+    'updated' in (checkin_oneshot.stdout | default(''))
+  when: inventory_hostname == 'node-f'
+
+- name: Remove the stale FROZEN staggered-dispatch comment line
+  ansible.builtin.shell: |
+    set -eu
+    tmp="$(mktemp)"
+    crontab -l 2>/dev/null | grep -v -E '^# FROZEN-[0-9]+ .*staggered-dispatch\.sh' > "$tmp" || true
+    crontab "$tmp"
+    rm -f "$tmp"
+  changed_when: false
+  failed_when: false
+
+- name: Ensure staggered dispatch cron (every 2m, off-peak)
+  ansible.builtin.cron:
+    name: "staggered-dispatch"
+    minute: "*/2"
+    hour: "10-23,0-5"
+    job: "{{ hermes_home }}/scripts/staggered-dispatch.sh >> {{ hermes_home }}/scripts/staggered-dispatch.log 2>&1"
+    state: present
+
+# D-131 10.7: consolidated bridge (one local stream; Orange stays per-group).
+- name: Install consolidated Buzz bridge (bridge node only)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/buzz_relay_bridge.py"
+    dest: "{{ bot_dir }}/buzz_relay_bridge.py"
+    mode: "0755"
+  when: fleet_bridge_enabled | default(false) | bool
+  notify: dispatch-reload
+
+- name: Restart Buzz bridge (bridge node only)
+  command: systemctl --user restart buzz-relay-bridge.service
+  when: fleet_bridge_enabled | default(false) | bool
+  changed_when: false
+  failed_when: false
+
+- name: Seed node-local CI concurrency env
+  copy:
+    dest: "{{ bot_dir }}/ngit_ci.env"
+    force: yes
+    mode: "0644"
+    content: |
+      NGIT_CI_CONFIGURED_MAX={{ ngit_ci_max_jobs }}
+      NGIT_CI_MIN={{ ngit_ci_min_jobs | default(1) }}
+
+- name: Install node-local CI concurrency units
+  copy:
+    src: "{{ repo_dir }}/systemd/fleet-ci-concurrency.{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/fleet-ci-concurrency.{{ item }}"
+    mode: "0644"
+  loop: [service, timer]
+  notify: dispatch-reload
+
+- name: Stop the cross-node kalman-ci controller (D-131 removes peer-container reach)
+  command: systemctl --user disable --now kalman-ci-concurrency.timer
+  when: fleet_disable_kalman_ci | default(false) | bool
+  changed_when: false
+  failed_when: false
+
+- name: Reload user systemd
+  command: systemctl --user daemon-reload
+  changed_when: false
+  failed_when: false
+
+- name: Enable + start node-local CI concurrency timer
+  command: systemctl --user enable --now fleet-ci-concurrency.timer
+  changed_when: false
+  failed_when: false
+
+- name: Seed current concurrency value
+  command: "python3 {{ hermes_home }}/scripts/ci_concurrency_nodeaware.py --json"
+  register: cijobs
+  changed_when: false
+  failed_when: false
+
+- name: Dispatch-balance status
+  debug:
+    msg: "ci-concurrency: {{ cijobs.stdout | default('') }}; kalman-ci disabled={{ fleet_disable_kalman_ci | default(false) }}"
+- name: ngit-CI deploy config — act cache + concurrency (D-166)
+  include_tasks: ngit_ci_deploy.yml

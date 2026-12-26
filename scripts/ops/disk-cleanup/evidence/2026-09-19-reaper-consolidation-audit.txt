@@ -1,0 +1,39 @@
+== reaper consolidation audit 2026-09-19T06:18:14+02:00 ==
+plan: scripts/ops/disk-cleanup/evidence/2026-09-19-reaper-dryrun-plan.tsv
+VERDICT   SIZE_MB AGE_D UNIT                                                                   GIT_STATE
+SKIP         1050    53 /home/fleet/plebeian-market-pr                                      dirty=1 unpushed=0 onremote=1
+         reason: needs-decision:dirty-worktree(1 path(s))
+DELETE        979     7 /home/fleet/wt-applesauce-6-2                                       dirty=0 unpushed=0 onremote=118
+         reason: project
+SKIP          646    75 /home/fleet/MeshCore                                                dirty=5 unpushed=0 onremote=1
+         reason: needs-decision:dirty-worktree(5 path(s))
+SKIP          519    57 /home/fleet/rana                                                    dirty=1 unpushed=0 onremote=1
+         reason: needs-decision:dirty-worktree(1 path(s))
+SKIP          504   165 /home/fleet/sx1280-ethernet-adapter                                 dirty=0 unpushed=3 onremote=0
+         reason: needs-decision:unpushed-commits(3)
+SKIP          392    68 /home/fleet/fips                                                    dirty=8 unpushed=81 onremote=0
+         reason: needs-decision:dirty-worktree(8 path(s))
+DELETE        284   113 /home/fleet/esp-miner-nerdqaxeplus                                  dirty=0 unpushed=0 onremote=1
+         reason: project
+SKIP          238    54 /home/fleet/repos/amber-desktop/desktop                             dirty=0 unpushed=22 onremote=0
+         reason: needs-decision:unpushed-commits(22)
+SKIP          232    36 /home/fleet/routstrd                                                dirty=0 unpushed=0 onremote=1
+         reason: needs-decision:board-text-ref(admin:t_bf54190a(blocked))
+SKIP          206   123 /home/fleet/esp-miner                                               dirty=0 unpushed=1260 onremote=0
+         reason: needs-decision:unpushed-commits(1260)
+SKIP          184    75 /home/fleet/axepool                                                 dirty=0 unpushed=15 onremote=0
+         reason: needs-decision:unpushed-commits(15)
+SKIP          177    93 /home/fleet/esp32-tollgate                                          dirty=1 unpushed=0 onremote=2
+         reason: needs-decision:dirty-worktree(1 path(s))
+SKIP          166   123 /home/fleet/esp32-tollgate-relay                                    not-a-git-repo -> needs-decision
+         reason: needs-decision:not-a-git-repo
+SKIP          118    17 /home/fleet/configurationwizzard                                    dirty=28 unpushed=0 onremote=1
+         reason: needs-decision:dirty-worktree(28 path(s))
+SKIP          100     7 /home/fleet/repos/cvm-kalman-server                                 dirty=1 unpushed=0 onremote=1
+         reason: needs-decision:dirty-worktree(1 path(s))
+SKIP           73    58 /home/fleet/awesome-tollgate-napplet                                not-a-git-repo -> needs-decision
+         reason: needs-decision:not-a-git-repo
+SKIP           73    58 /home/fleet/my-napplet                                              not-a-git-repo -> needs-decision
+         reason: needs-decision:not-a-git-repo
+SKIP           72    77 /home/fleet/tollgate-captive-portal-site                            dirty=7 unpushed=1 onremote=0
+         reason: needs-decision:dirty-worktree(7 path(s))

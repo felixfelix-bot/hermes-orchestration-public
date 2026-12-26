@@ -1,0 +1,60 @@
+---
+# 89-router-peer-client — point a NON-fleet FIPS peer (T14) at the fleet's
+# token-authed market router share (role 83 `lan-share-sidecar` on the router
+# host) over the private FIPS mesh. EGRESS-ONLY: the peer dials out; the fleet
+# never reaches the peer. The peer holds ONLY the share token — never duplicate
+# upstream provider keys.
+#
+# Run ON the peer (connection=local):
+#   ansible-playbook -i inventory.ini playbook-router-peer-open.yml --limit t14
+#
+# Enable per host in the inventory:
+#   router_peer_enabled=true
+#   router_peer_router_host="node-a.fips"     (resolvable over the FIPS mesh)
+#   router_peer_router_user="fleet"
+#   router_peer_ssh_key="~/.ssh/id_rsa"          (the mesh key; carries the token)
+#
+# Why not role 84? 84 is the *fleet* client: it strips upstream keys, writes the
+# manager/hermes profile env, and disarms the failover watcher — semantics that
+# belong on an interchangeable fleet node, not on the operator's personal peer.
+# This role does the peer-relevant subset: tunnel + share token + opencode
+# provider, and leaves the hermes agent untouched.
+router_peer_enabled: false
+# Router host on the private FIPS mesh. MUST be a resolvable name (`*.fips`),
+# not an ssh config alias — the tunnel's reachability probe (nc) does not read
+# ~/.ssh/config.
+router_peer_router_host: "node-a.fips"
+# Ordered fallback list; defaults to the single primary host.
+router_peer_router_hosts:
+  - "{{ router_peer_router_host }}"
+router_peer_router_user: "fleet"
+router_peer_ssh_key: "~/.ssh/id_rsa"
+# Local end of the tunnel == the tunnel endpoint opencode/agents dial.
+router_peer_local_port: 9099
+# Far end == the token-authed sidecar (role 83). Never the raw proxy :9099.
+router_peer_remote_port: 9098
+# Remote path of the sidecar token on the router host.
+router_peer_share_token_remote: "~/.hermes/bot/lan_share_token"
+# opencode secret file that the {file:} ref in the peer config resolves to.
+router_peer_secret_dir: "{{ home_dir }}/.config/opencode/secrets"
+router_peer_secret_file: "{{ router_peer_secret_dir }}/router_share.key"
+# Repo reference config -> live opencode config (secret-free; token via {file:}).
+# Rendered from a template so the {file:} path tracks router_peer_secret_file
+# (a hardcoded home would silently break any peer whose home differs). NOT under
+# state/opencode/, which is the managed-dir contract for the fleet opencode
+# config — adding there would create drift on nodes that carry no peers/ dir.
+router_peer_opencode_config_template: "opencode.json.j2"
+router_peer_opencode_config_dest: "{{ home_dir }}/.config/opencode/opencode.json"
+
+# ── Interactive session hygiene (docs/SESSION-HYGIENE.md) ────────────────────
+# A session that lives for days re-attaches its WHOLE retained history on every
+# `opencode -s <id>` resume, so the client compacts every few turns. The guard
+# (scripts/fleet/opencode_session_guard.py) refuses a resume older than this many
+# days; fresh launches (no -s/--continue) pass through untouched.
+router_peer_session_guard_max_age_days: 2
+# Absolute path to the real binary the guard execs (no shell-function recursion).
+router_peer_opencode_bin: "{{ home_dir }}/.opencode/bin/opencode"
+# Where the guard is installed on the peer.
+router_peer_session_guard_script: "{{ hermes_home }}/scripts/opencode_session_guard.py"
+# Managed block marker for the ~/.bashrc opencode() wrapper.
+router_peer_shell_marker: "# {mark} ANSIBLE MANAGED opencode session guard"

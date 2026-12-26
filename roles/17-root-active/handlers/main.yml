@@ -1,0 +1,5 @@
+---
+- name: reload fips firewall
+  ansible.builtin.systemd: { name: fips-firewall, state: reloaded }
+  become: true
+  failed_when: false

@@ -1,0 +1,51 @@
+=== run 506 post-reap verification ===
+2026-09-20T21:23:43+0200
+
+=== df -B1 / ===
+/dev/nvme0n1p2 249792131072 205623967744 31404847104  87% /
+/dev/nvme0n1p2  233G  192G   30G  87% /
+
+=== deleted-target existence check (all must be 'gone') ===
+gone    /home/fleet/.cache/uv
+gone    /home/fleet/go/pkg/mod
+gone    /home/fleet/.gocache-091905
+gone    /home/fleet/.gocache-gate
+gone    /home/fleet/.gotmp-091905
+gone    /home/fleet/.gotmp-gate
+
+=== held targets still present (expected PRESENT) ===
+PRESENT /home/fleet/.cache/huggingface (147927947 bytes)
+PRESENT /home/fleet/.gocache-t9fbe (3674858934 bytes)
+PRESENT /home/fleet/.gotmp-t9fbe (118914047 bytes)
+PRESENT /home/fleet/.local/share/opencode/opencode.db (2923323392 bytes)
+PRESENT /home/fleet/.hermes/bot/burn_attribution.db (2998738944 bytes)
+
+=== services / containers ===
+omniroute	Up 4 days (healthy)
+mt00-postgres	Up 4 days (healthy)
+mt00-redis	Up 4 days (healthy)
+buildx_buildkit_local0	Up 4 days
+active
+
+=== docker dangling volumes (must be empty) ===
+=== docker system df ===
+TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE
+Images          5         4         4.627GB   2.534GB (54%)
+Containers      4         4         8.371kB   0B (0%)
+Local Volumes   3         3         125.2MB   0B (0%)
+Build Cache     13        0         67.54MB   67.54MB
+
+=== state.db corruption-copy census (must be 0) ===
+count: 0
+
+=== gate_tick_state entry for admin:t_69a82434 ===
+{
+ "admin:t_69a82434": {
+  "verdict": "block",
+  "head": null
+ }
+}
+
+=== worker profile state.db writable ===
+-rw-r--r-- 1 fleet fleet 155668480 Sep 20 21:22 /home/fleet/.hermes/profiles/worker-admin/state.db
+POSTCHECK-DONE

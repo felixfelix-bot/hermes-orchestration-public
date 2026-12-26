@@ -1,0 +1,120 @@
+---
+# 56-bandwidth-meter — install the meter + 1-min timer; enable IPAccounting on
+# the services we attribute (root); write the budget config.
+- name: Install the bandwidth meter script
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/bandwidth_meter.py"
+    dest: "{{ scripts_dir }}/bandwidth_meter.py"
+    mode: "0755"
+
+- name: Install the bandwidth digest script
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/bandwidth_digest.py"
+    dest: "{{ scripts_dir }}/bandwidth_digest.py"
+    mode: "0755"
+
+# Phase V (V0.1) — per-hour history (the meter gives per-scope cycle rollup).
+- name: Install vnstat (per-hour history)
+  become: true
+  ansible.builtin.package: { name: vnstat, state: present }
+  when: bandwidth_meter_vnstat | bool
+  failed_when: false
+
+- name: Enable + start vnstat
+  become: true
+  ansible.builtin.systemd: { name: vnstat.service, enabled: true, state: started }
+  when: bandwidth_meter_vnstat | bool
+  failed_when: false
+
+- name: Write the bandwidth budget config (do not clobber tuning)
+  ansible.builtin.copy:
+    dest: "{{ bot_dir }}/bandwidth.json"
+    force: false
+    mode: "0644"
+    content: |
+      {
+        "budget_gb": {{ bandwidth_meter_budget_gb }},
+        "cycle_day": {{ bandwidth_meter_cycle_day }},
+        "warn_pct": {{ bandwidth_meter_warn_pct }},
+        "pause_pct": {{ bandwidth_meter_pause_pct }},
+        "services": {{ bandwidth_meter_services | to_json }},
+        "include_interfaces": {{ bandwidth_meter_include_interfaces | to_json }},
+        "metered_interfaces": {{ bandwidth_meter_metered_interfaces | to_json }},
+        "overlay_interfaces": {{ bandwidth_meter_overlay_interfaces | to_json }},
+        "heavy_sample_mb": {{ bandwidth_meter_heavy_sample_mb }},
+        "heavy_strikes": {{ bandwidth_meter_heavy_strikes }},
+        "alert_cmd": {{ bandwidth_meter_alert_cmd | to_json }},
+        "overlay_daily_warn_gb": {{ bandwidth_meter_overlay_daily_warn_gb }}
+      }
+
+- name: Ensure accounting drop-in dirs exist
+  become: true
+  become_method: sudo
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}.d"
+    state: directory
+    mode: "0755"
+  loop: "{{ bandwidth_meter_services }}"
+
+- name: Enable per-service IP accounting (drop-ins)
+  become: true
+  become_method: sudo
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/{{ item }}.d/10-ipaccounting.conf"
+    mode: "0644"
+    content: |
+      [Service]
+      IPAccounting=yes
+  loop: "{{ bandwidth_meter_services }}"
+  register: bw_accounting
+
+- name: Reload systemd after accounting drop-ins
+  become: true
+  become_method: sudo
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: bw_accounting.changed
+
+- name: Ensure the user systemd dir exists
+  ansible.builtin.file:
+    path: "{{ hermes_home | dirname }}/.config/systemd/user"
+    state: directory
+    mode: "0755"
+
+- name: Install meter units (expanded templates)
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "{{ hermes_home | dirname }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - bandwidth-meter.service
+    - bandwidth-meter.timer
+
+- name: Enable + start the meter timer
+  ansible.builtin.systemd:
+    name: bandwidth-meter.timer
+    enabled: true
+    state: started
+    scope: user
+    daemon_reload: true
+  failed_when: false
+
+- name: Install the daily digest units (controller only)
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "{{ hermes_home | dirname }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - bandwidth-digest.service
+    - bandwidth-digest.timer
+  when: (fleet_node | default('')) == 'node-a'
+
+- name: Enable + start the digest timer (controller only)
+  ansible.builtin.systemd:
+    name: bandwidth-digest.timer
+    enabled: true
+    state: started
+    scope: user
+    daemon_reload: true
+  when: (fleet_node | default('')) == 'node-a'
+  failed_when: false

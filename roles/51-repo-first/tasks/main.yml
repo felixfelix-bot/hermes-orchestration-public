@@ -1,0 +1,137 @@
+---
+# 51-repo-first — install the Phase L repo-first enforcement (manifest + auditor).
+#
+# authority=repo files must equal origin/master; the auditor reports drift and
+# the timer runs it every 30 min (gateway-independent). authority=live trees are
+# synced, never reverted. See state/fleet/managed_files.json.
+- name: Ensure scripts + bot dirs
+  file: { path: "{{ item }}", state: directory, mode: "0755" }
+  loop:
+    - "{{ scripts_dir }}"
+    - "{{ bot_dir }}"
+
+- name: Install manifest + auditor (from the repo)
+  copy:
+    src: "{{ repo_dir }}/{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: "state/fleet/managed_files.json", dest: "{{ bot_dir }}/managed_files.json", mode: "0644" }
+    - { src: "scripts/fleet/managed_manifest.py", dest: "{{ scripts_dir }}/managed_manifest.py", mode: "0644" }
+    - { src: "scripts/fleet/repo_drift_check.py", dest: "{{ scripts_dir }}/repo_drift_check.py", mode: "0755" }
+    - { src: "scripts/fleet/repo_drift_cron.sh", dest: "{{ scripts_dir }}/repo_drift_cron.sh", mode: "0755" }
+    - { src: "scripts/fleet/branch_divergence_guard.py", dest: "{{ scripts_dir }}/branch_divergence_guard.py", mode: "0755" }
+    - { src: "scripts/fleet/resource_tripwire.py", dest: "{{ scripts_dir }}/resource_tripwire.py", mode: "0755" }
+    - { src: "scripts/fleet/resource_gate.py", dest: "{{ scripts_dir }}/resource_gate.py", mode: "0755" }
+    # Orphan manifest files (t_a7b71cae, 2026-10-14): no other role deploys
+    # these authority=repo files, so a playbook converge could never reconcile
+    # their drift (they sat DRIFTED_REPO_NEWER forever). Role 51 owns the
+    # repo-first surface — it is the deployer of last resort for manifest files
+    # without an owning role. Pinned by tests/test_role51_manifest_orphans.py.
+    - { src: "scripts/engine/session-lifecycle-profiles.txt", dest: "{{ bot_dir }}/session-lifecycle-profiles.txt", mode: "0644" }
+    - { src: "scripts/fleet/bulk_lock_tripwire.py", dest: "{{ scripts_dir }}/bulk_lock_tripwire.py", mode: "0755" }
+
+- name: Install repo-drift-check units
+  copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - repo-drift-check.service
+    - repo-drift-check.timer
+    - branch-divergence-guard.service
+    - branch-divergence-guard.timer
+    - resource-tripwire.service
+    - resource-tripwire.timer
+  register: rf_units
+
+- name: Reload user systemd
+  systemd: { daemon_reload: true, scope: user }
+  when: rf_units.changed
+
+- name: Enable repo-drift-check timer
+  systemd:
+    name: repo-drift-check.timer
+    enabled: "{{ repo_first_timer_enabled }}"
+    state: "{{ 'started' if repo_first_timer_enabled else 'stopped' }}"
+    scope: user
+  failed_when: false
+
+- name: Enable branch-divergence-guard timer
+  systemd:
+    name: branch-divergence-guard.timer
+    enabled: "{{ branch_divergence_timer_enabled }}"
+    state: "{{ 'started' if branch_divergence_timer_enabled else 'stopped' }}"
+    scope: user
+  failed_when: false
+
+# Resource tripwire (09-30/10-06 exhaustion preconditions). Writes
+# ~/.hermes/bot/resource_tripwire.json every 15 min; alerts/consumers read it.
+- name: Enable resource-tripwire timer
+  systemd:
+    name: resource-tripwire.timer
+    enabled: true
+    state: started
+    scope: user
+  failed_when: false
+
+- name: Check whether the Hermes gateway is active before pinning the runtime
+  ansible.builtin.shell: |
+    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+    systemctl --user is-active hermes-gateway.service
+  register: hermes_gateway_active_check
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Ensure hermes-agent runtime checkout is at fork/main (shallow-safe)
+  shell: |
+    set -u
+    cd "$HOME/.hermes/hermes-agent"
+    [ -d .git ] || { echo "NOT-A-GIT-CHECKOUT (run playbook-runtime-uniform.yml)"; exit 0; }
+    if git remote get-url fork >/dev/null 2>&1; then
+      git remote set-url fork https://github.com/example-user/hermes-agent.git
+    else
+      git remote add fork https://github.com/example-user/hermes-agent.git
+    fi
+    # Shallow fetch ONLY repos that are already shallow. A full repo (the
+    # primary, laptops) must not be converted: --depth=1 there needs
+    # .git/shallow.lock, which collides with the git activity of the gateway
+    # and left a stale lock that made every later fetch fail.
+    if [ -f .git/shallow ]; then DEPTH="--depth=1"; else DEPTH=""; fi
+    git fetch $DEPTH --no-tags fork main --quiet 2>/dev/null \
+      || { echo "FETCH-FAILED (kept $(git rev-parse --short HEAD 2>/dev/null))"; exit 0; }
+    prev=$(git rev-parse --verify HEAD 2>/dev/null || echo NONE)
+    tgt=$(git rev-parse --verify fork/main)
+    if [ "$prev" = "$tgt" ]; then
+      echo "UP-TO-DATE $(echo "$tgt" | cut -c1-10)"; exit 0
+    fi
+    if [ "$prev" != NONE ] && [ -z "$(git status --porcelain --untracked-files=no)" ] \
+       && git merge-base --is-ancestor HEAD fork/main 2>/dev/null; then
+      git merge --ff-only fork/main >/dev/null \
+        && echo "FF $(echo "$prev" | cut -c1-10) -> $(echo "$tgt" | cut -c1-10)"; exit 0
+    fi
+    if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+      echo "DIRTY: refusing to clobber $(git rev-parse --short HEAD 2>/dev/null)"; exit 0
+    fi
+    q="$HOME/.hermes/quarantine/$(hostname)-hermes-agent-$(date -u +%Y%m%dT%H%M%SZ)"
+    mkdir -p "$q"; git rev-parse HEAD > "$q/head" 2>/dev/null || true
+    git reset --hard fork/main >/dev/null \
+      && echo "RESET $(echo "$prev" | cut -c1-10) -> $(echo "$tgt" | cut -c1-10)"
+  register: agent_pin
+  changed_when: "'FF ' in agent_pin.stdout or 'RESET ' in agent_pin.stdout"
+  failed_when: false
+  notify: restart-hermes-gateway
+
+- name: hermes-agent pin status
+  debug: { msg: "{{ agent_pin.stdout | default('n/a') }}" }
+
+- name: First audit run (report only; never fails the deploy)
+  command: "{{ scripts_dir }}/repo_drift_cron.sh"
+  register: rf_audit
+  changed_when: false
+  failed_when: false
+
+- name: Drift summary
+  debug:
+    msg: "{{ rf_audit.stdout | default('audit unavailable') }}"

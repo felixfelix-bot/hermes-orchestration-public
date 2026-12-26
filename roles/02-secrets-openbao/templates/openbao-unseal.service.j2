@@ -1,0 +1,10 @@
+[Unit]
+Description=Unseal OpenBao from the sops backing set (ADR-020)
+Documentation=file://{{ repo_dir }}/docs/RUNBOOK-openbao-unseal.md
+After=openbao.service network-online.target
+Wants=openbao.service
+
+[Service]
+Type=oneshot
+Environment=HOME=/root
+ExecStart=/usr/bin/python3 {{ hermes_home }}/scripts/openbao_unseal_from_sops.py --sops-file {{ openbao_sops_file_path }}{% if openbao_age_key_cmd | default('') %} --age-key-cmd {{ openbao_age_key_cmd | quote }}{% else %} --age-key-file {{ openbao_age_key_path }}{% endif %}

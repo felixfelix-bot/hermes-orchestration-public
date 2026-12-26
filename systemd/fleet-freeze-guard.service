@@ -1,0 +1,7 @@
+[Unit]
+Description=Clear stale/looping dispatch freezes (fail-open)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/fleet_freeze_guard.py
+Environment=HOME=%h

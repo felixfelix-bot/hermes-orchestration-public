@@ -1,0 +1,271 @@
+---
+# 89-router-peer-client tasks. See defaults/main.yml for the design + rationale.
+# ORDER: the token is fetched first, written to the {file:} secret, then the
+# tunnel + opencode config are deployed, then the end-to-end probes run.
+- name: Assert required peer vars
+  ansible.builtin.assert:
+    that:
+      - router_peer_router_host | length > 0
+      - router_peer_ssh_key | length > 0
+    fail_msg: router_peer_enabled=true needs router_peer_router_host and router_peer_ssh_key
+  when: router_peer_enabled | bool
+
+# ── 1. Pull the share token from the router host over the FIPS mesh ─────────
+# Never in git, never in task output (no_log). Loop the ordered host list so a
+# mesh blip on the primary can still succeed on a fallback.
+- name: Fetch the router share token from the peer's router host
+  ansible.builtin.shell: |
+    set -u
+    for h in {{ router_peer_router_hosts | map('quote') | join(' ') }}; do
+      t=$(ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new \
+            -i {{ router_peer_ssh_key | expanduser | quote }} \
+            -l {{ router_peer_router_user | quote }} "$h" \
+            "cat {{ router_peer_share_token_remote }}" 2>/dev/null) || true
+      # NB: the remote command is DOUBLE-QUOTED on purpose — an unquoted
+      # "~/.hermes/..." is tilde-expanded by the LOCAL shell, so when the local
+      # and remote users differ (peer fleet -> router fleet) it resolves to
+      # a nonexistent path on the router and the fetch silently returns nothing.
+      # (Role 84 masks this: it runs as the same user on both ends.)
+      if [ -n "$t" ]; then printf '%s' "$t"; exit 0; fi
+    done
+    echo "no router host answered with a share token" >&2
+    exit 1
+  register: _peer_share_token
+  changed_when: false
+  no_log: true
+  when: >-
+    router_peer_enabled | bool
+    and not ansible_check_mode
+
+- name: Assert the token looks sane
+  ansible.builtin.assert:
+    that: _peer_share_token.stdout | trim | length >= 16
+    fail_msg: >-
+      Router share token missing/too short on {{ router_peer_router_host }} —
+      deploy the server side (playbook-router-lan-share.yml --limit <router>).
+  when: >-
+    router_peer_enabled | bool
+    and not ansible_check_mode
+  no_log: true
+
+- name: Ensure the opencode secrets dir exists
+  ansible.builtin.file:
+    path: "{{ router_peer_secret_dir }}"
+    state: directory
+    mode: "0700"
+  when: router_peer_enabled | bool
+
+- name: Write the share token to the {file:} secret
+  ansible.builtin.copy:
+    content: "{{ _peer_share_token.stdout | trim }}\n"
+    dest: "{{ router_peer_secret_file }}"
+    mode: "0600"
+  no_log: true
+  when: >-
+    router_peer_enabled | bool
+    and not ansible_check_mode
+
+# ── 2. Tunnel: local 127.0.0.1:9099 -> <router>:9098 over FIPS ──────────────
+- name: Ensure the peer scripts dir exists
+  ansible.builtin.file:
+    path: "{{ hermes_home }}/scripts"
+    state: directory
+    mode: "0755"
+  when: router_peer_enabled | bool
+
+- name: Install the cw-router-tunnel script
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/cw-router-tunnel.sh"
+    dest: "{{ hermes_home }}/scripts/cw-router-tunnel.sh"
+    mode: "0755"
+  when: router_peer_enabled | bool
+
+- name: Seed the tunnel env (explicit FIPS dial target)
+  ansible.builtin.copy:
+    dest: "{{ hermes_home }}/scripts/cw-router-tunnel.env"
+    mode: "0600"
+    content: |
+      CW_ROUTER_SSH_KEY={{ router_peer_ssh_key | expanduser }}
+      CW_ROUTER_TARGETS={{ router_peer_router_hosts | join(' ') }}
+      CW_ROUTER_USER={{ router_peer_router_user }}
+      CW_ROUTER_LOCAL_PORT={{ router_peer_local_port }}
+      CW_ROUTER_REMOTE_PORT={{ router_peer_remote_port }}
+  register: _peer_tunnel_env
+  when: router_peer_enabled | bool
+
+- name: Install the tunnel systemd user unit
+  ansible.builtin.copy:
+    dest: "{{ home_dir }}/.config/systemd/user/cw-router-tunnel.service"
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Forward local :{{ router_peer_local_port }} to the fleet router share (FIPS)
+      After=network-online.target
+      Wants=network-online.target
+      StartLimitIntervalSec=0
+
+      [Service]
+      Type=simple
+      EnvironmentFile=-{{ hermes_home }}/scripts/cw-router-tunnel.env
+      ExecStart={{ hermes_home }}/scripts/cw-router-tunnel.sh
+      Restart=always
+      RestartSec=5
+      StandardOutput=journal
+      StandardError=journal
+
+      [Install]
+      WantedBy=default.target
+  register: _peer_tunnel_unit
+  when: router_peer_enabled | bool
+
+# Idempotent: enable + start (no-op once running). daemon_reload only when a
+# unit/env file actually changed; the restart is likewise gated so an unchanged
+# re-run does not needlessly bounce a working tunnel.
+- name: Reload user systemd; ensure the tunnel is enabled and started
+  ansible.builtin.systemd:
+    name: cw-router-tunnel.service
+    enabled: true
+    state: started
+    scope: user
+    daemon_reload: "{{ (_peer_tunnel_unit.changed | default(false))
+                       or (_peer_tunnel_env.changed | default(false)) }}"
+  when: router_peer_enabled | bool
+
+- name: Restart the tunnel when its unit or env changed
+  ansible.builtin.systemd:
+    name: cw-router-tunnel.service
+    state: restarted
+    scope: user
+  when: >-
+    router_peer_enabled | bool
+    and (_peer_tunnel_unit.changed | default(false)
+         or _peer_tunnel_env.changed | default(false))
+
+# ── 3. Deploy the peer opencode provider config ─────────────────────────────
+- name: Ensure the opencode config dir exists
+  ansible.builtin.file:
+    path: "{{ router_peer_opencode_config_dest | dirname }}"
+    state: directory
+    mode: "0755"
+  when: router_peer_enabled | bool
+
+- name: Deploy the peer opencode provider config (token via {file:})
+  ansible.builtin.template:
+    src: "{{ router_peer_opencode_config_template }}"
+    dest: "{{ router_peer_opencode_config_dest }}"
+    mode: "0644"
+    backup: true
+  when: router_peer_enabled | bool
+
+# Pre-install the provider package the custom `zaiproxy` provider declares
+# (`npm: @ai-sdk/openai-compatible`) so "the router is reachable" is true on the
+# first opencode launch. Idempotent; only adds this dep (never the peer's own
+# @opencode-ai/plugin version, which the running CLI manages).
+- name: Ensure the openai-compatible provider package is installed
+  ansible.builtin.shell: |
+    set -u
+    cd "{{ home_dir }}/.config/opencode"
+    [ -e node_modules/@ai-sdk/openai-compatible/package.json ] && exit 0
+    BUN="$(command -v bun 2>/dev/null || true)"
+    [ -z "$BUN" ] && [ -x "$HOME/.bun/bin/bun" ] && BUN="$HOME/.bun/bin/bun"
+    if [ -n "$BUN" ] && "$BUN" add @ai-sdk/openai-compatible@^3.0.68; then exit 0; fi
+    if command -v npm >/dev/null 2>&1 && npm install --no-audit --no-fund @ai-sdk/openai-compatible@^3.0.68; then exit 0; fi
+    echo "no bun/npm on $(hostname): opencode installs the provider package on first use"
+    exit 0
+  args: { executable: /bin/bash }
+  changed_when: false
+  failed_when: false
+  when: >-
+    router_peer_enabled | bool
+    and not ansible_check_mode
+
+# ── 3b. Interactive session hygiene guard ───────────────────────────────────
+# A multi-day `opencode -s <id>` resume re-attaches the whole retained history
+# and makes the client compact every few turns (docs/SESSION-HYGIENE.md). Install
+# the guard and wire it in front of the interactive `opencode` command. This is
+# an interactive-shell function only: cron/scripts that call `opencode` directly
+# do not inherit shell functions and stay unguarded (by design — they are
+# short-lived, non-interactive invocations).
+- name: Install the opencode session-hygiene guard
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/opencode_session_guard.py"
+    dest: "{{ router_peer_session_guard_script }}"
+    mode: "0755"
+  when: router_peer_enabled | bool
+
+- name: Wire the session-hygiene guard into the login shell
+  ansible.builtin.blockinfile:
+    path: "{{ home_dir }}/.bashrc"
+    create: true
+    mode: "0644"
+    marker: "{{ router_peer_shell_marker }}"
+    block: |
+      # Refuse resuming an opencode session older than the guard threshold; a
+      # fresh launch (no -s/--continue) is unaffected. The guard execs the REAL
+      # binary by absolute path, so this function cannot recurse.
+      opencode() {
+        python3 {{ router_peer_session_guard_script }} \
+          --max-age-days {{ router_peer_session_guard_max_age_days }} \
+          -- {{ router_peer_opencode_bin }} "$@"
+      }
+  when: router_peer_enabled | bool
+
+# ── 4. Verify: end-to-end through the tunnel with the share token ───────────
+- name: Wait for the tunnel to come up
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: "{{ router_peer_local_port }}"
+    timeout: 20
+  when: router_peer_enabled | bool
+
+- name: Live probe — health through the tunnel (IPv4 forced)
+  ansible.builtin.command: >-
+    curl -sf -4 -m 8 -o /dev/null -w %{http_code}
+    http://127.0.0.1:{{ router_peer_local_port }}/health
+  register: _peer_health
+  changed_when: false
+  retries: 4
+  delay: 3
+  until: _peer_health.stdout == '200'
+  when: >-
+    router_peer_enabled | bool
+    and not ansible_check_mode
+
+- name: Live probe — unauthenticated chat must 401 through the tunnel
+  ansible.builtin.command: >-
+    curl -s -4 -m 8 -o /dev/null -w %{http_code}
+    -X POST http://127.0.0.1:{{ router_peer_local_port }}/v1/chat/completions
+    -H 'Content-Type: application/json'
+    -d '{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}'
+  register: _peer_authz
+  changed_when: false
+  when: >-
+    router_peer_enabled | bool
+    and not ansible_check_mode
+  failed_when: _peer_authz.stdout != '401'
+
+- name: Live probe — authed router health (share token accepted)
+  ansible.builtin.command: >-
+    curl -sf -4 -m 10 -o /dev/null -w %{http_code}
+    -H 'Authorization: Bearer {{ _peer_share_token.stdout | trim }}'
+    http://127.0.0.1:{{ router_peer_local_port }}/quota
+  register: _peer_quota
+  changed_when: false
+  no_log: true
+  retries: 3
+  delay: 3
+  until: _peer_quota.stdout == '200'
+  when: >-
+    router_peer_enabled | bool
+    and not ansible_check_mode
+
+- name: Peer wired + verified
+  ansible.builtin.debug:
+    msg: >-
+      tunnel-health={{ _peer_health.stdout | default('n/a') }},
+      unauth={{ _peer_authz.stdout | default('n/a') }} (expect 401),
+      quota-with-token={{ _peer_quota.stdout | default('n/a') }},
+      tunnel=127.0.0.1:{{ router_peer_local_port }} ->
+      {{ router_peer_router_hosts | join(',') }}:{{ router_peer_remote_port }},
+      opencode config={{ router_peer_opencode_config_dest }}
+  when: router_peer_enabled | bool

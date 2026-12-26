@@ -1,0 +1,25 @@
+---
+# 72-openbao-node — deliver OpenBao access to a fleet node (ADR-020 / D-170).
+#
+# Nodes hold no long-lived OpenBao token. This role installs the AppRole-aware
+# fleet_secret.py + the trust-root request client, and writes an env file the
+# node's shells/services source.
+#
+# CUTOVER (hermes-trust-root): the authoritative store now runs on the OPERATOR
+# trust root (T14), NOT the old VPS. Credential DELIVERY is therefore DISABLED by
+# default — a converged node keeps the AppRole creds it was given out-of-band by
+# the trust-root cutover. Re-enable openbao_approle_delivery_enabled ONLY to
+# deliberately (re)deliver creds from the controller-side sops wrapping.
+openbao_node_enabled: true
+# Reach the trust root over the FIPS mesh (T14). Raw fips0 address: the .fips
+# DNS resolver is not guaranteed wired on every node.
+openbao_mesh_url: "http://[fd00:db8::1]:8200"
+# OFF by default: nodes keep their out-of-band (trust-root) creds; a converge
+# must NOT overwrite them with the old VPS wrapping. Set true only for a
+# deliberate credential (re)delivery.
+openbao_approle_delivery_enabled: false
+openbao_approle_sops: "{{ repo_dir | default(role_path ~ '/../..') }}/state/sops/openbao-approle.enc.yaml"
+openbao_sops_bin: "/usr/local/bin/sops"
+# The controller is node-a; use an explicit path so an unset HOME in the
+# deploy shell cannot silently point sops at a missing key.
+openbao_age_key_file: "/home/fleet/.hermes/keys/fleet-age.key"

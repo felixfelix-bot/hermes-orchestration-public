@@ -1,0 +1,5 @@
+[Unit]
+Description=Fleet cold-store restic backup + replication
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/scripts/fleet-store-backup.sh

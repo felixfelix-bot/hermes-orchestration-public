@@ -1,0 +1,10 @@
+[Unit]
+Description=Run cron governance (expiry + agent allowlist enforcement) daily
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=24h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

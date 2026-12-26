@@ -1,0 +1,32 @@
+#cloud-config
+# Hermes laptop autoinstall (Phase Q). Identity only; NetBird joins later via
+# 01-node-hardening after the laptop is moved to the main network.
+autoinstall:
+  version: 1
+  # Pin DNS so "Temporary failure resolving archive.ubuntu.com" cannot recur, in
+  # the installer or on first boot (the isolated segment is NAT'd through node-b).
+  network:
+    version: 2
+    ethernets:
+      primary:
+        match:
+          name: "en*"
+        dhcp4: true
+        nameservers:
+          addresses: [1.1.1.1, 9.9.9.9]
+  identity:
+    hostname: {{ provision_hostname }}
+    username: {{ provision_user }}
+    password: "{{ provision_password | password_hash('sha512') }}"
+  ssh:
+    install-server: true
+    allow-pw: true
+    authorized-keys:
+      - {{ fleet_ssh_pubkey }}
+  packages: [curl, git, python3, openssh-server]
+  late-commands:
+    - curtin in-target -- bash -c "echo '{{ provision_user }} ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-{{ provision_user }}"
+    # Phase R: a laptop's lid must never suspend it (headless worker). Config-as-
+    # code comes from role 68-laptop-power at onboarding; this is defense-in-depth
+    # so the machine is already safe between install and first Ansible run.
+    - 'curtin in-target -- bash -c "mkdir -p /etc/systemd/logind.conf.d && printf ''[Login]\nHandleLidSwitch=ignore\nHandleLidSwitchExternalPower=ignore\nHandleLidSwitchDocked=ignore\nIdleAction=ignore\n'' > /etc/systemd/logind.conf.d/99-hermes-lid.conf"'

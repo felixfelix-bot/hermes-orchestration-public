@@ -1,0 +1,56 @@
+---
+# 78-age-key-custody — custody is operator-only now. Historical distribution is
+# disabled; these tasks REMOVE the age key + shares from the node. See
+# hermes-trust-root docs/PLAN-trust-root.md §3c.
+- name: Resolve this node's age-key share index
+  ansible.builtin.set_fact:
+    age_key_share_index: >-
+      {{ age_key_node_share_index.get(fleet_node | default(''), '') }}
+
+# ── Historical distribution (disabled) ───────────────────────────────────────
+- name: Ensure the share directory exists (0700 root)
+  ansible.builtin.file:
+    path: "{{ age_key_dest_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  become: true
+  when:
+    - age_key_custody_enabled | bool
+    - age_key_share_index | length > 0
+
+- name: Install this node's Shamir share (0600 root)
+  ansible.builtin.copy:
+    src: "{{ age_key_share_dir }}/age-share-{{ age_key_share_index }}"
+    dest: "{{ age_key_dest_file }}"
+    owner: root
+    group: root
+    mode: "0600"
+  become: true
+  when:
+    - age_key_custody_enabled | bool
+    - age_key_share_index | length > 0
+
+# ── Remediation: get the key off the fleet ───────────────────────────────────
+- name: Remove this node's Shamir share (root-owned)
+  ansible.builtin.file:
+    path: "{{ age_key_dest_file }}"
+    state: absent
+  become: true
+  when: age_key_removal_enabled | bool
+
+- name: Remove the share directory (root-owned)
+  ansible.builtin.file:
+    path: "{{ age_key_dest_dir }}"
+    state: absent
+  become: true
+  when: age_key_removal_enabled | bool
+
+- name: Remove the whole age key + synced shares from the node's home
+  ansible.builtin.shell: >-
+    rm -f "$HOME/.hermes/keys/fleet-age.key";
+    rm -rf "$HOME/.hermes/keys/fleet-age-shares"
+  become: false
+  changed_when: false
+  when: age_key_removal_enabled | bool

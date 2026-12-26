@@ -1,0 +1,494 @@
+---
+# 24-disk-reaper — root-cause fix for the disk treadmill (D-128 §14.5-14.8).
+#
+# Deletes target/node_modules/.pio at the ROOT of abandoned worktrees. The
+# approved tier is CARD-LINKED (kanban card blocked + untouched >=14d). The
+# orphan tier (branch-named worktrees with no card) is enabled as of
+# 2026-09-20 (operator-approved disk reclamation) and only ever removes the
+# regenerable artifact_dirs, never source.
+#
+# The whole run is resource-gated: it aborts when load1 > load_ceiling or
+# MemAvailable < mem_floor_mb, so it never competes with real work.
+#
+# t_c33719b8 (review findings 10/11): the wrapper/script copies below install
+# into these two dirs, and the cron-home wrapper copies must fail the converge
+# when they fail — so the dirs are guaranteed here once, up front, instead of
+# being assumed (or silently skipped via failed_when:false) per copy.
+- name: Ensure script dirs exist (default home + manager mirror)
+  file: { path: "{{ item }}", state: directory, mode: "0755" }
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+
+- name: Install guarded_reaper (manager scripts dir for cron + fleet scripts)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/guarded_reaper.py"
+    dest: "{{ item }}"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/profiles/manager/scripts/guarded_reaper.py"
+    - "{{ hermes_home }}/scripts/guarded_reaper.py"
+
+- name: Seed reaper policy (operator-editable; never overwrite)
+  copy:
+    dest: "{{ bot_dir }}/reaper_policy.json"
+    force: no
+    mode: "0644"
+    content: |
+      {
+        "blocked_tier_enabled": true,
+        "idle_days": 14,
+        "min_size_mb": 50,
+        "artifact_dirs": ["target", "node_modules", ".pio"],
+        "statuses": ["blocked", "archived", "cancelled", "done"],
+        "worktrees_dir": "~/worktrees",
+        "orphan_tier_enabled": true,
+        "orphan_idle_days": 30,
+        "load_ceiling": 8.0,
+        "mem_floor_mb": 1500
+      }
+
+- name: Check whether the disk-rootcause-reaper cron is registered
+  shell: "{{ hermes_bin }} cron list 2>/dev/null | grep -q 'disk-rootcause-reaper' && echo present || echo absent"
+  register: reaper_cron
+  changed_when: false
+  failed_when: false
+
+- name: Register disk-rootcause-reaper cron (every 6h; resource-gated, dry-run safe)
+  command: >-
+    {{ hermes_bin }} cron create --no-agent --script guarded_reaper.py
+    --name disk-rootcause-reaper --deliver local "17 */6 * * *"
+  when: "'present' not in (reaper_cron.stdout | default(''))"
+  changed_when: true
+  failed_when: false
+
+- name: Reaper dry-run (report only; resource-gated)
+  command: "python3 {{ hermes_home }}/scripts/guarded_reaper.py --dry-run"
+  register: reaper_dry
+  changed_when: false
+  failed_when: false
+
+- name: Disk-reaper status
+  debug:
+    msg: "cron={{ reaper_cron.stdout | default('?') }} dry-run: {{ reaper_dry.stdout | default('') }}"
+
+# --- Bounded telemetry retention (kills the unbounded-growth drivers) --------
+- name: Install telemetry_retention.py + disk_guard.py (fleet + manager scripts)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item.f }}"
+    dest: "{{ item.d }}/{{ item.f }}"
+    mode: "0755"
+  loop:
+    - {f: telemetry_retention.py, d: "{{ hermes_home }}/scripts"}
+    - {f: telemetry_retention.py, d: "{{ hermes_home }}/profiles/manager/scripts"}
+    - {f: disk_guard.py, d: "{{ hermes_home }}/scripts"}
+    # cron resolves the job's relative `script:` under the scripts dir of the
+    # home that OWNS the job (`_get_hermes_home()/scripts`, t_d2138f4f) — these
+    # wrappers are registered with a bare `cron create`, which targets the CLI
+    # user's DEFAULT home ({{ hermes_home }}), NOT {{ cron_hermes_home }}: on a
+    # host where the two differ (e.g. node-a) installing into the cron home
+    # would recreate this card's bug for these jobs.
+    - {f: disk_guard.py, d: "{{ hermes_home }}/profiles/manager/scripts"}
+  failed_when: false
+
+- name: Install telemetry-retention.sh wrapper (default home + manager mirror)
+  copy:
+    src: "{{ repo_dir }}/state/manager/scripts/telemetry-retention.sh"
+    dest: "{{ item }}/telemetry-retention.sh"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+
+- name: Deploy retention policy (state/fleet -> ~/.hermes/bot)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/bot/{{ item }}"
+    mode: "0644"
+  loop: [telemetry_retention.json]
+  failed_when: false
+
+# --- Disk guard: base policy + per-node thresholds + offload store -----------
+# The legacy global 20G/12G watermark let a node sit at 97% before anything ran.
+# warn/critical now come from state/fleet/disk_guard_nodes.json (raised per node;
+# fallback disk_warn_gb/disk_critical_gb from the reserve), and the node's
+# declared store enables the cold-data offload tier.
+- name: Load per-node guard thresholds (config-as-code)
+  ansible.builtin.set_fact:
+    disk_guard_node: >-
+      {{ (lookup('file', repo_dir + '/state/fleet/disk_guard_nodes.json') | from_json)[inventory_hostname]
+         | default((lookup('file', repo_dir + '/state/fleet/disk_guard_nodes.json') | from_json)['default']) }}
+  failed_when: false
+
+# Fail closed: the offload ladder may only fire where the cold store is
+# actually adopted AND its sentinel exists. On 2026-11-03 the base policy said
+# `offload_on_critical: true` fleet-wide while node-f had no /mnt/cw-store, so the
+# guard tried to offload onto a missing mount during a disk-full event. A
+# missing sentinel (store absent, unmounted, or not yet seeded) means "off".
+- name: Stat the offload-store sentinel (offload requires a real store)
+  ansible.builtin.stat:
+    path: "{{ disk_offload_store_mount | default('/mnt/cw-store') }}/{{ disk_offload_store_sentinel | default('.cw-store') }}"
+  register: disk_offload_sentinel_stat
+  failed_when: false
+
+- name: Decide whether the offload ladder may run (enabled AND sentinel present)
+  ansible.builtin.set_fact:
+    disk_offload_ready: >-
+      {{ (disk_offload_store_enabled | default(false) | bool)
+         and (disk_offload_sentinel_stat.stat.exists | default(false) | bool) }}
+
+- name: Render the disk guard policy (base + per-node thresholds + offload store)
+  copy:
+    dest: "{{ hermes_home }}/bot/disk_guard.json"
+    mode: "0644"
+    content: >-
+      {{ (lookup('file', repo_dir + '/state/fleet/disk_guard.json') | from_json)
+         | combine({'warn_gb': disk_guard_node.warn_gb | default(disk_warn_gb) | int,
+                    'critical_gb': disk_guard_node.critical_gb | default(disk_critical_gb) | int,
+                    'offload_on_critical': disk_offload_ready | bool,
+                    'offload_store_mount': (disk_offload_store_mount | default('')) if (disk_offload_ready | bool) else ''})
+         | to_nice_json }}
+  failed_when: false
+
+- name: Install disk_offload.py + offload_guard.py (default home + manager mirror)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item.f }}"
+    dest: "{{ item.d }}/{{ item.f }}"
+    mode: "0755"
+  loop:
+    - {f: disk_offload.py, d: "{{ hermes_home }}/scripts"}
+    - {f: offload_guard.py, d: "{{ hermes_home }}/scripts"}
+    - {f: disk_offload.py, d: "{{ hermes_home }}/profiles/manager/scripts"}
+    - {f: offload_guard.py, d: "{{ hermes_home }}/profiles/manager/scripts"}
+  failed_when: false
+
+- name: Install disk_survey.py (the offload tier's source; default home + manager mirror)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/disk_survey.py"
+    dest: "{{ item }}/disk_survey.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Render the disk survey policy (cold_dirs feed the offload tier)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/disk_survey.json"
+    dest: "{{ hermes_home }}/bot/disk_survey.json"
+    mode: "0644"
+  failed_when: false
+
+- name: Render the offload policy (enabled iff the external store is adopted)
+  copy:
+    dest: "{{ hermes_home }}/bot/disk_offload.json"
+    mode: "0644"
+    content: >-
+      {{ (lookup('file', repo_dir + '/state/fleet/disk_offload.json') | from_json)
+         | combine({'enabled': (disk_offload_store_enabled | default(false) | bool),
+                    'store_mount': disk_offload_store_mount | default(''),
+                    'store_sentinel': disk_offload_store_sentinel | default('.cw-store')})
+         | to_nice_json }}
+  failed_when: false
+
+# --- Phase B: offload INACTIVE worker profiles (~/.hermes/profiles/<name>) ----
+- name: Install profile_offload.py (default home + manager mirror)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/profile_offload.py"
+    dest: "{{ item }}/profile_offload.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Render the profile-offload policy (enabled iff the external store is adopted)
+  copy:
+    dest: "{{ hermes_home }}/bot/profile_offload.json"
+    mode: "0644"
+    content: >-
+      {{ (lookup('file', repo_dir + '/state/fleet/profile_offload.json') | from_json)
+         | combine({'enabled': (disk_offload_store_enabled | default(false) | bool),
+                    'store_mount': disk_offload_store_mount | default(''),
+                    'store_sentinel': disk_offload_store_sentinel | default('.cw-store')})
+         | to_nice_json }}
+  failed_when: false
+
+- name: Check whether the profile-offload cron is registered
+  shell: "{{ hermes_bin }} cron list 2>/dev/null | grep -q 'profile-offload' && echo present || echo absent"
+  register: po_cron
+  changed_when: false
+  failed_when: false
+
+- name: Register profile-offload cron (weekly Sun 04:50; inactive profiles only)
+  command: >-
+    {{ hermes_bin }} cron create --no-agent --script profile_offload.py
+    --name profile-offload --deliver local "50 4 * * 0"
+  when: "'present' not in (po_cron.stdout | default(''))"
+  changed_when: true
+  failed_when: false
+
+- name: Check whether the telemetry-retention cron is registered
+  shell: "{{ hermes_bin }} cron list 2>/dev/null | grep -q 'telemetry-retention' && echo present || echo absent"
+  register: retention_cron
+  changed_when: false
+  failed_when: false
+
+- name: Register telemetry-retention cron (weekly Mon 04:40; bounded + VACUUM)
+  command: >-
+    {{ hermes_bin }} cron create --no-agent --script telemetry-retention.sh
+    --name telemetry-retention --deliver local "40 4 * * 1"
+  when: "'present' not in (retention_cron.stdout | default(''))"
+  changed_when: true
+  failed_when: false
+
+- name: Check whether the disk-guard cron is registered
+  shell: "{{ hermes_bin }} cron list 2>/dev/null | grep -q 'disk-guard' && echo present || echo absent"
+  register: guard_cron
+  changed_when: false
+  failed_when: false
+
+- name: Register disk-guard cron (hourly free-space watermark/alert)
+  command: >-
+    {{ hermes_bin }} cron create --no-agent --script disk_guard.py
+    --name disk-guard --deliver local "7 * * * *"
+  when: "'present' not in (guard_cron.stdout | default(''))"
+  changed_when: true
+  failed_when: false
+
+- name: Ensure a registered disk-guard cron is not left paused
+  # `cron create` is skipped when the job already exists, so a paused guard
+  # stayed paused forever — the blind spot behind the 2026-11-03 0-byte disk.
+  command: "{{ hermes_bin }} cron resume disk-guard"
+  when: "'present' in (guard_cron.stdout | default(''))"
+  changed_when: false
+  failed_when: false
+
+# --- Recurring orphan-worktree quarantine (moves to node-b, 1-year) ------------
+- name: Install worktree_quarantine.py (fleet + manager scripts)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/worktree_quarantine.py"
+    dest: "{{ item }}/worktree_quarantine.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Install worktree-quarantine.sh wrapper (default home + manager mirror)
+  copy:
+    src: "{{ repo_dir }}/state/manager/scripts/worktree-quarantine.sh"
+    dest: "{{ item }}/worktree-quarantine.sh"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+
+- name: Deploy worktree-quarantine policy (state/fleet -> ~/.hermes/bot)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/worktree_quarantine.json"
+    dest: "{{ hermes_home }}/bot/worktree_quarantine.json"
+    mode: "0644"
+  failed_when: false
+
+- name: Check whether the worktree-quarantine cron is registered
+  shell: "{{ hermes_bin }} cron list 2>/dev/null | grep -q 'worktree-quarantine' && echo present || echo absent"
+  register: wq_cron
+  changed_when: false
+  failed_when: false
+
+- name: Register worktree-quarantine cron (weekly Sun 04:20; safe no-op if remote down)
+  command: >-
+    {{ hermes_bin }} cron create --no-agent --script worktree-quarantine.sh
+    --name worktree-quarantine --deliver local "20 4 * * 0"
+  when: "'present' not in (wq_cron.stdout | default(''))"
+  changed_when: true
+  failed_when: false
+
+# --- Accumulated ~/worktrees reclaim (2026-10-08) ----------------------------
+# ~/worktrees accumulates registered git worktrees that no job removed: the
+# task-lifecycle orphan GC was notify-only, and worktree_quarantine.py exempts
+# registered worktrees. worktree-gc.py removes only trees that are older than
+# the age gate, unreferenced, clean of tracked mods, untracked-build-only, and
+# whose HEAD is on a remote; `git worktree remove` keeps the commits. On
+# 2026-10-08 this reclaimed 482 trees / 42.7 GB (disk 99% -> 82%).
+- name: Install worktree-gc.py (default home + manager mirror)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/operator/worktree-gc.py"
+    dest: "{{ item }}/worktree-gc.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+# task-lifecycle-governor.py owns the orphan-worktree GC (now delegating to
+# worktree-gc.py). No role installed it before 2026-10-08, so the live copy
+# could not be redeployed from source; this pins it to scripts/fleet/.
+- name: Install task-lifecycle-governor.py (default home + manager mirror)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/task-lifecycle-governor.py"
+    dest: "{{ item }}/task-lifecycle-governor.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+# NOTE: the reclaim cron itself is a raw user-crontab line (like the legacy
+# worktree-build-artifact-reaper.sh line), so no Ansible cron resource is used:
+#   35 4 * * * bulk-serial.sh /bin/sh -c ".../worktree-gc.py --execute --min-age-hours 24 --json"
+# Installed live 2026-10-08; output at ~/.hermes/logs/worktree-gc.log.
+
+# --- Review->fix automation tools (2026-09-20) -------------------------------
+- name: Install review->fix automation tools (fleet + manager scripts)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item.f }}"
+    dest: "{{ item.d }}/{{ item.f }}"
+    mode: "0755"
+  loop:
+    - {f: blocked_recheck.py,        d: "{{ hermes_home }}/scripts"}
+    - {f: blocked_recheck.py,        d: "{{ hermes_home }}/profiles/manager/scripts"}
+    - {f: review_fix_emit.py,        d: "{{ hermes_home }}/scripts"}
+    - {f: review_fix_emit.py,        d: "{{ hermes_home }}/profiles/manager/scripts"}
+    - {f: provider_outage_review.py, d: "{{ hermes_home }}/scripts"}
+  failed_when: false
+
+- name: Deploy review-automation policies (state/fleet -> ~/.hermes/bot)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/bot/{{ item }}"
+    mode: "0644"
+  loop: [dispatch_granularity.json, provider_outage_review.json]
+  failed_when: false
+
+- name: Check whether the blocked-recheck cron is registered
+  shell: "{{ hermes_bin }} cron list 2>/dev/null | grep -q 'blocked-recheck' && echo present || echo absent"
+  register: br_cron
+  changed_when: false
+  failed_when: false
+
+- name: Register blocked-recheck cron (*/30; releases completion-pending cards)
+  command: >-
+    {{ hermes_bin }} cron create --no-agent --script blocked_recheck.py
+    --name blocked-recheck --deliver local "*/30 * * * *"
+  when: "'present' not in (br_cron.stdout | default(''))"
+  changed_when: true
+  failed_when: false
+
+# --- TMPDIR hygiene + cold-store backup (2026-09-30) -------------------------
+# /tmp on these hosts is a small usrquota'd RAM tmpfs; fleet tasks that default
+# to ${TMPDIR:-/tmp} filled it (Disk quota exceeded). Redirect scratch to a
+# disk-backed TMPDIR and purge stale scratch hourly.
+
+- name: Install tmp hygiene script
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/hermes_tmp_hygiene.sh"
+    dest: "{{ hermes_home }}/scripts/hermes_tmp_hygiene.sh"
+    mode: "0755"
+  failed_when: false
+
+- name: Ensure fleet TMPDIR directory exists
+  ansible.builtin.file:
+    path: "{{ home_dir }}/.cache/hermes/tmp"
+    state: directory
+    mode: "0700"
+
+# The environment.d dir does not exist on a fresh node; without it the copy
+# below fails ("Destination directory does not exist") and aborts the rest of
+# the role (observed on node-e/node-f/node-g, 2026-10-12).
+- name: Ensure the systemd user environment.d dir exists
+  ansible.builtin.file:
+    path: "{{ home_dir }}/.config/environment.d"
+    state: directory
+    mode: "0755"
+
+- name: Set fleet TMPDIR for user systemd services
+  ansible.builtin.copy:
+    dest: "{{ home_dir }}/.config/environment.d/10-hermes-tmp.conf"
+    mode: "0644"
+    content: "TMPDIR={{ home_dir }}/.cache/hermes/tmp\n"
+
+- name: Install tmp-hygiene user units
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - hermes-tmp-hygiene.service
+    - hermes-tmp-hygiene.timer
+
+- name: Enable tmp-hygiene timer
+  ansible.builtin.shell: "timeout 60 systemctl --user enable --now hermes-tmp-hygiene.timer"
+  changed_when: false
+  failed_when: false
+
+# Cold-store (restic) backup + replication on the manager host.
+- name: Install fleet-store-backup script
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/fleet-store-backup.sh"
+    dest: "{{ hermes_home }}/scripts/fleet-store-backup.sh"
+    mode: "0755"
+  when: hermes_home == cron_hermes_home or fleet_node == 'node-a'
+  failed_when: false
+
+- name: Install fleet-store-backup units
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - fleet-store-backup.service
+    - fleet-store-backup.timer
+  when: fleet_node == 'node-a'
+  failed_when: false
+
+- name: Enable fleet-store-backup timer
+  ansible.builtin.shell: "timeout 60 systemctl --user enable --now fleet-store-backup.timer"
+  when: fleet_node == 'node-a'
+  changed_when: false
+  failed_when: false
+
+# --- safe-tier docker reclaim (2026-10-09) ----------------------------------
+# WHY: the TollGate VPS reached 92% (8.5G free) carrying 17.0GB of reclaimable
+# docker space, and the then-current reclaim used `docker image prune -f`
+# (DANGLING ONLY) which freed NOTHING — 0 images were dangling. The space was
+# unused-but-TAGGED images: superseded per-commit preview builds (7 x
+# market-app:<sha>, ~2GB each). `-a` is the tier that actually reclaims it and is
+# still safe: such images are regenerable (rebuild/re-pull), a stopped container
+# still protects its image, and named volumes in use are never touched.
+# Measured effect on node-d: 90G -> 75G used, 92% -> 76% (8.5G -> 24G free).
+# /opt/tollgate/backups is REPORTED, never deleted: its retention is an operator
+# policy decision, not an automated reclaim.
+- name: Install docker_reclaim (safe-tier docker reclaim; report-only by default)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/docker_reclaim.sh"
+    dest: "{{ item }}/docker_reclaim.sh"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Install docker-reclaim cron wrapper
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/docker-reclaim-cron.sh"
+    dest: "{{ item }}/docker-reclaim-cron.sh"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+# Register the WRAPPER, never docker_reclaim.sh directly: `cron create --script`
+# accepts a script NAME with no arguments, so pointing at the script itself runs
+# its REPORT-ONLY default — a weekly no-op that looks like it worked (defect
+# caught 2026-10-09 on the TollGate VPS). The wrapper passes --apply.
+- name: Register docker-reclaim cron (weekly, safe tier, applies via wrapper)
+  ansible.builtin.shell: >-
+    timeout 120 "{{ hermes_bin }}" cron list 2>/dev/null | grep -q 'docker-reclaim'
+    || timeout 120 "{{ hermes_bin }}" cron create --no-agent
+       --script docker-reclaim-cron.sh --name docker-reclaim --deliver local
+       "50 4 * * 1" 2>/dev/null || true
+  changed_when: false
+  failed_when: false

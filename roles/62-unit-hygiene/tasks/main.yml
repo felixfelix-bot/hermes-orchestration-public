@@ -1,0 +1,106 @@
+---
+# 62-unit-hygiene — mask deprecated / crash-looping systemd USER units.
+#
+# Why mask rather than delete: `systemctl --user mask` is the reversible,
+# declarative form (a /dev/null symlink in ~/.config/systemd/user). Ansible's
+# `systemd` module cannot mask, so this shells out with an explicit
+# XDG_RUNTIME_DIR — a non-login ssh session has no user bus by default.
+#
+# Field pitfall (hit on node-b, 2026-09-27): `systemctl mask` REFUSES to act when
+# a real unit file occupies the name ("Failed to mask unit: File '…' already
+# exists"), so on that box nothing was masked and the duplicate dispatcher kept
+# coming back. The file is therefore moved aside (preserving it) before masking
+# — never `mask --force`, which would destroy the original definition.
+- name: Ensure user systemd unit dir exists
+  file: { path: "{{ home_dir }}/.config/systemd/user", state: directory, mode: "0755" }
+
+# 2026-10-12 (pr/retire-local-inference): resolve the user runtime dir from the
+# ACTUAL uid. `ansible_user_uid | default(1000)` was 1000 on hosts whose user is
+# uid 1001, so every `systemctl --user` below ran against a non-existent bus,
+# returned EMPTY stdout, and the drift gate failed forever ("is '', expected
+# 'masked'"). `id -u` runs as the connecting (non-become) user → the real uid.
+- name: Resolve the target user's runtime dir
+  command: id -u
+  register: unit_hygiene_uid
+  changed_when: false
+  failed_when: false
+
+- name: Set the user runtime dir
+  set_fact:
+    unit_hygiene_runtime_dir: "/run/user/{{ unit_hygiene_uid.stdout | default('1000') | trim }}"
+
+- name: Normalize the mask list (inventory string vs role list)
+  set_fact:
+    unit_hygiene_units: >-
+      {{ (unit_hygiene_mask_user_units.split(',') | map('trim') | select() | list)
+         if (unit_hygiene_mask_user_units is string)
+         else unit_hygiene_mask_user_units }}
+
+- name: Look for a real unit file that would block masking
+  stat: { path: "{{ home_dir }}/.config/systemd/user/{{ item }}" }
+  loop: "{{ unit_hygiene_units }}"
+  register: unit_hygiene_files
+
+- name: Stop masked units before masking (a running unit cannot be masked)
+  systemd:
+    name: "{{ item }}"
+    state: stopped
+    scope: user
+  loop: "{{ unit_hygiene_units }}"
+  failed_when: false
+
+- name: Move an existing unit file aside (mask refuses to clobber a real file)
+  command: "mv {{ item.stat.path }} {{ item.stat.path }}.disabled-d166"
+  loop: "{{ unit_hygiene_files.results }}"
+  loop_control: { label: "{{ item.item }}" }
+  when:
+    - item.stat.exists | default(false)
+    - not (item.stat.islnk | default(false))
+  register: unit_hygiene_moved
+
+- name: Reload user systemd after moving unit files
+  systemd: { daemon_reload: true, scope: user }
+  when: unit_hygiene_moved.changed | default(false)
+
+- name: "Mask units (revert: systemctl --user unmask <unit>, then restore the .disabled-d166 file)"
+  command: "systemctl --user mask {{ item }}"
+  loop: "{{ unit_hygiene_units }}"
+  environment:
+    XDG_RUNTIME_DIR: "{{ unit_hygiene_runtime_dir }}"
+  register: unit_hygiene_mask
+  changed_when: "'Created symlink' in (unit_hygiene_mask.stdout | default(''))"
+  failed_when: false
+
+- name: Read back the mask state
+  command: "systemctl --user is-enabled {{ item }}"
+  loop: "{{ unit_hygiene_units }}"
+  environment:
+    XDG_RUNTIME_DIR: "{{ unit_hygiene_runtime_dir }}"
+  register: unit_hygiene_state
+  changed_when: false
+  failed_when: false
+
+- name: "Drift gate — every declared unit is masked (or genuinely absent)"
+  assert:
+    # 2026-10-12 (pr/retire-local-inference): a unit that does NOT exist on the
+    # host reads 'not-found' from `is-enabled`, not 'masked'. A not-found unit
+    # cannot run, so it already satisfies the hygiene intent (no duplicate
+    # standalone dispatcher) — accept it. Keep 'masked' strict for units that
+    # DO exist (a real, enabled duplicate must still be caught).
+    that: >-
+      'masked' in (item.stdout | default('')) or
+      'not-found' in (item.stdout | default(''))
+    fail_msg: "{{ item.item }} is '{{ item.stdout | default('?') }}', expected 'masked' or 'not-found'"
+  loop: "{{ unit_hygiene_state.results }}"
+  # --check never runs the read-back command (stdout empty ''), so the assert
+  # would abort EVERY check run on any host that has not applied yet — the
+  # deploy.sh pre-flight can therefore never go green (hit 2026-10-09:
+  # "hermes-dispatch-node-b.service is '', expected 'masked'" on a box where all
+  # three units are genuinely not-found/masked). Skip in check mode; the gate
+  # still enforces on every real apply.
+  when: not ansible_check_mode
+  loop_control: { label: "{{ item.item }}" }
+
+- name: Report unit hygiene
+  debug:
+    msg: "masked: {{ unit_hygiene_units | join(', ') }}"

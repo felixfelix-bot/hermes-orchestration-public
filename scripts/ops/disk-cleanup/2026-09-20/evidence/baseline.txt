@@ -1,0 +1,18 @@
+=== BASELINE 2026-09-20T20:26:21+02:00 ===
+/dev/nvme0n1p2 249792131072 219413123072 17615691776  93% /
+/dev/nvme0n1p2  233G  205G   17G  93% /
+--- target du before ---
+2.3G	/home/fleet/go/pkg/mod
+1.1G	/home/fleet/.rustup/tmp
+1.2G	/home/fleet/.bun/install/cache
+285M	/home/fleet/.cache/uv
+6.7M	/home/fleet/.cache/pip
+33M	/home/fleet/.cargo/registry/cache
+36M	/home/fleet/.cache/pre-commit
+18M	/home/fleet/.cache/virtualenv
+8.3M	/home/fleet/.npm/_cacache
+TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE
+Images          5         4         4.627GB   2.534GB (54%)
+Containers      4         4         8.371kB   0B (0%)
+Local Volumes   9         3         9.02GB    8.895GB (98%)
+Build Cache     13        0         67.54MB   67.54MB

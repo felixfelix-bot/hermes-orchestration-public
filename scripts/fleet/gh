@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Worker-scoped gh wrapper. Installed at ~/.hermes/bin/gh and prepended to
+# PATH only for fleet/gateway workers; operator shells keep /usr/bin/gh.
+set -euo pipefail
+REAL_GH="${HERMES_REAL_GH:-/usr/bin/gh}"
+if [ ! -x "$REAL_GH" ]; then
+  REAL_GH="$(command -v gh || true)"
+fi
+if [ -z "$REAL_GH" ]; then
+  echo "gh wrapper: real gh not found" >&2
+  exit 127
+fi
+case " $* " in
+  *" pr create "*)
+    python3 "$HOME/.hermes/scripts/pr_side_effect_gate.py" check || exit $?
+    ;;
+esac
+exec "$REAL_GH" "$@"

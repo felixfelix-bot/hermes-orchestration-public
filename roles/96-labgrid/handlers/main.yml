@@ -1,0 +1,35 @@
+---
+# Handlers here mutate RUNNING state, so none of them may run under
+# `ansible --check`. In check mode the template tasks that render the unit
+# files report `changed` but write nothing, so a restart handler fires against
+# a service that cannot exist yet and aborts the whole run:
+#
+#   RUNNING HANDLER [Restart labgrid coordinator]
+#   fatal: Could not find the requested service labgrid-coordinator: host
+#
+# deploy.sh runs `ansible --check` before applying, so an unguarded restart
+# handler makes every FIRST deploy of this role fail before it applies
+# anything. systemd's own `daemon_reload` is also state-changing and is
+# skipped for the same reason; the real run reloads and restarts.
+- name: Reload labgrid systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: not ansible_check_mode
+
+- name: Restart labgrid coordinator
+  ansible.builtin.systemd:
+    name: labgrid-coordinator
+    state: restarted
+  when: not ansible_check_mode
+
+- name: Restart labgrid exporter
+  ansible.builtin.systemd:
+    name: labgrid-exporter
+    state: restarted
+  when: not ansible_check_mode
+
+- name: Reload labgrid fips firewall
+  ansible.builtin.systemd:
+    name: fips-firewall
+    state: reloaded
+  when: not ansible_check_mode

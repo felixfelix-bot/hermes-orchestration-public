@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily repo consolidation archive sweep
+
+[Timer]
+OnCalendar={{ repo_consolidation_archive_schedule }}
+Persistent=true
+RandomizedDelaySec={{ repo_consolidation_timer_jitter | default(300) }}
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,53 @@
+---
+# Phase 2 — every member authorizes every other member's key, and learns the
+# fleet host keys (so no host-key prompt ever blocks an automated hop).
+
+- name: Build the mesh scan-target list (primary addresses)
+  ansible.builtin.set_fact:
+    mesh_scan_targets: >-
+      {{ (mesh_scan_targets | default([])) + [hostvars[h].ansible_host, h + '.fips'] }}
+  loop: "{{ groups[mesh_group] }}"
+  loop_control:
+    loop_var: h
+
+- name: Authorize every fleet member's key (all-to-all mesh)
+  ansible.posix.authorized_key:
+    user: "{{ hermes_operator_user }}"
+    key: "{{ hostvars[item].mesh_pub.content | b64decode }}"
+    state: present
+    comment: "{{ item }}@fleet (69-fleet-ssh-mesh)"
+  loop: "{{ groups[mesh_group] }}"
+  when:
+    - hostvars[item].mesh_pub is defined
+    - (hostvars[item].mesh_pub.content | default('')) | length > 0
+
+- name: Authorize the extra operator keys on every fleet member
+  ansible.posix.authorized_key:
+    user: "{{ hermes_operator_user }}"
+    key: "{{ item }}"
+    state: present
+  loop: "{{ mesh_extra_authorized_keys }}"
+  when: (mesh_extra_authorized_keys | default([])) | length > 0
+
+- name: Scan fleet host keys (controller side, once for the whole play)
+  ansible.builtin.command: "timeout 4 ssh-keyscan -T 3 {{ item }}"
+  loop: "{{ mesh_scan_targets | unique }}"
+  delegate_to: localhost
+  become: false
+  run_once: true
+  changed_when: false
+  failed_when: false
+  register: mesh_scan
+
+- name: Assemble the managed known_hosts block
+  ansible.builtin.set_fact:
+    mesh_known_hosts: "{{ mesh_scan.results | map(attribute='stdout') | select('string') | join('\n') }}"
+  run_once: true
+
+- name: Install the managed known_hosts block
+  ansible.builtin.blockinfile:
+    path: "{{ home_dir }}/.ssh/known_hosts"
+    create: true
+    mode: "0644"
+    marker: "# {mark} ANSIBLE MANAGED fleet mesh"
+    block: "{{ mesh_known_hosts }}"

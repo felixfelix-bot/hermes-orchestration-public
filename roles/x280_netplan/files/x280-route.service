@@ -1,0 +1,14 @@
+[Unit]
+Description=Persist the node-g Wi-Fi /32 route via wlp59s0
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/sys/class/net/wlp59s0
+
+[Service]
+Type=oneshot
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do /usr/sbin/ip link show dev wlp59s0 up >/dev/null 2>&1 && exit 0; sleep 2; done; exit 1'
+ExecStart=/usr/sbin/ip route replace 192.0.2.2.4/32 dev wlp59s0 scope link metric 50
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

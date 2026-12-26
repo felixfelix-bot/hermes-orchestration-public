@@ -1,0 +1,214 @@
+---
+# 76-remote-bootstrap — set up a worker machine for kanban dispatch from scratch.
+# Only runs on [workers] host group. Idempotent.
+#
+# UPDATED 2026-07-12: Replaced SSHFS mount approach with rsync-based sync.
+# SSHFS over Netbird caused SQLite corruption, 60ms RTT per DB query, and
+# circular data paths when combined with rsync. The rsync approach writes
+# to local ext4 disk — reliable, fast, no network dependency for DB reads.
+# See: hermes-orchestration/roles/76-remote-bootstrap/CHANGES.md
+
+# Fresh-host prerequisites: cron (needed by the cron module) + the ngit git
+# helper (git-remote-nostr) so the nostr:// clone below can work.
+- name: Ensure base packages (cron, git, curl)
+  apt:
+    name: [cron, git, curl]
+    state: present
+    update_cache: true
+  become: true
+  when: "'workers' in group_names"
+
+- name: Check for git-remote-nostr (ngit git helper)
+  command: which git-remote-nostr
+  register: ngit_check
+  changed_when: false
+  failed_when: false
+  when: "'workers' in group_names"
+
+- name: Install ngit helper when missing
+  shell: curl -Ls https://ngit.dev/install.sh | bash
+  when: "'workers' in group_names and ngit_check.rc != 0"
+
+# Clone hermes-orchestration on remote (via ngit). Use a direct `git clone`
+# rather than the git module: the module probes with `git ls-remote`, and the
+# ngit remote helper requires GIT_DIR which that probe doesn't set.
+- name: Clone/update hermes-orchestration on remote (ngit)
+  shell: |
+    set -e
+    DEST="{{ hermes_operator_home }}/hermes-orchestration"
+    URL="nostr://npub1redacted/relay.ngit.dev/hermes-orchestration"
+    if [ -d "$DEST/.git" ]; then
+      git -C "$DEST" fetch --all --prune || true
+      git -C "$DEST" reset --hard origin/HEAD || true
+    else
+      git clone "$URL" "$DEST"
+    fi
+  when: "'workers' in group_names"
+  failed_when: false  # ngit/relay may be unavailable; clone is best-effort
+  changed_when: false
+  environment:
+    PATH: "{{ hermes_operator_home }}/.local/bin:{{ ansible_env.PATH | default('/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin') }}"
+
+# Ensure .hermes directory structure exists
+- name: Ensure .hermes directories exist
+  file:
+    path: "{{ hermes_operator_home }}/.hermes/{{ item }}"
+    state: directory
+  loop:
+    - ""
+    - "kanban/boards"
+    - "profiles/manager"
+    - "profiles/worker-base"
+  when: "'workers' in group_names"
+
+# Clean up legacy SSHFS mounts and cron entries (migration safety)
+- name: Remove legacy SSHFS cron entries
+  cron:
+    name: "mount-kanban"
+    state: absent
+  when: "'workers' in group_names"
+
+- name: Remove legacy SSHFS cron entries (manual)
+  shell: |
+    crontab -l 2>/dev/null | grep -v 'mount-kanban\|kanban SSHFS' | crontab -
+    mv ~/mount-kanban.sh ~/mount-kanban.sh.DISABLED 2>/dev/null || true
+    # Unmount any active sshfs mounts
+    fusermount -uz ~/.hermes/kanban 2>/dev/null || true
+    fusermount -uz ~/.hermes/profiles/manager 2>/dev/null || true
+  when: "'workers' in group_names"
+  args:
+    removes: "{{ hermes_operator_home }}/mount-kanban.sh"
+
+# Kanban DB sync via rsync (manager → worker)
+# Runs on the MANAGER side, pushes to worker every 30 seconds.
+# This systemd service+timer is installed on the MANAGER, not the worker.
+- name: Deploy kanban-rsync service on MANAGER
+  copy:
+    content: |
+      [Unit]
+      Description=Sync kanban DBs to {{ inventory_hostname }} (LAN preferred, Netbird fallback)
+
+      [Service]
+      Type=oneshot
+      ExecStart=/bin/bash -c 'WORKER="{{ ansible_default_ipv4.address | default(worker_ip) }}"; for db in {{ hermes_operator_home }}/.hermes/kanban/boards/*/kanban.db; do board=$(basename $(dirname "$db")); mkdir -p {{ hermes_operator_home }}/.hermes/kanban/boards/$board 2>/dev/null; rsync -az --no-g -e "ssh -o ConnectTimeout=5" "$db" "{{ hermes_operator_user }}@${WORKER}:{{ hermes_operator_home }}/.hermes/kanban/boards/$board/kanban.db"; done'
+      TimeoutStartSec=60
+    dest: "{{ hermes_operator_home }}/.config/systemd/user/kanban-{{ inventory_hostname }}-sync.service"
+  when: "'manager' in group_names and (kanban_db_rsync_enabled | bool)"
+  delegate_to: localhost
+
+- name: Deploy kanban-rsync timer on MANAGER
+  copy:
+    content: |
+      [Unit]
+      Description=Sync kanban boards to {{ inventory_hostname }} every 30 seconds
+
+      [Timer]
+      OnBootSec=10
+      OnUnitActiveSec=30
+      AccuracySec=5
+
+      [Install]
+      WantedBy=timers.target
+    dest: "{{ hermes_operator_home }}/.config/systemd/user/kanban-{{ inventory_hostname }}-sync.timer"
+  when: "'manager' in group_names and (kanban_db_rsync_enabled | bool)"
+  delegate_to: localhost
+
+- name: Enable kanban-rsync timer on MANAGER
+  systemd:
+    name: "kanban-{{ inventory_hostname }}-sync.timer"
+    enabled: yes
+    state: started
+    scope: user
+    daemon_reload: yes
+  when: "'manager' in group_names and (kanban_db_rsync_enabled | bool)"
+  delegate_to: localhost
+
+# ADR-013 + D-121 P2: retire the per-worker kanban.db rsync for good.
+# Disabling is not enough — a disabled unit file is one `systemctl --user enable`
+# away from coming back, and `kanban-node-b-sync.{service,timer}` was still sitting
+# in ~/.config/systemd/user on node-a long after the rsync was declared
+# retired (found 2026-10-11, t_6d9e1199). Disable, then DELETE the unit files.
+# One writer per board; cross-node access goes through
+# scripts/fleet/kanban_remote.py (SSH wrapper) instead.
+- name: Retire legacy kanban-rsync timers (git-backed kanban now)
+  shell: |
+    for u in $(systemctl --user list-unit-files 'kanban-*-sync.timer' --no-legend 2>/dev/null | awk '{print $1}'); do
+      systemctl --user disable --now "$u" >/dev/null 2>&1 || true
+    done
+  changed_when: false
+  failed_when: false
+  when: not (kanban_db_rsync_enabled | bool)
+  delegate_to: localhost
+
+- name: Delete legacy kanban-rsync unit files (raw kanban.db rsync is retired)
+  file:
+    path: "{{ hermes_operator_home }}/.config/systemd/user/{{ item }}"
+    state: absent
+  loop:
+    - kanban-node-b-sync.service
+    - kanban-node-b-sync.timer
+  when: not (kanban_db_rsync_enabled | bool)
+  delegate_to: localhost
+
+- name: Reload the user systemd manager after removing legacy units
+  systemd:
+    daemon_reload: yes
+    scope: user
+  when: not (kanban_db_rsync_enabled | bool)
+  delegate_to: localhost
+
+# Worker profiles (local — NOT mounted from manager)
+- name: Ensure worker profile dirs exist
+  file:
+    path: "{{ hermes_operator_home }}/.hermes/profiles/{{ item }}"
+    state: directory
+    mode: "0700"
+  loop:
+    - worker-base
+  when: "'workers' in group_names"
+
+# State-sync systemd timer on remote (for remote state backup to ngit)
+- name: Deploy state-sync service on remote
+  copy:
+    content: |
+      [Unit]
+      Description=Hermes daily state sync (live→repo→ngit backup)
+      After=network-online.target
+      Wants=network-online.target
+      [Service]
+      Type=oneshot
+      ExecStart=%h/hermes-orchestration/scripts/sync/state-sync-cron.sh
+      Environment=HOME=%h
+      Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+      WorkingDirectory=%h/hermes-orchestration
+      StandardOutput=journal
+      StandardError=journal
+    dest: "{{ hermes_operator_home }}/.config/systemd/user/hermes-state-sync.service"
+  when: "'workers' in group_names"
+
+- name: Deploy state-sync timer on remote
+  copy:
+    content: |
+      [Unit]
+      Description=Daily Hermes state sync to ngit
+      [Timer]
+      OnCalendar=*-*-* 04:00:00
+      Persistent=true
+      RandomizedDelaySec=300
+      [Install]
+      WantedBy=timers.target
+    dest: "{{ hermes_operator_home }}/.config/systemd/user/hermes-state-sync.timer"
+  when: "'workers' in group_names"
+
+- name: Reload systemd on remote
+  command: systemctl --user daemon-reload
+  when: "'workers' in group_names"
+  changed_when: false
+
+- name: Enable state-sync timer on remote
+  systemd:
+    name: hermes-state-sync.timer
+    enabled: yes
+    state: started
+    scope: user
+  when: "'workers' in group_names"

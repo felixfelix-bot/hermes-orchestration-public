@@ -1,0 +1,23 @@
+---
+# 69-fleet-ssh-mesh — mutual (all-to-all) SSH trust across the fleet group.
+#
+# Reuses the per-node identity that 13-fleet-node-base already generates
+# (~/.ssh/id_fleet). This role only *distributes* public trust: every member
+# authorizes every other member's id_fleet pubkey and learns their host keys.
+#
+# Inventory-driven: add a host to the mesh group and re-run the playbook to
+# extend the mesh. Private keys never leave their host.
+
+# The per-node identity key file name (shared convention with role 13).
+fleet_node_key: "id_fleet"
+
+# Group whose members mutually trust each other (see inventory.ini).
+mesh_group: hermes
+
+# Extra operator keys trusted on EVERY mesh member (a workstation/operator key
+# that must be able to reach the whole fleet). One public-key string per entry.
+# Config-as-code: add the key here and re-run the playbook.
+mesh_extra_authorized_keys:
+  - "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQCWPozTWaaxn0o/X52kjdJ7M4TFtFxvKxPrJTusJx121a8Uf/ejWe64Fcdygz0WqrKVXjjkexKgYS8euKbpa3dhHMlvzJqrO699Tr16TVL1+IXA1sC3dophf/TyzSJB+duSfrS1tiG3aGi5XIaQM/2u61laK2NbD/HIWLaCF/yDXyDMMN64888RcldkRxamq7sZ5NwTZdXgRQwWB3oTVyvAwLMmTOfkcLunc9FSWgHvIPeBKmd7c/QJsUW8BpMMBFONeD8IKV/ppqF5t/v1qBv12HHKStJOoHkdnlQREFxXwEOwyl46ylN9Qlj6ns3BdhP+3pu4wlfGnK7Xwu23kC/P6nRQewdK88hESz80sY5TnGtvIczk4zQ+ILRnu95RTF1NMjLuF05C3ImMFmZaPo5uaLGn91sl9OhrFYpYnwQsmd7rbjWGjvW5KIqiOvFTuqu8a1BRF8Z4dylvjH9BVf0LGLNpDytA/iiPnS1LSBfbx4IJXo9VVqHRR2QWjhb3vcSK6DFKsVcv+R+fgbpUCMfCLkJji/3z+OjTXC7zP6XFfDi0kmK4P/qZALzferKCPssRi6xyzrsnoEFdMnOquJq8weQT2mjea1FUaoivqnpH1+Rf1/CpRu7qAEUwEn7bk6Ltf6ui2llSmNWvmgF5KOO4CCaRora6o8+Rwn+DZh6lBQ== operator@example.com"
+  # T14Gen5 operator laptop (admin@T14Gen5, 2026-10-20): reach the whole fleet mesh.
+  - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKOQASwfKTv8KYuNLA+hbrm0vWv7fUZnlLQQEzFiguG6 fleet@node-aRomblonMimaropa"

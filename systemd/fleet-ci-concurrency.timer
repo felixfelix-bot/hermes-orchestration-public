@@ -1,0 +1,11 @@
+[Unit]
+Description=Recalculate node-local ngit-ci concurrency every 5min (D-131)
+
+[Timer]
+OnBootSec=90
+OnUnitActiveSec=300
+AccuracySec=15
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,6 @@
+[Unit]
+Description=Auto-block kanban cards stuck in a spawn/reclaim loop
+
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/scripts/fleet_loop_guard.py --apply

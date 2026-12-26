@@ -1,0 +1,157 @@
+---
+# 77-hermes-agent tasks.
+
+- name: Stat the agent dir and venv
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ hermes_agent_dir }}"
+    - "{{ hermes_agent_dir }}/venv/bin/python"
+  register: ha_stat
+
+- name: Require an existing agent install + venv (never rebuild silently)
+  ansible.builtin.assert:
+    that:
+      - ha_stat.results[0].stat.isdir | default(false)
+      - ha_stat.results[1].stat.exists | default(false)
+    fail_msg: >-
+      {{ hermes_agent_dir }} or its venv is missing — refusing to bootstrap a
+      fresh agent install from this role (use the node bootstrap instead).
+
+- name: Upgrade block (stop -> converge -> deps -> migrate)
+  block:
+    - name: Stop services during the upgrade
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        scope: user
+        state: stopped
+      loop: "{{ hermes_agent_services }}"
+      failed_when: false
+
+    - name: One-time source backup (only when the tree was never a git checkout)
+      ansible.builtin.shell: |
+        cd "{{ hermes_agent_dir }}"
+        [ -d .git ] && { echo "skip: git checkout"; exit 0; }
+        [ "{{ hermes_agent_backup | bool }}" = "True" ] || { echo "skip: disabled"; exit 0; }
+        out="{{ hermes_home }}/hermes-agent.pre-upgrade-$(date +%Y%m%d-%H%M%S).tar.gz"
+        tar czf "$out" --exclude=./venv --exclude='*.pyc' --exclude=__pycache__ . \
+          && echo "backup: $out"
+      register: ha_backup
+      changed_when: "'backup:' in ha_backup.stdout"
+      failed_when: false
+
+    - name: Converge the checkout to fork/{{ hermes_agent_ref }}
+      ansible.builtin.shell: |
+        set -eu
+        cd "{{ hermes_agent_dir }}"
+        boot=no
+        if [ ! -d .git ]; then
+          git init -q
+          git config user.email fleet@localhost
+          git config user.name fleet
+          boot=yes
+        fi
+        git remote get-url fork >/dev/null 2>&1 || git remote add fork "{{ hermes_agent_fork_url }}"
+        git remote set-url fork "{{ hermes_agent_fork_url }}"
+        before=$(git rev-parse HEAD 2>/dev/null || echo none)
+        # A `.git` with an unborn HEAD (a killed first run) is still a bootstrap.
+        [ "$before" = "none" ] && boot=yes
+        # Always shallow: far faster on degraded disks and the runtime needs no
+        # history. (role 51 may un-shallow later; harmless either way.)
+        git fetch -q --depth 1 fork "{{ hermes_agent_ref }}"
+        git reset --hard "fork/{{ hermes_agent_ref }}" >/dev/null
+        after=$(git rev-parse HEAD)
+        if [ "$boot" = yes ]; then
+          echo "BOOTSTRAP ${after}"
+        elif [ "$before" != "$after" ]; then
+          echo "FF $(echo "$before" | cut -c1-10) -> $(echo "$after" | cut -c1-10)"
+        else
+          echo "UP-TO-DATE $(echo "$after" | cut -c1-10)"
+        fi
+      register: ha_pin
+      changed_when: >-
+        'FF ' in ha_pin.stdout or ha_pin.stdout.startswith('BOOTSTRAP')
+
+    - name: Sync Python deps (uv preferred, pip fallback)
+      ansible.builtin.shell: |
+        set -u
+        V="{{ hermes_agent_dir }}/venv/bin/python"
+        UV=""
+        command -v uv >/dev/null 2>&1 && UV="$(command -v uv)"
+        [ -z "$UV" ] && [ -x "{{ home_dir }}/.local/bin/uv" ] && UV="{{ home_dir }}/.local/bin/uv"
+        if [ -n "$UV" ]; then
+          if "$UV" pip install -e . --python "$V" >/tmp/ha-uv.log 2>&1; then
+            echo "OK uv"; exit 0
+          fi
+          echo "uv failed (see /tmp/ha-uv.log); falling back to pip"
+        fi
+        "$V" -m pip install -e . --disable-pip-version-check --no-input \
+          && echo "OK pip"
+      args:
+        chdir: "{{ hermes_agent_dir }}"
+      register: ha_pip
+      changed_when: "'OK ' in (ha_pip.stdout | default(''))"
+      when: ha_pin.changed
+      failed_when: false
+
+    - name: Config migrate (idempotent, best-effort)
+      ansible.builtin.command: "{{ hermes_bin }} config migrate"
+      register: ha_migrate
+      changed_when: false
+      failed_when: false
+
+    # Switching a node from a non-editable pip install to the editable checkout
+    # leaves the old top-level package dirs in site-packages. If they lack an
+    # __init__.py they become namespace packages that SHADOW the repo and break
+    # `from hermes_cli import __version__` (seen on node-b after the v0.17->v0.20
+    # upgrade). Move them aside so the editable finder wins.
+    - name: Remove stale package dirs that shadow the editable install
+      ansible.builtin.shell: |
+        set -u
+        V="{{ hermes_agent_dir }}/venv/bin/python"
+        SP="$("$V" -c 'import site; print(site.getsitepackages()[0])')"
+        ts=$(date +%Y%m%d-%H%M%S)
+        moved=""
+        for d in hermes_cli agent gateway tools plugins hermes_agent; do
+          if [ -e "$SP/$d" ] && [ ! -f "$SP/$d/__init__.py" ]; then
+            dest="{{ hermes_agent_dir }}/venv/.stale-shadow-$ts"
+            mkdir -p "$dest"
+            mv "$SP/$d" "$dest/" && moved="$moved $d"
+          fi
+        done
+        if [ -n "$moved" ]; then echo "CLEANED:$moved"; else echo "clean"; fi
+      register: ha_clean
+      changed_when: "'CLEANED' in (ha_clean.stdout | default(''))"
+      failed_when: false
+  always:
+    - name: Start services
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        scope: user
+        state: started
+        enabled: true
+      loop: "{{ hermes_agent_services }}"
+      failed_when: false
+
+    - name: Verify version + session attribution
+      ansible.builtin.shell: |
+        "{{ hermes_bin }}" --version 2>&1 | head -1
+        if [ -f "{{ hermes_agent_dir }}/agent/session_attribution.py" ]; then
+          echo "attribution: present"
+          "{{ hermes_agent_dir }}/venv/bin/python" -c \
+            "import agent.session_attribution" && echo "import: ok"
+        else
+          echo "attribution: MISSING"
+        fi
+      register: ha_verify
+      changed_when: false
+      failed_when: false
+
+    - name: Upgrade result
+      ansible.builtin.debug:
+        msg:
+          - "pin:    {{ ha_pin.get('stdout', 'n/a') if ha_pin is mapping else 'n/a' }}"
+          - "backup: {{ ha_backup.get('stdout', 'n/a') if ha_backup is mapping else 'n/a' }}"
+          - "pip:    {{ ha_pip.get('stdout', 'n/a') if ha_pip is mapping else 'n/a' }}"
+          - "shadow: {{ ha_clean.get('stdout', 'n/a') if ha_clean is mapping else 'n/a' }}"
+          - "verify: {{ ha_verify.get('stdout_lines', []) if ha_verify is mapping else [] }}"

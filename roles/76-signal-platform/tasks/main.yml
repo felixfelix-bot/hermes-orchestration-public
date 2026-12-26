@@ -1,0 +1,120 @@
+---
+# 76-signal-platform — single-owner gateway Signal platform (D-129, one voice).
+#
+# Ownership is data: `fleet_signal_enabled=true` on exactly one node (node-f).
+# The owner runs signal-cli + renders the gateway Signal env drop-in; every
+# other node keeps the binary but has the drop-in removed, the daemon stopped,
+# and the manager .env SIGNAL_* keys commented — so the gateway cannot load the
+# Signal adapter. This removes the receive-socket contention that made the
+# operator channel flap ("Connection closed unexpectedly, reconnecting").
+- name: Load versioned signal-platform config
+  ansible.builtin.set_fact:
+    signal_platform: "{{ lookup('file', repo_dir + '/state/fleet/signal_platform.json') | from_json }}"
+
+- name: Ensure gateway drop-in directory exists
+  file:
+    path: "{{ home_dir }}/.config/systemd/user/hermes-gateway.service.d"
+    state: directory
+    mode: "0755"
+
+# ── Owner path: render the Signal platform env + run the daemon ──────────────
+- name: Render gateway Signal platform drop-in (owner)
+  copy:
+    dest: "{{ home_dir }}/.config/systemd/user/hermes-gateway.service.d/20-signal.conf"
+    content: |
+      [Service]
+      # Managed by roles/76-signal-platform (config-as-code). Source: state/fleet/signal_platform.json
+      Environment=SIGNAL_HTTP_URL={{ signal_platform_http_url }}
+      Environment=SIGNAL_ACCOUNT={{ signal_platform.account }}
+      Environment=SIGNAL_ALLOWED_USERS={{ signal_platform.allowed_users }}
+      Environment="SIGNAL_GROUP_ALLOWED_USERS={{ signal_platform.group_allowed_users }}"
+      Environment=SIGNAL_GROUP_ADMIN_SENDERS={{ signal_platform.group_admin_senders }}
+      Environment=SIGNAL_HOME_CHANNEL={{ signal_platform.home_channel }}
+      Environment=SIGNAL_REQUIRE_MENTION={{ signal_platform.require_mention | default(false) | bool | lower }}
+    mode: "0644"
+  when: fleet_signal_enabled | bool
+  notify: [signal-platform-reload, signal-platform-restart-gateway]
+
+- name: Enable + start signal-cli daemon (owner)
+  systemd: { name: signal-cli.service, enabled: true, state: started, scope: user }
+  when: fleet_signal_enabled | bool
+  failed_when: false
+  notify: [signal-platform-reload, signal-platform-restart-gateway]
+
+- name: Enable + start signal-cli watchdog timer (owner)
+  systemd: { name: signal-cli-watchdog.timer, enabled: true, state: started, scope: user }
+  when: fleet_signal_enabled | bool
+  failed_when: false
+
+# ── Non-owner path: tear the platform down ───────────────────────────────────
+- name: Remove gateway Signal platform drop-in (non-owner)
+  file:
+    path: "{{ home_dir }}/.config/systemd/user/hermes-gateway.service.d/20-signal.conf"
+    state: absent
+  when: not (fleet_signal_enabled | bool)
+  notify: [signal-platform-reload, signal-platform-restart-gateway]
+
+- name: Disable + stop signal-cli daemon (non-owner)
+  systemd: { name: signal-cli.service, enabled: false, state: stopped, scope: user }
+  when: not (fleet_signal_enabled | bool)
+  failed_when: false
+  notify: [signal-platform-reload, signal-platform-restart-gateway]
+
+- name: Disable + stop signal-cli watchdog timer (non-owner)
+  systemd: { name: signal-cli-watchdog.timer, enabled: false, state: stopped, scope: user }
+  when: not (fleet_signal_enabled | bool)
+  failed_when: false
+
+- name: Disable + stop signal-cli watchdog service (non-owner)
+  systemd: { name: signal-cli-watchdog.service, enabled: false, state: stopped, scope: user }
+  when: not (fleet_signal_enabled | bool)
+  failed_when: false
+
+# ── Manager .env SIGNAL_* (defence in depth: silence the second env source) ──
+- name: Stat manager .env
+  stat: { path: "{{ hermes_home }}/profiles/manager/.env" }
+  register: mgr_env
+
+- name: Comment SIGNAL_* in manager .env (non-owner)
+  replace:
+    path: "{{ hermes_home }}/profiles/manager/.env"
+    regexp: "^{{ item }}="
+    replace: "#{{ item }}="
+  loop: [SIGNAL_HTTP_URL, SIGNAL_ACCOUNT]
+  when: (not (fleet_signal_enabled | bool)) and mgr_env.stat.exists
+  notify: [signal-platform-reload, signal-platform-restart-gateway]
+
+- name: Uncomment SIGNAL_* in manager .env (owner)
+  replace:
+    path: "{{ hermes_home }}/profiles/manager/.env"
+    regexp: "^#{{ item }}="
+    replace: "{{ item }}="
+  loop: [SIGNAL_HTTP_URL, SIGNAL_ACCOUNT]
+  when: (fleet_signal_enabled | bool) and mgr_env.stat.exists
+  notify: [signal-platform-reload, signal-platform-restart-gateway]
+
+# ── Allowlist in the profile-scoped env (multiplex gate reads this) ──────────
+# Under gateway.multiplex_profiles the pre-routing auth gate reads the owning
+# profile's .env via platform_gate_env(), NOT the systemd drop-in's
+# Environment=. Mirror the allowlist into the default scope and the manager
+# profile so a DM from an approved number is not turned into a pairing code
+# after a gateway restart.
+- name: Ensure Signal DM allowlist in the default gateway env (owner)
+  ansible.builtin.lineinfile:
+    path: "{{ hermes_home }}/.env"
+    regexp: '^SIGNAL_ALLOWED_USERS='
+    line: "SIGNAL_ALLOWED_USERS={{ signal_platform.allowed_users }}"
+    create: true
+    mode: "0600"
+  when: fleet_signal_enabled | bool
+  notify: [signal-platform-reload, signal-platform-restart-gateway]
+
+- name: Ensure Signal DM allowlist in the manager env (owner)
+  ansible.builtin.lineinfile:
+    path: "{{ hermes_home }}/profiles/manager/.env"
+    regexp: '^#?SIGNAL_ALLOWED_USERS='
+    line: "SIGNAL_ALLOWED_USERS={{ signal_platform.allowed_users }}"
+    create: false
+    mode: "0600"
+  when: (fleet_signal_enabled | bool) and mgr_env.stat.exists
+  notify: [signal-platform-reload, signal-platform-restart-gateway]

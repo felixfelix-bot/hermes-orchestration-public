@@ -1,0 +1,12 @@
+[Unit]
+Description=Re-evaluate egress path every 2min (D-136)
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=120
+AccuracySec=10
+RandomizedDelaySec=20
+Persistent=true
+
+[Install]
+WantedBy=timers.target

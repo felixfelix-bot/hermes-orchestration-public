@@ -1,0 +1,10 @@
+[Unit]
+Description=Export public kanban board space every 5 min (D-126)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

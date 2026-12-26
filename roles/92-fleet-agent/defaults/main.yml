@@ -1,0 +1,50 @@
+---
+# 92-fleet-agent — per-node telemetry + heartbeat publisher (P2, fleet nostr
+# control plane). The node publishes its OWN live state to its OWN relay
+# (role 91-fleet-relay), reachable only over the FIPS mesh.
+#
+# **Netns note (Option A, P1).** The upstream jmcorgan/fips
+# `examples/sidecar-nostr-relay` runs its own FIPS daemon in a private netns.
+# Fleet nodes do NOT: 91-fleet-relay rides the node's EXISTING mesh
+# (`03-fips-mesh`) and the node's EXISTING fleet key, so there is exactly ONE
+# namespace on the node, and "run inside the FIPS netns" reduces to "run on the
+# node". The agent is a native systemd user unit — no container, no second
+# netns. See README.md.
+#
+# Data-driven (ADR-012): every value below is a real knob, not a literal.
+fleet_agent_enabled: true
+
+# Publish cadence. Also the swap/bandwidth sampling window (the agent refreshes
+# the collector with ExecStartPre, so consecutive ticks are the delta source).
+fleet_agent_interval_s: 120
+
+# --- what gets deployed ----------------------------------------------------
+fleet_agent_script: fleet_agent.py
+fleet_agent_collector: fleet_health.py
+fleet_agent_service: fleet-agent.service
+fleet_agent_timer: fleet-agent.timer
+
+# --- the event contract ----------------------------------------------------
+# One addressable (NIP-33) kind for both events, distinguished by the `d` tag:
+#   d=fleet/status/<node>     full telemetry
+#   d=fleet/heartbeat/<node>  liveness + status_age_s
+fleet_agent_event_kind: 30078
+fleet_agent_status_d: "fleet/status/{{ fleet_agent_node_id }}"
+
+# --- identity --------------------------------------------------------------
+# The agent signs with the node's EXISTING fleet identity (the same key role 91
+# publishes its outbox with). The nsec stays on the node and is never templated
+# into the repo, never logged.
+fleet_agent_node_id: "{{ fleet_node | default(ansible_hostname) }}"
+fleet_agent_nsec_path: "{{ home_dir }}/.hermes/keys/hermes-ops/{{ fleet_agent_node_id }}.nsec"
+
+# --- relay (the mesh edge role 91 binds) -----------------------------------
+fleet_agent_relay_port: 80
+fleet_agent_nak_bin: /usr/local/bin/nak
+
+# --- converge-time verification (gate 6) -----------------------------------
+# Publish once now and read the event back off the relay. `--limit node-e ...` must
+# fail if the node cannot actually serve its own telemetry.
+fleet_agent_verify: true
+fleet_agent_readback_retries: 6
+fleet_agent_readback_delay: 4

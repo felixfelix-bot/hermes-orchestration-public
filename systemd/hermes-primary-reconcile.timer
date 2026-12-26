@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the primary mirror reconcile every 15min
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=900s
+AccuracySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

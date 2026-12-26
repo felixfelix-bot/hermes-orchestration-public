@@ -1,0 +1,245 @@
+---
+# Focused, fail-closed toolchain converge. No services are restarted.
+- name: Ensure Debian/Ubuntu proteomics runner
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] == "Debian"
+    fail_msg: "85-proteomics-runner supports Debian/Ubuntu only."
+
+- name: Ensure the apt keyring directory exists
+  ansible.builtin.file:
+    path: "{{ proteomics_r_apt_keyring }}"
+    state: directory
+    mode: "0755"
+
+- name: Install the CRAN apt signing key (shipped in the role, never fetched)
+  ansible.builtin.copy:
+    src: cran.asc
+    dest: "{{ proteomics_r_apt_key }}"
+    mode: "0644"
+  # Provenance: files/cran.asc was fetched from proteomics_r_apt_key_url and its
+  # sha256 is pinned by tests/test_proteomics_runner_role.py
+  # (ffa734347fd95fd7393f575448ba5e52cf3137067db77224d4857863351e4e8f, 2200 B,
+  # verified equal to the copy deployed on node-f on 2026-10-09). A static artifact
+  # must not need the network at converge time: measured the same day (attempt 8),
+  # a transient DNS blip on node-f made get_url fail with "Temporary failure in name
+  # resolution" even though the file on disk was already correct. Rotating the key
+  # is now a repo change, not a network event.
+
+- name: Add the CRAN apt repository for this distribution release
+  ansible.builtin.apt_repository:
+    repo: "{{ proteomics_r_apt_repo }}"
+    state: present
+    update_cache: true
+  register: proteomics_apt_repo
+  until: proteomics_apt_repo is succeeded
+  retries: 5
+  delay: 10
+  # A laptop uplink is not a datacentre link — attempt 8 died on name resolution.
+
+- name: Install system prerequisites for the proteomics runner
+  ansible.builtin.apt:
+    name: "{{ proteomics_system_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Detect the installed R version from R.version
+  ansible.builtin.command:
+    argv:
+      - R
+      - --vanilla
+      - --slave
+      - -e
+      - "cat(paste(R.version$major, R.version$minor, sep='.'))"
+  register: proteomics_r_version_probe
+  changed_when: false
+  # Must run EVEN under --check: a `command` task is skipped in check mode, so
+  # without this the version fact is empty and the fail-closed series assert
+  # below aborts every --check with "Detected R  does not start with 4.5" —
+  # which is what happened on the first node-f canary (2026-10-09). Read-only.
+  check_mode: false
+
+- name: Set the detected R version for the versioned library prefix
+  ansible.builtin.set_fact:
+    proteomics_r_version: "{{ proteomics_r_version_probe.stdout | trim }}"
+
+- name: Fail closed when the detected R series is not the declared R series
+  ansible.builtin.assert:
+    that:
+      - proteomics_r_version.startswith(proteomics_r_series)
+    fail_msg: >-
+      Detected R {{ proteomics_r_version }} does not start with the declared
+      series {{ proteomics_r_series }}. Bioconductor {{ proteomics_bioc_version }}
+      and the declared package set are built for R {{ proteomics_r_series }}.x
+      (Bioconductor 3.20 requires R >= 4.4, which node-f's stock R 4.3.3 is not).
+      Bump proteomics_r_series AND proteomics_bioc_version together in
+      roles/85-proteomics-runner/defaults/main.yml, or fix this host's R source
+      (the CRAN apt repository added above) — never leave a runner whose declared
+      package set cannot be built.
+  # A `--check` on a host that legitimately still needs the R upgrade cannot
+  # satisfy this (node-f ships R 4.3.3; the CRAN repo only lands on apply), and a
+  # check that always fails is a check nobody runs. Enforced on APPLY.
+  when: not ansible_check_mode
+
+- name: Ensure the proteomics root and versioned R library exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ proteomics_runner_user }}"
+    mode: "0775"
+  loop:
+    - "{{ proteomics_root }}"
+    - "{{ proteomics_r_lib_root }}"
+
+- name: "Ensure the serialized proteomics lock root is runner-owned (/srv/hermes-proteomics; state: directory)"
+  ansible.builtin.file:
+    path: "{{ proteomics_lock_root }}"
+    state: directory
+    owner: "{{ proteomics_runner_user }}"
+    mode: "0775"
+
+- name: Ensure the serialized proteomics lock file is runner-owned
+  ansible.builtin.file:
+    path: "{{ proteomics_lock_file }}"
+    state: touch
+    owner: "{{ proteomics_runner_user }}"
+    mode: "0664"
+    modification_time: preserve
+    access_time: preserve
+
+- name: Create the role-owned Python virtual environment
+  ansible.builtin.command:
+    argv: [python3, -m, venv, "{{ proteomics_venv }}"]
+    creates: "{{ proteomics_venv }}/bin/python"
+
+- name: Install pinned pytest and Pillow into the role-owned venv
+  ansible.builtin.command:
+    argv:
+      - "{{ proteomics_venv }}/bin/pip"
+      - install
+      - "pytest=={{ proteomics_pytest_version }}"
+      - "Pillow=={{ proteomics_pillow_version }}"
+  register: proteomics_pip_install
+  changed_when: "'Successfully installed' in proteomics_pip_install.stdout"
+
+- name: Install BiocManager into the versioned library (its own verified step)
+  ansible.builtin.shell: |
+    set -eu
+    Rscript --vanilla -e '
+      lib <- "{{ proteomics_r_lib_root }}"
+      dir.create(lib, recursive=TRUE, showWarnings=FALSE)
+      .libPaths(c(lib, .libPaths()))
+      options(repos=c(CRAN="https://cloud.r-project.org"), BioC_mirror="https://bioconductor.org")
+      if (!requireNamespace("BiocManager", quietly=TRUE)) install.packages("BiocManager", lib=lib)
+      ok <- requireNamespace("BiocManager", quietly=TRUE)
+      cat(if (ok) "BIOCMANAGER_OK" else "BIOCMANAGER_MISSING", "\n")
+      if (!ok) quit(status=1)
+    '
+  environment:
+    R_LIBS_USER: "{{ proteomics_r_lib_root }}"
+  register: proteomics_biocmanager
+  # Measured on the node-f canary 2026-10-09: installing BiocManager and using it
+  # in the SAME R expression reported "DONE (BiocManager)" and then died with
+  # "Error: object 'BiocManager' not found", so the whole package set never
+  # installed. Bootstrap it as its own step and verify it before depending on it.
+  failed_when: "'BIOCMANAGER_OK' not in proteomics_biocmanager.stdout"
+
+- name: Clear stale 00LOCK-* directories left by a killed install
+  ansible.builtin.shell: |
+    set -eu
+    rm -rf "{{ proteomics_r_lib_root }}"/00LOCK-*
+  changed_when: false
+
+# A source compile of ~47 CRAN/Bioconductor packages is not a 10-minute job, and
+# ansible.cfg sets `task_timeout = 600` repo-wide — measured 2026-10-09: the
+# converge was killed at exactly 600s mid-install (attempt 7), leaving a stale
+# 00LOCK behind. Run it as a poll-free async job and wait on async_status, so the
+# wall clock is the compile's and not a task timeout's. The fail-closed
+# requireNamespace() probe below is still what decides success.
+- name: Install the declared R package set into the versioned library (async)
+  ansible.builtin.shell: |
+    set -eu
+    Rscript --vanilla -e '
+      lib <- "{{ proteomics_r_lib_root }}"
+      .libPaths(c(lib, .libPaths()))
+      options(repos=c(CRAN="https://cloud.r-project.org"), BioC_mirror="https://bioconductor.org")
+      stopifnot(requireNamespace("BiocManager", quietly=TRUE))
+      pkgs <- strsplit("{{ proteomics_r_packages | join(' ') }}", "[[:space:]]+")[[1]]
+      BiocManager::install(pkgs, version="{{ proteomics_bioc_version }}", update=FALSE, ask=FALSE, lib=lib)
+    '
+  environment:
+    R_LIBS_USER: "{{ proteomics_r_lib_root }}"
+  async: 10800
+  poll: 0
+  register: proteomics_r_install_job
+  when: not ansible_check_mode
+
+- name: Wait for the R package set installation to finish
+  ansible.builtin.async_status:
+    jid: "{{ proteomics_r_install_job.ansible_job_id }}"
+  register: proteomics_r_install_result
+  until: proteomics_r_install_result.finished
+  retries: 360
+  delay: 20
+  failed_when: proteomics_r_install_result.failed | default(false)
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Install GitHub-only R packages, each pinned to a tag (not on CRAN/Bioconductor)
+  ansible.builtin.shell: |
+    set -eu
+    Rscript --vanilla -e '
+      lib <- "{{ proteomics_r_lib_root }}"
+      .libPaths(c(lib, .libPaths()))
+      options(repos=c(CRAN="https://cloud.r-project.org"))
+      if (!requireNamespace("remotes", quietly=TRUE)) install.packages("remotes", lib=lib)
+      remotes::install_github("{{ item.value }}", lib=lib, upgrade="never", dependencies=TRUE)
+    '
+  environment:
+    R_LIBS_USER: "{{ proteomics_r_lib_root }}"
+  loop: "{{ proteomics_r_github_packages | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+
+- name: Install LaTeX texlive poster toolchain (optional due to ~1.5-2 GiB disk cost)
+  ansible.builtin.apt:
+    name: "{{ proteomics_latex_packages }}"
+    state: present
+  # `| bool`: a documented per-host override is passed as
+  # `-e proteomics_install_latex=false`, which arrives as the STRING "false" and
+  # makes a bare `when:` a hard failure ("Conditionals must have a boolean
+  # result") — measured on the node-f canary 2026-10-09, after everything else had
+  # already installed.
+  when: proteomics_install_latex | bool
+
+- name: Install the proteomics runner helper
+  ansible.builtin.copy:
+    src: hermes-proteomics-run
+    dest: "{{ proteomics_prefix }}/bin/hermes-proteomics-run"
+    mode: "0755"
+
+- name: Verify every declared R package is loadable (installed is not loadable)
+  ansible.builtin.shell: |
+    set -eu
+    Rscript --vanilla -e '
+      .libPaths(c("{{ proteomics_r_lib_root }}", .libPaths()))
+      pkgs <- c(
+        strsplit("{{ proteomics_r_packages | join(' ') }}", "[[:space:]]+")[[1]],
+        strsplit("{{ proteomics_r_github_packages.keys() | join(' ') }}", "[[:space:]]+")[[1]]
+      )
+      missing <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly=TRUE)]
+      cat("missing:", paste(missing, collapse=", "), "\\n")
+      if (length(missing)) quit(status=1)
+    '
+  register: proteomics_r_load_probe
+  changed_when: false
+  failed_when: proteomics_r_load_probe.rc != 0
+  # Nothing is installed under --check, so this can only ever fail there.
+  when: not ansible_check_mode
+
+- name: Verify the role-owned Python dependencies are readable
+  ansible.builtin.command:
+    argv: ["{{ proteomics_venv }}/bin/python", -c, "import PIL, pytest"]
+  changed_when: false
+  when: not ansible_check_mode

@@ -1,0 +1,10 @@
+[Unit]
+Description=Alert if the z.ai 'ours' key fails to recover after its quota window reset
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/scripts/zai_ours_recovery_guard.py
+Environment=HOME=%h
+StandardOutput=journal
+StandardError=journal

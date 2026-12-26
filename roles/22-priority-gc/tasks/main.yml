@@ -1,0 +1,10 @@
+---
+# 22-priority-gc — classify profile states from priorities.yaml + activity.
+- name: Classify profiles (pending/active/parked/archived)
+  command: "{{ home_dir }}/.hermes/hermes-agent/venv/bin/python {{ bot_dir }}/priority_gc.py"
+  register: gc
+  changed_when: false
+  failed_when: gc.rc not in [0]
+
+- name: State summary
+  debug: { var: gc.stdout_lines }

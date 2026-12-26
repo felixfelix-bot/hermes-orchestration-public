@@ -1,0 +1,9 @@
+{
+  "upstream_repo": "example-user/hermes-manager-scripts",
+  "upstream_path": "ngit_ci_evidence.py",
+  "upstream_commit": "0e15027bc8c2",
+  "upstream_commit_message": "feat(ci): add ngit_ci_evidence helper for CI evidence in reviews",
+  "sha256": "f6695444cf9041e321a0829c7edec74725e7a1f3bd99f2e5d2765ffa9ed5713e",
+  "vendored_by": "hermes-orchestration D-132",
+  "note": "Vendored byte-identical (private upstream). Role 15 installs this pinned copy; drift detectable by comparing sha256."
+}

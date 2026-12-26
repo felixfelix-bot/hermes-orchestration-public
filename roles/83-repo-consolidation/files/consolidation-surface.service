@@ -1,0 +1,13 @@
+[Unit]
+Description=Consolidation surface: clean draft PRs + diverged recommendations
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=REPO_CONSOLIDATION_CONFIG=%h/hermes-orchestration/state/fleet/repo_consolidation.yaml
+ExecStart=%h/.hermes/scripts/consolidation_surface.py --mode all --config %h/hermes-orchestration/state/fleet/repo_consolidation.yaml --update-cards
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStartSec=7200

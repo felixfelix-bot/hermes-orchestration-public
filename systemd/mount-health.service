@@ -1,0 +1,11 @@
+[Unit]
+Description=Alert on / self-heal the node-b offload sshfs mount (stalled or unmounted)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/scripts/mount_health_guard.py --heal
+Environment=HOME=%h
+Environment=OFFLOAD_HEAL=0
+StandardOutput=journal
+StandardError=journal

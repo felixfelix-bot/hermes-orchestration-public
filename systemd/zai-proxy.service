@@ -1,0 +1,19 @@
+[Unit]
+Description=z.ai key-rotation proxy (ContextVM pattern)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.hermes/hermes-agent/venv/bin/python %h/.hermes/bot/zai_proxy.py
+# Enable live (flat) routing and take an LKG snapshot of the router on start,
+# so there is always a same-boot rollback point (D-133).
+ExecStartPost=/bin/sh -c 'touch %h/.hermes/bot/.enable_live_routing; python3 %h/.hermes/scripts/fleet_lkg.py snapshot --label proxy-start >/dev/null 2>&1 || true'
+Environment=HOME=%h
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

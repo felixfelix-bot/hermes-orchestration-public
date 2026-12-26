@@ -1,0 +1,16 @@
+# Managed by Ansible (roles/87-zram) — do not edit by hand.
+#
+# Replaces /usr/lib/tmpfiles.d/tmp.conf wholesale: a file with the SAME NAME in
+# /etc/tmpfiles.d takes precedence, while a differently-named file defining the
+# same path is SILENTLY IGNORED ("Duplicate line for path ..."). That is why both
+# paths are emitted here in one file instead of one file per rule.
+#
+# /tmp is disk-backed on this host, so age it out aggressively.
+q /tmp 1777 root root {{ memory_tmp_age_days }}d
+{% if memory_var_tmp_age_days | int > 0 %}
+# /var/tmp ageing is opt-in (memory_var_tmp_age_days > 0). Ubuntu ships this
+# rule commented out because the FHS expects /var/tmp to persist.
+q /var/tmp 1777 root root {{ memory_var_tmp_age_days }}d
+{% else %}
+# /var/tmp is left unmanaged — the FHS expects it to persist between reboots.
+{% endif %}

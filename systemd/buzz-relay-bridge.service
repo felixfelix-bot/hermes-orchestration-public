@@ -1,0 +1,17 @@
+[Unit]
+Description=Buzz relay bridge (OrangeSync NIP-29 <-> local strfry)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.hermes/bot/buzz_relay_bridge.py
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

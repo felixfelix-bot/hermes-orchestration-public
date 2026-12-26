@@ -1,0 +1,11 @@
+---
+# 76-signal-platform — single-owner gateway Signal platform (D-129, one voice).
+#
+# The Hermes gateway answers Signal only where the signal-cli daemon is owned.
+# Set `fleet_signal_enabled=true` on EXACTLY ONE node (node-f). Every other node
+# keeps the signal-cli binary installed (role 40) but tears the gateway Signal
+# platform down so two daemons never contend for the same Signal receive socket
+# (the "ReceiveHelper - Connection closed unexpectedly, reconnecting" loop).
+fleet_signal_enabled: false
+# Daemon HTTP endpoint the gateway adapter connects to (env SIGNAL_HTTP_URL).
+signal_platform_http_url: "http://127.0.0.1:8080"

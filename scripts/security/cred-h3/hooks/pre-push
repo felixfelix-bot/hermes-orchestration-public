@@ -1,0 +1,520 @@
+#!/usr/bin/env bash
+# Fleet pre-push hook — four gates, in order:
+#   GATE 1  credential-LITERAL gate (CRED-H3/H7), fail-closed:
+#             1a  pushed TIP TREES  — refuses to publish a tree that still
+#                 carries a retired literal (this is the successor-npub
+#                 re-leak path: a scrubbed working tree on a dirty branch).
+#             1b  added lines in the pushed RANGE — refuses to introduce one.
+#   GATE 2  repo-scoped .ngit/ upstream guard (microfips)   [pre-existing]
+#   GATE 3  class-pattern scan of the ADDED lines of each pushed range.
+#             * ADDED LINES ONLY (t_0d27779f): the whole `git log -p <range>` was
+#               grepped, so context and REMOVED lines were reported as well —
+#               any branch whose history merely TOUCHED a doc near a key-shaped
+#               line was unpublishable without --no-verify. Same design key as
+#               the pre-commit scan and `cred_gate.sh --range`.
+#             * FINGERPRINT-ONLY REPORT (t_0d27779f): this output lands in
+#               terminals, `tee` logs, cron transcripts and Signal wraps, so it
+#               must not reproduce the value it names. Findings carry pattern id
+#               + sha256/12 + file + line (+ match length, commit) — never text.
+#             * TIERS: patterns marked `# range:advisory` in secret-patterns.txt
+#               are reported but do not block (knob LEGACY_RANGE_BLOCK).
+#             * FAIL-CLOSED: unreadable catalogue, no PCRE support, an invalid
+#               pattern, or an unusable fingerprint facility (no `sha256sum`)
+#               refuses the push and says so — a scan that silently matches
+#               nothing, or reports findings it cannot fingerprint, is worse
+#               than no scan.
+#   GATE 4  chain: the repository's OWN pre-push hook is executed after the
+#           gates above pass, so a global core.hooksPath never disables it.
+#
+# Knobs: ~/.git-hooks/cred-gate.conf (LITERAL_GATE, TREE_SCAN,
+# LEGACY_PATTERN_SCAN, LEGACY_RANGE_BLOCK, CHAIN_REPO_HOOKS, NEW_REF_WINDOW).
+# GATE 1 is fail-closed.
+# Override a deliberate exception with: git push --no-verify
+#
+# stdin carries one line per ref: <local-ref> <local-sha> <remote-ref> <remote-sha>
+# It is read EXACTLY ONCE here and re-fed to every gate (see
+# git-secret-detection-hooks: a gate that drains stdin disables the next one).
+set -uo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# CRED_PATTERNS_FILE lets a harness (or an operator testing a candidate catalogue)
+# point the scan at a SCRATCH copy, so a tamper/fail-closed probe never has to
+# move the fleet's own catalogue out from under every other user of the host
+# (t_65604182, review finding 9; hooktest.sh §10).
+PATTERNS_FILE="${CRED_PATTERNS_FILE:-$SELF_DIR/secret-patterns.txt}"
+ALLOWLIST_FILE="$SELF_DIR/secret-allowlist.txt"
+
+LITERAL_GATE=on
+TREE_SCAN=on
+LEGACY_PATTERN_SCAN=on
+LEGACY_RANGE_BLOCK=precise
+NEW_REF_WINDOW=50
+CHAIN_REPO_HOOKS=on
+CONF="$SELF_DIR/cred-gate.conf"
+# shellcheck source=/dev/null
+[ -r "$CONF" ] && . "$CONF"
+# Opt-in per-invocation override. The bulk skills autosave sets this to off
+# because the legacy class-pattern scan (GATE 3) is unbounded on doc-heavy
+# ranges; GATE 1 (literal tip tree + range) and GATE 4 still run.
+[ -n "${HERMES_LEGACY_PATTERN_SCAN:-}" ] && LEGACY_PATTERN_SCAN="$HERMES_LEGACY_PATTERN_SCAN"
+# Opt-in per-invocation override of the RANGE pass tiering (GATE 3). Same shape as
+# the knob above so a harness (or a deliberate one-off) can prove each mode without
+# editing the fleet conf: precise | all | none. GATE 1 stays blocking in all modes.
+[ -n "${HERMES_LEGACY_RANGE_BLOCK:-}" ] && LEGACY_RANGE_BLOCK="$HERMES_LEGACY_RANGE_BLOCK"
+# Same shape for the new-ref window (NEW_REF_WINDOW in the conf), so a harness or a
+# deliberate one-off can prove the window without editing the fleet conf.
+[ -n "${HERMES_NEW_REF_WINDOW:-}" ] && NEW_REF_WINDOW="$HERMES_NEW_REF_WINDOW"
+[ "$LITERAL_GATE" = "on" ] || \
+    echo "WARNING: fleet credential literal gate DISABLED by $CONF (CRED-H3) — rotated literals can be published again." >&2
+
+REMOTE_NAME="${1:-}"
+REMOTE_URL="${2:-}"
+
+# Temporary artefacts.  REFS_FILE holds the pushed refs (names only).  ADDED_FILE
+# (GATE 3) holds the ADDED LINE TEXT of a range verbatim — i.e. it carries any
+# value the class scan has just matched — so it must not survive this process on
+# ANY exit path (t_65604182).  The EXIT trap covers every `exit` and the end of
+# the script; the signal traps make SIGINT/SIGTERM/SIGHUP run it too (bash does
+# run an EXIT trap for a fatal signal, which is why REFS_FILE never leaked — the
+# file that DID leak was ADDED_FILE, created far below the old trap's reach).
+# The GATE 4 chain is the one path that keeps REFS_FILE deliberately: it `exec`s
+# the repo's own hook with that file as its stdin, and exec does not run traps.
+# It holds ref names only, never a matched value.
+ADDED_FILE=""
+CLEAN_PATTERNS=""
+REFS_FILE="$(mktemp "${TMPDIR:-/tmp}/fleet-pre-push-refs.XXXXXX")" || exit 2
+cat > "$REFS_FILE"
+cleanup_tmp() { rm -f "$REFS_FILE" "${ADDED_FILE:-}" "${CLEAN_PATTERNS:-}"; }
+trap cleanup_tmp EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+# ---------------------------------------------------------------- range choice
+# Which range do the ADDED-line gates (1b, and GATE 3's class scan) judge for one
+# pushed ref? It must be "what this push introduces", because both are add-only:
+# judging commits the remote ALREADY has can only refuse a legitimate push.
+# Observed live on PR #148's first push, where `<lsha>~50..<lsha>` re-scanned
+# inherited history on a long-lived branch and the class scan then reported
+# pre-existing content (the push needed the documented HERMES_LEGACY_PATTERN_SCAN=off).
+#
+# Order of preference (t_3f2c9f1d finding 3):
+#   1. the remote sha git handed us on stdin — exact, it is what the remote has;
+#   2. `git rev-list <lsha> --not --remotes` — the remote-tracking refs say what
+#      the remote already has. Strictly better than a merge-base against the
+#      default branch: it also covers the OTHER published branches, and it needs
+#      no network. (A merge-base against a LOCAL default branch would be unsound:
+#      that branch may itself carry unpublished commits this push is publishing.)
+#   3. `<lsha>~<NEW_REF_WINDOW>..<lsha>` — FAIL-CLOSED fallback for a
+#      bare-path/URL push or a clone that never fetched. No offline computation
+#      can attribute commits there, so the gate never guesses looser than before;
+#      it says so loudly and `git fetch` (or pre-creating the remote ref at the
+#      merge-base) narrows it.
+RANGE_EXPR=""
+RANGE_SRC=""
+range_expr_for() {   # $1=local-sha  $2=remote-sha (may be empty or all-zero)
+    local lsha="$1" rsha="${2:-}" newc nc tot oldest base
+    RANGE_EXPR=""; RANGE_SRC=""
+    git cat-file -e "${lsha}^{commit}" 2>/dev/null || return 1
+    if [ -n "$rsha" ] && [ "$rsha" != "0000000000000000000000000000000000000000" ] \
+       && git cat-file -e "${rsha}^{commit}" 2>/dev/null; then
+        RANGE_EXPR="$rsha..$lsha"; RANGE_SRC="remote-ref"; return 0
+    fi
+    newc="$(git rev-list "$lsha" --not --remotes 2>/dev/null || true)"
+    nc="$(printf '%s\n' "$newc" | grep -c .)"
+    tot="$(git rev-list --count "$lsha" 2>/dev/null || echo 0)"
+    if [ "${nc:-0}" -gt 0 ] && [ "${nc:-0}" -lt "${tot:-0}" ]; then
+        oldest="$(printf '%s\n' "$newc" | tail -1)"
+        base="$(git rev-parse -q --verify "${oldest}^" 2>/dev/null || true)"
+        if [ -n "$base" ]; then RANGE_EXPR="$base..$lsha"; else RANGE_EXPR="$lsha"; fi
+        RANGE_SRC="remote-tracking"; return 0
+    fi
+    RANGE_EXPR="$lsha~$NEW_REF_WINDOW..$lsha"; RANGE_SRC="window"; return 0
+}
+range_notice() {     # $1=ref name  $2=local sha — loud only when the range is a guess
+    [ -n "$RANGE_EXPR" ] || return 0
+    if [ "$RANGE_SRC" = "window" ]; then
+        echo "cred-gate: no remote-tracking knowledge for ${1:-$2} — judging the fail-closed window $RANGE_EXPR." >&2
+        echo "  Commits in that window that this push does not introduce are inherited history;" >&2
+        echo "  git fetch (or pre-creating the remote ref at the merge-base) narrows the range." >&2
+    elif [ "${CRED_GATE_RANGE_NOTICE:-0}" = "1" ]; then
+        echo "cred-gate: range for ${1:-$2}: $RANGE_EXPR (source=$RANGE_SRC)" >&2
+    fi
+}
+
+FOUND=0
+
+# --------------------------------------------------------------- GATE 1
+if [ "$LITERAL_GATE" = "on" ]; then
+    if [ -x "$SELF_DIR/cred_gate.sh" ]; then
+        if [ "$TREE_SCAN" = "on" ]; then
+            while read -r _lref lsha _rref _rsha; do
+                [ -n "${lsha:-}" ] || continue
+                case "$lsha" in 0000000000000000000000000000000000000000) continue ;; esac
+                git cat-file -e "${lsha}^{commit}" 2>/dev/null || continue
+                RC=0
+                "$SELF_DIR/cred_gate.sh" --tree "$lsha" --quiet || RC=$?
+                case "$RC" in
+                    0) ;;
+                    1) echo ""
+                       echo "PUSH BLOCKED: the tree being pushed still contains a retired credential literal."
+                       echo "  Scrub it on this branch before publishing (CRED-H4/H5 pattern:"
+                       echo "  replace the value with RETRIEVE_FROM_VAULT, commit, then push)."
+                       echo "  If the file's PURPOSE is to carry the literal (purge list, fixture"
+                       echo "  table, spec key), the narrow fix is one scoped entry in"
+                       echo "  ~/.git-hooks/cred-exempt.txt (one rule id x one path) — not"
+                       echo "  'git push --no-verify', which skips all four gates."
+                       FOUND=1; break ;;
+                    *) echo ""
+                       echo "PUSH BLOCKED: credential literal gate unusable (fail-closed, rc=$RC)."
+                       echo "  Repair: python3 $SELF_DIR/build-cred-needles.py"
+                       FOUND=1; break ;;
+                esac
+            done < "$REFS_FILE"
+        fi
+
+        if [ $FOUND -eq 0 ]; then
+            while read -r _lref lsha _rref rsha; do
+                [ -n "${lsha:-}" ] || continue
+                case "$lsha" in 0000000000000000000000000000000000000000) continue ;; esac
+                range_expr_for "$lsha" "${rsha:-}" || continue
+                RANGE="$RANGE_EXPR"
+                range_notice "$_lref" "$lsha"
+                [ -n "$(git rev-list "$RANGE" 2>/dev/null)" ] || continue
+                RC=0
+                "$SELF_DIR/cred_gate.sh" --range "$RANGE" --quiet || RC=$?
+                case "$RC" in
+                    0) ;;
+                    1) echo ""
+                       echo "PUSH BLOCKED: a commit being pushed ADDS a retired credential literal."
+                       echo "  Range judged: $RANGE (source=$RANGE_SRC)"
+                       FOUND=1; break ;;
+                    *) echo ""
+                       echo "PUSH BLOCKED: credential literal gate unusable (fail-closed, rc=$RC)."
+                       FOUND=1; break ;;
+                esac
+            done < "$REFS_FILE"
+        fi
+    else
+        echo "PUSH BLOCKED: credential literal gate missing (fail-closed): $SELF_DIR/cred_gate.sh"
+        FOUND=1
+    fi
+fi
+
+# --------------------------------------------------------------- GATE 2
+# repo-scoped .ngit/ upstream guard (microfips) — additive, 2026-09-13
+# .ngit/ must never travel into a repo we do not own. Policed destinations only:
+#   Amperstrand/microfips  and  fleet/microfips
+# Everything else -- including our own fork example-user/microfips, which
+# legitimately carries .ngit/, and every other repo's remotes -- is untouched.
+if [ $FOUND -eq 0 ]; then
+    __mg_pol=0
+    __mg_norm() {
+        local u="$1"
+        case "$u" in
+            *github.com:*) u="${u##*github.com:}" ;;
+            *github.com/*) u="${u##*github.com/}" ;;
+        esac
+        u="${u%.git}"; u="${u%/}"
+        printf '%s' "$u"
+    }
+    __mg_cfg="$(git config --get "remote.${REMOTE_NAME}.url" 2>/dev/null || true)"
+    __mg_push="$(git config --get "remote.${REMOTE_NAME}.pushurl" 2>/dev/null || true)"
+    for __mg_u in "${REMOTE_URL:-}" "$__mg_cfg" "$__mg_push"; do
+        if [ -n "$__mg_u" ]; then
+            case "$(__mg_norm "$__mg_u")" in
+                Amperstrand/microfips|fleet/microfips) __mg_pol=1 ;;
+            esac
+        fi
+    done
+    if [ "$__mg_pol" = "1" ]; then
+        __mg_bad=""
+        while read -r __mg_lref __mg_lsha __mg_rref __mg_rsha; do
+            if [ -z "${__mg_lsha:-}" ]; then continue; fi
+            case "$__mg_lsha" in 0000000000000000000000000000000000000000) continue ;; esac
+            git cat-file -e "${__mg_lsha}^{commit}" 2>/dev/null || continue
+            __mg_paths=""
+            if [ -n "${__mg_rsha:-}" ] && [ "$__mg_rsha" != "0000000000000000000000000000000000000000" ] \
+               && git cat-file -e "${__mg_rsha}^{commit}" 2>/dev/null \
+               && git merge-base --is-ancestor "$__mg_rsha" "$__mg_lsha" 2>/dev/null; then
+                __mg_paths="$(git diff --name-only "$__mg_rsha" "$__mg_lsha" -- '.ngit/' 2>/dev/null || true)"
+            else
+                __mg_paths="$(git log --format= --name-only "$__mg_lsha" --not --remotes="$REMOTE_NAME" -- '.ngit/' 2>/dev/null || true)"
+                if [ -z "$__mg_paths" ]; then
+                    __mg_paths="$(git ls-tree -r --name-only "$__mg_lsha" -- '.ngit/' 2>/dev/null || true)"
+                fi
+            fi
+            if [ -n "$__mg_paths" ]; then __mg_bad="$__mg_rref"; break; fi
+        done < "$REFS_FILE"
+        if [ -n "$__mg_bad" ]; then
+            echo "PUSH BLOCKED: .ngit/ may not be pushed to this upstream (ref: ${__mg_bad})."
+            echo "Push this ref to 'fork' instead, or drop the .ngit/ paths. Override: git push --no-verify"
+            exit 1
+        fi
+    fi
+fi
+
+# --------------------------------------------------------------- GATE 3
+if [ $FOUND -eq 0 ] && [ "$LEGACY_PATTERN_SCAN" = "on" ]; then
+
+    CLASS_FAILED=""
+    class_unusable() {   # $1 = why; sets FOUND, prints the fail-closed block once
+        echo ""
+        echo "PUSH BLOCKED: class-pattern scan unusable (fail-closed): $1"
+        echo "  The pre-existing class scan could not run, so this push is refused."
+        echo "  Catalogue : $PATTERNS_FILE"
+        echo "  Repair    : scripts/security/cred-h3/install-cred-gate.sh  (installs the"
+        echo "              versioned catalogue from scripts/security/cred-h3/hooks/)"
+        echo "  A scan that matches nothing while appearing to run is worse than no"
+        echo "  scan, which is why this is refused rather than skipped. To run WITHOUT"
+        echo "  it deliberately: LEGACY_PATTERN_SCAN=off in $CONF (GATE 1 stays active)."
+        FOUND=1
+        CLASS_FAILED="yes"
+    }
+
+    if [ ! -r "$PATTERNS_FILE" ]; then
+        class_unusable "cannot read the pattern catalogue"
+    elif ! printf 'x\n' | grep -qP 'x' 2>/dev/null; then
+        class_unusable "grep -P (PCRE) is unavailable, so no pattern can be evaluated"
+    fi
+
+    # ---- fingerprint facility (t_65604182).  A finding is reported as the
+    # sha256/12 of the matched value (and of the pattern): that IS the report.
+    # If `sha256sum` is missing or fails, the digest comes back EMPTY and the
+    # report degrades to `sha256/12=` — no fingerprint at all — while the scan
+    # keeps going, which is the exact opposite of the fingerprint-only contract
+    # this revision is built on.  Validate the digest shape once here, refuse if
+    # it is unusable, and route every digest through fp12 so no path can print
+    # an empty one.
+    fp12() {   # stdin -> 12 lowercase hex chars on stdout, or rc 1
+        local d
+        d="$(sha256sum 2>/dev/null | cut -c1-12)"
+        [ "${#d}" -eq 12 ] || return 1
+        case "$d" in *[!0-9a-f]*) return 1 ;; esac
+        printf '%s' "$d"
+    }
+    fp12_or_refuse() {   # stdin -> digest on stdout; refuse the push + rc 1
+        local d
+        if ! d="$(fp12)"; then
+            class_unusable "sha256sum is unavailable or failed, so a finding cannot be fingerprinted"
+            return 1
+        fi
+        printf '%s' "$d"
+    }
+    if [ -z "$CLASS_FAILED" ] && ! printf 'fingerprint-probe\n' | fp12 >/dev/null 2>&1; then
+        class_unusable "sha256sum is unavailable or failed, so no finding can be fingerprinted"
+    fi
+
+    if [ -z "$CLASS_FAILED" ]; then
+
+        ALLOWLIST=""
+        if [ -f "$ALLOWLIST_FILE" ]; then
+            # LC_ALL=C is load-bearing (t_0d27779f): plain `sort -u` dedupes by
+            # the LOCALE's collation, which treats strings differing only in
+            # punctuation as equal — it silently dropped real entries (measured:
+            # an entry matching a scanner's own quoted rule text), so the
+            # allowlist was partial and false positives could not be suppressed.
+            # pre-commit has always used LC_ALL=C here; this puts pre-push in step.
+            ALLOWLIST=$(grep -v '^#' "$ALLOWLIST_FILE" | grep -v '^$' | LC_ALL=C sort -u)
+        fi
+
+        # Filter a match: return 0 (keep/report) if NOT in the allowlist, 1 if
+        # allowlisted.  Matched text only — never a diff prefix or a path.
+        is_allowlisted() {
+            local match_text="$1" allowed
+            while IFS= read -r allowed; do
+                [ -z "$allowed" ] && continue
+                # -e + -- : an allowlist entry may legitimately begin with '-'
+                # (e.g. the '-----BEGIN [A-Z ]*PRIVATE KEY' pattern text that the
+                # scanners quote). Without -e, grep reads such an entry as an
+                # OPTION, exits 2 (usage error), and the entry is silently inert —
+                # the hooks then block their own pattern catalogue. See
+                # tests/hooktest.sh §5.
+                if echo "$match_text" | grep -qF -e "$allowed" --; then
+                    return 0
+                fi
+            done <<< "$ALLOWLIST"
+            return 1
+        }
+
+        # ---- catalogue preflight (once): every pattern must be a valid PCRE.
+        # A typo'd pattern matched nothing and the scan stayed green.
+        __pid=0
+        while IFS= read -r __cand; do
+            case "$__cand" in
+                '# range:advisory'|'# range:block') continue ;;
+            esac
+            case "$__cand" in ''|'#'*) continue ;; esac
+            __pid=$((__pid + 1))
+            printf '' | grep -qP -- "$__cand" 2>/dev/null
+            if [ $? -gt 1 ]; then
+                class_unusable "pattern #$__pid in the catalogue is not a valid PCRE"
+                break
+            fi
+        done < "$PATTERNS_FILE"
+        [ "$__pid" -gt 0 ] || class_unusable "the pattern catalogue has no patterns"
+    fi
+
+    # Comment/blank-free catalogue for the combined `grep -f` fast path below
+    # (2026-10-08 perf fix): one pass over a range's added lines decides whether
+    # any pattern matches at all, so a candidate-free range costs ONE grep rather
+    # than one per pattern.
+    COMBINED=""
+    if [ -z "$CLASS_FAILED" ]; then
+        CLEAN_PATTERNS="$(mktemp "${TMPDIR:-/tmp}/fleet-clean-patterns.XXXXXX")" || {
+            class_unusable "mktemp failed"; CLEAN_PATTERNS=""; }
+        if [ -n "$CLEAN_PATTERNS" ]; then
+            grep -vE '^[[:space:]]*(#|$)' "$PATTERNS_FILE" > "$CLEAN_PATTERNS" || true
+            # grep -P accepts only a single pattern, so the catalogue becomes one
+            # alternation. The union is exact, so a false "no candidate" is
+            # impossible; an empty COMBINED means "scan per pattern" (fail-safe).
+            if [ -s "$CLEAN_PATTERNS" ]; then
+                COMBINED="$(sed 's/^/(?:/; s/$/)/' "$CLEAN_PATTERNS" 2>/dev/null | paste -sd'|' -)"
+                printf '' | grep -qP -- "$COMBINED" 2>/dev/null
+                if [ $? -gt 1 ]; then COMBINED=""; fi
+            fi
+        fi
+    fi
+
+    # Exclude binary/generated files from scan. The scan's own DATA FILES are
+    # excluded too (t_0d27779f): a catalogue quotes the very shapes it searches
+    # for, so a rule aimed at PEM private-key headers matches its own catalogue
+    # line and the file could never be pushed. pre-commit has always skipped these
+    # by basename; this keeps the range pass in step. The retired-literal gate does
+    # NOT use these exclusions, so a needle value in such a file is still caught.
+    EXCLUDE_PATHS=":(exclude).secret-patterns.txt :(exclude)*secret-patterns.txt :(exclude)*secret-allowlist.txt :(exclude)*.lock :(exclude)package-lock.json :(exclude)yarn.lock :(exclude)Cargo.lock :(exclude)go.sum :(exclude)*.min.js :(exclude)*.bundle.js :(exclude)*.png :(exclude)*.jpg :(exclude)*.woff2 :(exclude)*.woff :(exclude)*.ttf :(exclude)*.ico :(exclude)*.svg"
+
+    RANGES=""
+    while read -r _lref lsha _rref rsha; do
+        [ -n "${lsha:-}" ] || continue
+        [[ "$lsha" =~ ^0+$ ]] && continue
+        range_expr_for "$lsha" "${rsha:-}" || continue
+        [ -n "$RANGE_EXPR" ] && RANGES="$RANGES $RANGE_EXPR"
+    done < "$REFS_FILE"
+
+    ADVISORY_N=0
+    TIER="block"
+    PID=0
+    for range in $RANGES; do
+        [ -z "$CLASS_FAILED" ] || break
+        if [ -z "$(git rev-list "$range" 2>/dev/null)" ]; then
+            continue
+        fi
+
+        # One pass over the range: the ADDED lines only, as
+        #   <file> TAB <new-file line> TAB <commit> TAB <added line text>
+        # (one `git log -p` per range instead of one per pattern; text last so a
+        # bash `read` with IFS=tab keeps it intact).  --format avoids the classic
+        # `git log -p` parse trap: with the default format a commit-message line
+        # starting with `+++ ` reads as a file header.
+        ADDED_FILE="$(mktemp "${TMPDIR:-/tmp}/fleet-added-lines.XXXXXX")" || {
+            class_unusable "mktemp failed"; break; }
+        if ! git log -p --no-color --unified=0 --format='FLEET-COMMIT %H' "$range" -- . $EXCLUDE_PATHS 2>/dev/null \
+             | awk '
+                 /^FLEET-COMMIT / { c = substr($0, 14, 12); next }
+                 /^\+\+\+ /      { f = substr($0, 7); sub(/^b\//, "", f); next }
+                 /^@@/           { if (match($0, /\+[0-9]+/)) n = substr($0, RSTART + 1, RLENGTH - 1) + 0; next }
+                 /^\+/           { printf "%s\t%d\t%s\t%s\n", f, n, c, substr($0, 2); n++; next }
+               ' > "$ADDED_FILE"; then
+            rm -f "$ADDED_FILE"
+            class_unusable "cannot extract the added lines of $range"
+            break
+        fi
+
+        # Fast path (2026-10-08): one combined pass over the range's added lines.
+        # If no pattern matches at all there is no finding to attribute, so skip
+        # the per-pattern loop entirely (the old cost was one grep per pattern
+        # over the whole added-lines file). An empty COMBINED means the union
+        # could not be compiled: scan per pattern (fail-safe, never skip).
+        if [ -z "$CLASS_FAILED" ] && [ -n "$COMBINED" ] \
+           && ! grep -qP -- "$COMBINED" "$ADDED_FILE" 2>/dev/null; then
+            rm -f "$ADDED_FILE"; ADDED_FILE=""
+            continue
+        fi
+
+        TIER="block"
+        PID=0
+        while IFS= read -r cand; do
+            [ -z "$CLASS_FAILED" ] || break       # a refusal above stops the scan
+            case "$cand" in
+                '# range:advisory') TIER=advisory; continue ;;
+                '# range:block')    TIER=block;    continue ;;
+            esac
+            case "$cand" in ''|'#'*) continue ;; esac
+            PID=$((PID + 1))
+
+            # effective tier for THIS range pass
+            ETIER="$TIER"
+            case "${LEGACY_RANGE_BLOCK:-precise}" in
+                all)  ETIER=block ;;
+                none) ETIER=advisory ;;
+            esac
+
+            PSHA="$(printf '%s\n' "$cand" | fp12_or_refuse)" || break
+            HITS=""
+            while IFS=$'\t' read -r mfile mline mcommit mtext; do
+                [ -z "$CLASS_FAILED" ] || break
+                [ -n "${mtext:-}" ] || continue
+                # re-verify against the TEXT field: the catalogue line carries the
+                # path/line/commit too, and only a match in the text is a finding
+                grep -qP -- "$cand" <<< "$mtext" || continue
+                is_allowlisted "$mtext" && continue
+                mval="$(printf '%s\n' "$mtext" | grep -oP -- "$cand" 2>/dev/null | head -1)"
+                [ -n "$mval" ] || continue
+                mlen="${#mval}"
+                msha="$(printf '%s\n' "$mval" | fp12_or_refuse)" || { HITS=""; break; }
+                HITS="${HITS}      ${mfile}:${mline}  commit=${mcommit}  match_len=${mlen}  sha256/12=${msha}"$'\n'
+            done < <(grep -P -- "$cand" "$ADDED_FILE" 2>/dev/null | head -20)
+
+            [ -n "$HITS" ] || continue
+            NHITS="$(printf '%s' "$HITS" | grep -c .)"
+
+            if [ "$ETIER" = "advisory" ]; then
+                printf 'ADVISORY in push range (%s), pattern #%s sha256/12=%s (report-only): %s\n' \
+                       "$range" "$PID" "$PSHA" "$cand"
+                ADVISORY_N=$((ADVISORY_N + NHITS))
+            else
+                printf 'SECRET-CLASS in push range (%s), pattern #%s sha256/12=%s: %s\n' \
+                       "$range" "$PID" "$PSHA" "$cand"
+                FOUND=1
+            fi
+            printf '    %s hit(s), values withheld (fingerprint only):\n' "$NHITS"
+            printf '%s' "$HITS" | head -15
+        done < "$PATTERNS_FILE"
+        rm -f "$ADDED_FILE"
+        ADDED_FILE=""      # nothing outstanding for the EXIT trap (t_65604182)
+    done
+
+    # A refusal (class_unusable) prints its own block: never follow it with the
+    # "a pattern matched" or the advisory note, which would misattribute it.
+    if [ -z "$CLASS_FAILED" ] && [ $FOUND -eq 1 ]; then
+        echo ""
+        echo "PUSH BLOCKED: a class pattern matched the ADDED lines of a range being pushed."
+        echo "To scrub: git filter-repo --replace-text <replacement-file>"
+        echo "To override (DANGEROUS): git push --no-verify"
+    elif [ -z "$CLASS_FAILED" ] && [ "$ADVISORY_N" -gt 0 ]; then
+        echo ""
+        echo "NOTE: $ADVISORY_N advisory class-pattern hit(s) above did NOT block this push."
+        echo "      They matched patterns marked '# range:advisory' in $PATTERNS_FILE"
+        echo "      (shapes that code, prose, doc tables and config all produce). The"
+        echo "      retired-literal gate (GATE 1) and pre-commit's staged-blob scan stay"
+        echo "      blocking. Re-arm the blocking pass: LEGACY_RANGE_BLOCK=all in $CONF."
+    fi
+fi
+
+# --------------------------------------------------------------- GATE 4
+if [ $FOUND -eq 0 ] && [ "$CHAIN_REPO_HOOKS" = "on" ] && [ -z "${CRED_CHAIN_DEPTH:-}" ]; then
+    COMMON="$(git rev-parse --git-common-dir 2>/dev/null || echo .git)"
+    case "$COMMON" in /*) ;; *) COMMON="$PWD/$COMMON" ;; esac
+    REPO_HOOK="$COMMON/hooks/pre-push"
+    if [ -x "$REPO_HOOK" ] && [ ! -d "$REPO_HOOK" ]; then
+        OURS="$(readlink -f "$SELF_DIR/pre-push" 2>/dev/null || echo x)"
+        THEIRS="$(readlink -f "$REPO_HOOK" 2>/dev/null || echo y)"
+        if [ "$OURS" != "$THEIRS" ]; then
+            export CRED_CHAIN_DEPTH=1
+            exec "$REPO_HOOK" "$REMOTE_NAME" "$REMOTE_URL" < "$REFS_FILE"
+        fi
+    fi
+fi
+
+exit $FOUND

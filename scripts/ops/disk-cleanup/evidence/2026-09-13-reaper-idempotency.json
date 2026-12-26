@@ -1,0 +1,23 @@
+{
+  "boards_scanned": 172,
+  "budget_mb": 8000,
+  "candidates": 3528,
+  "cards_with_workspace": 1774,
+  "delete_count": 0,
+  "delete_mb": 0,
+  "delete_paths": [],
+  "generated": 1789257608,
+  "include_blocked": false,
+  "min_size_mb": 50,
+  "skip_reasons": {
+    "blocked-needs-policy": 4,
+    "fresh": 34,
+    "skip:active:ready,todo": 1,
+    "skip:blocked-ws": 2,
+    "skip:protected-kind": 1,
+    "symlink": 32
+  },
+  "skipped_mb": 0,
+  "stale_days": 7,
+  "unreadable_boards": []
+}

@@ -1,0 +1,8 @@
+[Unit]
+Description=Export public kanban board space (D-126)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/scripts/export_public_boards.py --repo %h/kanban-boards --git
+Nice=10

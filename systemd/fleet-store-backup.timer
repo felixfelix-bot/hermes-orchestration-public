@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily fleet cold-store backup
+[Timer]
+OnCalendar=*-*-* 03:40:00
+Persistent=true
+RandomizedDelaySec=900
+[Install]
+WantedBy=timers.target

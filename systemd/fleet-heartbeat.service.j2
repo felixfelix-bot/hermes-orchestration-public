@@ -1,0 +1,29 @@
+[Unit]
+Description=Hermes fleet heartbeat (publish node capacity to peers)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=90
+ExecStart=%h/.hermes/bot/fleet_heartbeat.py --push
+Environment=HOME=%h
+# Resolve the SAME state root the WRITERS use. The gateway runs with
+# HERMES_HOME=~/.hermes/profiles/<profile>, so fleet_queue appends to the PROFILE ledger.
+# Without this the heartbeat shipped ~/.hermes/state/fleet-private — a file no writer had
+# touched since the home migration: pushes looked healthy, real records were never
+# shipped, and rotation rewrote the wrong file.
+Environment=HERMES_HOME={{ hermes_home }}
+# Arm the metered guard. fleet_heartbeat.py already refuses to dial a PUBLIC address when
+# the peer also offers a LAN/FIPS path — but only when this is set; unset, the guard is
+# inert and the attempt silently fails over to the metered uplink.
+# 2026-10-19: the fleet ran Oct-6/Oct-12 copies of the script without ANY of this logic and
+# this variable was set nowhere, so every tick SSHed to a public VPS on port 22: measured
+# 819 MB/h on one node, ~38 GB/day fleet-wide. Prefer a MISSED heartbeat over metered bytes;
+# an unmetered-unreachable peer is a reachability bug to fix, not a reason to spend data.
+# Overridable: an operator who would rather have the heartbeat than the data can set
+# FLEET_HEARTBEAT_ALLOW_METERED_FALLBACK=1 (the script's escape hatch). This default only
+# refuses a PUBLIC address when the SAME peer also offers a LAN/FIPS path, so a peer whose
+# only address is public (e.g. `andre`, a genuinely off-LAN node) is still reached.
+Environment=FLEET_HEARTBEAT_FORBID_METERED=1
+Environment=PATH=%h/.hermes/hermes-agent/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin

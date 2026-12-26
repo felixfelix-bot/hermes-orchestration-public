@@ -1,0 +1,4 @@
+---
+- name: restart nvpn
+  systemd: { name: nvpn, state: restarted, daemon_reload: true }
+  become: true

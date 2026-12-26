@@ -1,0 +1,9 @@
+---
+# The role is also runnable on its own (playbook-approval-queue.yml), so it
+# cannot rely on role 23's handler existing in the play. A local handler with the
+# same name is harmless inside governance.yml — both just daemon-reload.
+- name: Reload the user systemd daemon
+  ansible.builtin.command: systemctl --user daemon-reload
+  listen: fleet-component-reload
+  changed_when: false
+  failed_when: false

@@ -1,0 +1,221 @@
+---
+# 00-bootstrap — worker-base profile, skills, engine scripts, tooling propagation.
+
+# J1: operator timezone. session_reset.at_hour (gateway/session.py uses naive
+# local time) and cron/log timestamps are local; the operator reads CET. Set
+# fleet-wide from inventory `fleet_timezone`. Idempotent.
+- name: Read current system timezone
+  ansible.builtin.command: timedatectl show -p Timezone --value
+  register: cur_tz
+  changed_when: false
+  failed_when: false
+  become: true
+  when: fleet_timezone | default('') | length > 0
+
+- name: Set system timezone (operator-facing CET)
+  ansible.builtin.command: "timedatectl set-timezone {{ fleet_timezone }}"
+  when:
+    - fleet_timezone | default('') | length > 0
+    - (cur_tz.stdout | default('')).strip() != fleet_timezone
+  changed_when: true
+  failed_when: false
+  become: true
+
+- name: Ensure bot/scripts/last_run dirs
+  file: { path: "{{ item }}", state: directory, mode: "0755" }
+  loop:
+    - "{{ bot_dir }}"
+    - "{{ bot_dir }}/last_run"
+    - "{{ scripts_dir }}"
+    - "{{ home_dir }}/.hermes/skills/grill-me"
+    - "{{ home_dir }}/.hermes/skills/tooling"
+    - "{{ home_dir }}/.hermes/profiles/manager"
+    - "{{ home_dir }}/.hermes/profiles/manager/scripts"
+    - "{{ home_dir }}/.hermes/profiles/manager/skills"
+
+- name: Install engine scripts (canonical copies)
+  copy: { src: "{{ repo_dir }}/scripts/engine/{{ item }}", dest: "{{ bot_dir }}/{{ item }}", mode: "0755" }
+  loop: [worktree_sync.py, priority_gc.py, throttled_daemon.sh, spawn_worker.sh, gen_llms_txt.py, llms_txt_nightly.sh]
+
+- name: Install Hermes skills (grill-me + tooling)
+  copy: { src: "{{ repo_dir }}/scripts/skills/{{ item.s }}", dest: "{{ home_dir }}/.hermes/skills/{{ item.d }}", mode: "0644" }
+  loop:
+    - { s: "grill-me/SKILL.md", d: "grill-me/SKILL.md" }
+    - { s: "tooling/SKILL.md",  d: "tooling/SKILL.md" }
+
+- name: Symlink central tooling-docs into Hermes home
+  file: { src: "{{ home_dir }}/tooling-docs", dest: "{{ home_dir }}/.hermes/tooling-docs", state: link, force: yes }
+
+- name: Discover git repos -> repos.txt
+  shell: |
+    cd "$HOME"
+    for d in */ ; do [ -d "$HOME/$d/.git" ] && echo "$HOME/${d%/}"; done
+    [ -d "$HOME/money-printer/cashu-brrr/.git" ] && echo "$HOME/money-printer/cashu-brrr"
+    true  # ensure exit 0 even if last test above fails
+  register: repos
+  changed_when: false
+  failed_when: false
+- name: Write repos.txt (idempotent; same content each run)
+  copy: { dest: "{{ bot_dir }}/repos.txt", content: "{{ repos.stdout }}" }
+  when: repos.stdout | length > 0
+
+- name: Seed priorities.yaml if missing
+  copy:
+    dest: "{{ bot_dir }}/priorities.yaml"
+    force: no
+    content: |
+      # repo -> { priority: 1-5, pinned: bool, parked: bool }  (1=highest)
+      # profile overrides under 'profiles:'. New repos stay 'pending' until you reply.
+      repos: {}
+      profiles: {}
+
+- name: Ensure ~/.local/bin exists
+  file: { path: "{{ home_dir }}/.local/bin", state: directory, mode: "0755" }
+
+- name: Symlink hermes venv binary to ~/.local/bin (interactive PATH convenience)
+  file:
+    src: "{{ hermes_home }}/hermes-agent/venv/bin/hermes"
+    dest: "{{ home_dir }}/.local/bin/hermes"
+    state: link
+    force: yes
+  failed_when: false
+
+- name: Put hermes on system PATH (/usr/local/bin symlink — resolves for non-interactive ssh, cron, systemd, reboots)
+  file:
+    src: "{{ hermes_home }}/hermes-agent/venv/bin/hermes"
+    dest: "/usr/local/bin/hermes"
+    state: link
+    force: yes
+  become: yes
+  become_user: root
+  failed_when: false
+
+# Durability (2026-10-08): wrapper-based installs (e.g. node-e) ship a venv with
+# only `bin/hermes` (a shell wrapper around a bundled interpreter) and NO
+# `bin/python`. Several units/roles call `venv/bin/python ...` — the gateway
+# unit, role 59's cross-node claim cmd, roles 21/22/80 — so create a `python`
+# symlink to the wrapper's interpreter when it is missing. Idempotent; a no-op
+# on standard venvs (which already have bin/python).
+- name: Ensure the agent venv exposes a `python` (wrapper-based installs)
+  ansible.builtin.shell: |
+    set -e
+    V="{{ hermes_home }}/hermes-agent/venv"
+    if [ -x "$V/bin/python" ] || [ ! -e "$V/bin/hermes" ]; then exit 0; fi
+    py=$(sed -n 's#^exec \(.*/bin/python[0-9.]*\) .*#\1#p' "$V/bin/hermes" | head -1)
+    if [ -n "$py" ] && [ -x "$py" ]; then ln -sf "$py" "$V/bin/python"; echo changed; fi
+  args: { executable: /bin/bash }
+  register: venv_python_shim
+  changed_when: "'changed' in (venv_python_shim.stdout | default(''))"
+  failed_when: false
+
+- name: Create worker-base profile (cloned from default) if missing
+  command: "{{ hermes_bin }} profile create worker-base --clone --description \"base worker (glm-5.2, opencode/pi, grill-me)\""
+  register: base
+  changed_when: "'created' in (base.stdout|lower) or 'Created' in base.stdout"
+  failed_when: false
+
+- name: Find all profile config files
+  find:
+    paths: "{{ hermes_home }}/profiles"
+    patterns: "config.yaml"
+    recurse: yes
+    depth: 2
+  register: profile_configs
+
+- name: Enable hooks_auto_accept in all profiles (no manual approval for shell hooks)
+  lineinfile:
+    path: "{{ item.path }}"
+    regexp: '^hooks_auto_accept:'
+    line: 'hooks_auto_accept: true'
+  loop: "{{ profile_configs.files }}"
+  loop_control:
+    label: "{{ item.path | basename | default('config.yaml') }}"
+
+- name: Enable subagent_auto_approve in all profiles (no manual approval for subagent spawns)
+  lineinfile:
+    path: "{{ item.path }}"
+    regexp: '^subagent_auto_approve:'
+    line: 'subagent_auto_approve: true'
+  loop: "{{ profile_configs.files }}"
+  loop_control:
+    label: "{{ item.path | basename | default('config.yaml') }}"
+
+- name: Enable yolo in worker profiles (bypass ALL approval prompts — workers run autonomously)
+  lineinfile:
+    path: "{{ item.path }}"
+    regexp: '^yolo:'
+    line: 'yolo: true'
+  loop: "{{ profile_configs.files | rejectattr('path', 'search', 'manager') | rejectattr('path', 'search', 'treasurer') | list }}"
+  loop_control:
+    label: "{{ item.path | basename | default('config.yaml') }}"
+
+- name: Ensure user systemd dir exists
+  file: { path: "{{ home_dir }}/.config/systemd/user", state: directory, mode: "0755" }
+
+- name: Deploy hermes-gateway.service (portable unit, %h for HOME)
+  copy: { src: "{{ repo_dir }}/systemd/hermes-gateway.service", dest: "{{ home_dir }}/.config/systemd/user/hermes-gateway.service", mode: "0644" }
+  register: gwunit
+
+- name: Ensure the gateway drop-in dir
+  file: { path: "{{ home_dir }}/.config/systemd/user/hermes-gateway.service.d", state: directory, mode: "0755" }
+
+- name: Install the gateway OpenBao env materializer
+  copy: { src: "{{ repo_dir }}/systemd/openbao-gateway-env.service", dest: "{{ home_dir }}/.config/systemd/user/openbao-gateway-env.service", mode: "0644" }
+
+- name: Hydrate the gateway env from OpenBao (non-matrix creds)
+  copy: { src: "{{ repo_dir }}/systemd/hermes-gateway.service.d/openbao-keys.conf", dest: "{{ home_dir }}/.config/systemd/user/hermes-gateway.service.d/openbao-keys.conf", mode: "0644" }
+
+- name: Enable linger (gateway runs at boot WITHOUT anyone logging in; needs sudo)
+  command: "loginctl enable-linger {{ hermes_operator_user }}"
+  become: yes
+  changed_when: false
+  failed_when: false
+
+- name: Reload user systemd
+  command: systemctl --user daemon-reload
+  when: gwunit.changed
+  changed_when: false
+
+- name: Enable + start hermes-gateway (auto-starts on boot; restart=always keeps it up)
+  systemd: { name: hermes-gateway.service, scope: user, enabled: yes, state: started, daemon_reload: yes }
+  when: gateway_enabled | bool
+  tags: [gateway_voice]
+
+# The hand-deployed portable unit can lag this Hermes build (e.g. the runtime
+# interpreter path). Let Hermes refresh/regenerate its own unit so ExecStart
+# always matches the installed runtime (fixes status=203/EXEC on fresh nodes).
+- name: Refresh gateway unit to match this Hermes build
+  command: "{{ hermes_bin }} gateway restart"
+  environment:
+    PATH: "{{ home_dir }}/.local/bin:{{ home_dir }}/.hermes/hermes-agent/venv/bin:{{ ansible_env.PATH | default('/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin') }}"
+  changed_when: false
+  failed_when: false
+  when: gateway_enabled | bool
+  tags: [gateway_voice]
+
+# ── Non-gateway node (e.g. a proxy/leader): stand the voices down ────────────
+# gateway_enabled=false keeps this node as an LLM-proxy/infra node with no
+# gateway and no operator responders — one voice in the fleet (D-129).
+- name: Stand down gateway + operator responders (gateway_enabled=false)
+  systemd: { name: "{{ item }}", scope: user, enabled: no, state: stopped }
+  loop:
+    - hermes-gateway.service
+    - buzz-responder.service
+    - decisions-responder.service
+  when: not (gateway_enabled | bool)
+  failed_when: false
+  tags: [gateway_voice]
+
+- name: Gateway status
+  command: systemctl --user is-active hermes-gateway.service
+  changed_when: false
+  failed_when: false
+  register: gwst
+- debug: { msg: "hermes-gateway.service = {{ gwst.stdout }} (enabled + linger={{ 'yes' }})" }
+
+- name: Bootstrap summary
+  debug:
+    msg: |
+      worker-base ready. Skills: grill-me, tooling. Engine scripts in {{ bot_dir }}.
+      repos.txt: {{ (repos.stdout.splitlines()|length) }} repos.
+      Next: make sync  (create profiles), make gc (classify), make dispatch (gated; safe while pending).

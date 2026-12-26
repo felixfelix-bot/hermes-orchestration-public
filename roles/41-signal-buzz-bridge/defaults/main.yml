@@ -1,0 +1,8 @@
+---
+# 41-signal-buzz-bridge defaults (D-135).
+# Runs only on the bridge node (inventory: fleet_signal_bridge_enabled=true).
+fleet_signal_bridge_enabled: false
+# `nak` (nostr CLI) is a hard dependency of the bridge (Buzz/strfry transport).
+# Installed from the pinned release when absent on the bridge host.
+nak_version: "v0.18.6"
+nak_arch: "{{ 'arm64' if ansible_architecture == 'aarch64' else 'amd64' }}"

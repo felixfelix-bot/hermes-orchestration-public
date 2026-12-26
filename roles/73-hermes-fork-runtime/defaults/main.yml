@@ -1,0 +1,23 @@
+---
+# 73-hermes-fork-runtime — keep the node's Hermes runtime on the FORK and make
+# that survive the gateway's self-update + any runtime reconcile.
+#
+# node-f's gateway was migrated onto the fork runtime (uv Python 3.11, editable
+# install of fork/main) but three things drifted and had to be fixed by hand:
+#   1. the gateway self-updater rewrote ExecStart to the bundled stub
+#      (~/.hermes/bin/hermes) -> "No module named 'yaml'" crash-loop;
+#   2. ~/.local/bin/hermes pointed at the wrong interpreter;
+#   3. the gateway placement-gate patch (patches/hermes-agent) was not applied
+#      to the runtime tree.
+# This role makes all three config-as-code and idempotent.
+hermes_fork_runtime_enabled: true
+hermes_agent_dir: "{{ hermes_home }}/hermes-agent"
+hermes_fork_venv: "{{ hermes_agent_dir }}/venv"
+hermes_fork_launcher: "{{ home_dir }}/.local/bin/hermes"
+# The fork runtime's gateway ExecStart, pinned via a drop-in the self-update
+# cannot override (shipped at systemd/hermes-gateway.service.d/).
+hermes_fork_gateway_exec: "{{ hermes_fork_venv }}/bin/python -m hermes_cli.main gateway run"
+hermes_fork_restart_gateway: true
+# Apply the gateway placement gate (max-headroom) to the runtime tree.
+hermes_fork_apply_placement_patch: true
+hermes_fork_placement_patch: "{{ repo_dir }}/patches/hermes-agent/max-headroom-placement.patch"

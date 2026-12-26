@@ -1,0 +1,10 @@
+---
+node-f_fleet_netplan: /etc/netplan/60-usb-eth.yaml
+node-f_lab_netplan: /etc/netplan/65-no-default-on-usb-lab.yaml
+node-f_route_unit: /etc/systemd/system/node-f-route.service
+
+# node-f network watchdog (reconciled from the live-only 2026-11-04 script).
+# Keeps a fleet SSID, the Wi-Fi-only peer pin, and repairs a genuinely dead NIC.
+node-f_net_watchdog_script: /usr/local/sbin/node-f-net-watchdog.sh
+node-f_net_watchdog_service: /etc/systemd/system/node-f-net-watchdog.service
+node-f_net_watchdog_timer: /etc/systemd/system/node-f-net-watchdog.timer

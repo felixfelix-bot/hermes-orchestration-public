@@ -1,0 +1,19 @@
+---
+# 42-egress-health — D-136: health-based egress path selection on any fleet node.
+# Picks the fastest healthy uplink (ethernet/wifi) by ping + TLS to the provider
+# set and prefers it via NetworkManager route metrics; alerts when all paths fail.
+fleet_egress_health: true
+egress_health_enforce: true
+egress_health_providers:
+  - api.deepinfra.com
+  - api.deepseek.com
+  - openrouter.ai
+egress_health_tls_timeout_s: 8
+egress_health_min_ok_providers: 1
+egress_health_preferred_metric: 100
+# Metered uplinks (home gateway) and deterministic wired preference (WAN
+# containment): never pin a metered path as primary while a non-metered path is
+# healthy, and prefer the wired LAN iface for local/NAS traffic. Per-host lists
+# live in host_vars (node-a, node-b).
+egress_health_metered_interfaces: []
+egress_health_preferred_interfaces: []

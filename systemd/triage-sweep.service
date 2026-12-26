@@ -1,0 +1,6 @@
+[Unit]
+Description=Weekly stalled-backlog report (triage/blocked; report-only)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/scripts/triage_sweep.py --age-days 14

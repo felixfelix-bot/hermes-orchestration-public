@@ -1,0 +1,19 @@
+---
+# 78-age-key-custody — HISTORICALLY distributed one Shamir share of the sops age
+# key per local node (PLAN-secret-authority-local workstream C).
+#
+# SUPERSEDED (hermes-trust-root PLAN §3c): custody is now OPERATOR-ONLY. The age
+# key must NEVER reside on a fleet node. Distribution is DISABLED, and the
+# remediation tasks in tasks/main.yml REMOVE the whole key + any shares from the
+# node on converge.
+age_key_custody_enabled: false
+age_key_removal_enabled: true
+age_key_share_dir: "{{ lookup('env', 'HOME') }}/.hermes/keys/fleet-age-shares"
+age_key_dest_dir: /etc/hermes/age-shares
+age_key_dest_file: "{{ age_key_dest_dir }}/fleet-age.share"
+age_key_node_share_index:
+  node-a: 1
+  node-b: 2
+  node-e: 3
+  node-f: 4
+  node-g: 5

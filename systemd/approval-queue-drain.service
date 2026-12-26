@@ -1,0 +1,39 @@
+[Unit]
+# Drain the root-side approval spool when the T14 broker is reachable.
+#
+# The queue exists because the broker is not always up: T14 is a laptop that
+# gets closed, and its mesh address is sometimes unrouted. A request enqueued
+# while it is away must survive reboot and go out later, not be lost in a chat
+# message. This timer is the "later".
+Description=hermes: drain the pending root-side approval queue
+Documentation=file://%h/hermes-orchestration/docs/PLAN-approval-queue-2026-11-27.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=%h
+EnvironmentFile=-%h/.hermes/bot/approval_queue.env
+Environment=PATH=%h/.hermes/hermes-agent/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+# One drain attempt per tick. The client aborts the whole sweep on a transport
+# error rather than retrying each item, so a broker that is down costs one
+# failed connect per tick, not one per queued request.
+#
+# Exit 1 means "could not reach the broker". While T14 is powered off that is
+# the EXPECTED steady state, and a unit parked in `failed` would be flagged by
+# the fleet-health sensors every 15 minutes for a condition the queue already
+# handles. So a transport failure is recorded in the journal and the unit stays
+# successful. What must never be silent is a request being LOST — and that
+# cannot happen here: a failed drain leaves the item in pending/ with its
+# attempt counter advanced, which `approval_queue.py status` reports.
+ExecStart=/bin/sh -c '\
+  python3 %h/.hermes/scripts/approval_queue.py drain \
+    --addr "${APPROVAL_BROKER_ADDR}"; rc=$?; \
+  [ "$rc" -eq 0 ] && exit 0; \
+  echo "approval-queue: broker unreachable (rc=$rc); request(s) stay queued" >&2; \
+  exit 0'
+
+# A drain must never outlive its tick.
+TimeoutStartSec=120
+Nice=10

@@ -1,0 +1,9 @@
+---
+# 76-signal-platform handler — reload unit files, then bounce the gateway so the
+# Signal adapter is (un)loaded exactly once per change.
+- name: signal-platform-reload
+  systemd: { daemon_reload: true, scope: user }
+
+- name: signal-platform-restart-gateway
+  systemd: { name: hermes-gateway.service, state: restarted, scope: user }
+  failed_when: false

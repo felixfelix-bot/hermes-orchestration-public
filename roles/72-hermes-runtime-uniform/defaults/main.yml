@@ -1,0 +1,15 @@
+---
+# 72-hermes-runtime-uniform — one interchangeable Hermes runtime across [hermes].
+#
+# Target layout: ~/.hermes/hermes-agent is a git checkout of the fleet fork at
+# ``fork/main``, editable-installed into the node venv. This is the layout the
+# primary (node-a) already has; role 51-repo-first can then fast-forward it
+# and every runtime fix (e.g. the delegation-marker snapshot exclusion) ships
+# uniformly.
+hermes_agent_dir: "{{ hermes_home }}/hermes-agent"
+hermes_agent_fork_url: "https://github.com/example-user/hermes-agent.git"
+hermes_agent_fork_ref: "main"
+hermes_quarantine_dir: "{{ hermes_home }}/quarantine"
+
+# Restart hermes-gateway.service (user scope) when the checkout moves.
+runtime_restart_gateway: true

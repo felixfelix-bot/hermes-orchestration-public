@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Legacy STANDALONE pre-commit — secret scan for a repo with its own
+# .secret-patterns.txt and NO fleet gate at ~/.git-hooks.
+#
+# REWRITTEN 2026-10-08 (hook-cost remediation). The previous form ran
+# `git diff --cached -- "$file"` inside a (files x patterns) loop, i.e.
+# (N_files x N_patterns) subprocesses. On a 123-file merge that exceeded 9
+# MINUTES and had to be killed, blocking the merge train. This runs ONE grep per
+# file over ADDED lines only, using the catalogue as a single PCRE alternation
+# (grep -P accepts only one pattern), so removing a secret is no longer
+# misreported as adding one. Cost is O(N_files), not O(N_files x N_patterns).
+# Prefer the fleet gate (scripts/install-hooks.sh).
+set -e
+
+TOPLEVEL="$(git rev-parse --show-toplevel)"
+PATTERNS_FILE="$TOPLEVEL/.secret-patterns.txt"
+
+if [ ! -f "$PATTERNS_FILE" ]; then
+    exit 0  # no patterns file = no scanning
+fi
+
+CLEAN_PATTERNS="$(mktemp)"
+trap 'rm -f "$CLEAN_PATTERNS"' EXIT
+grep -vE '^[[:space:]]*(#|$)' "$PATTERNS_FILE" > "$CLEAN_PATTERNS" || true
+if [ ! -s "$CLEAN_PATTERNS" ]; then
+    exit 0
+fi
+
+COMBINED="$(sed 's/^/(?:/; s/$/)/' "$CLEAN_PATTERNS" | paste -sd'|' -)"
+__rc=0; printf '' | grep -qP -- "$COMBINED" 2>/dev/null || __rc=$?
+if [ "$__rc" -gt 1 ]; then
+    echo "COMMIT BLOCKED — the .secret-patterns.txt catalogue is not valid PCRE (fail-closed)."
+    exit 1
+fi
+
+STAGED="$(git diff --cached --name-only --diff-filter=ACM 2>/dev/null)"
+if [ -z "$STAGED" ]; then
+    exit 0
+fi
+
+FOUND=0
+for file in $STAGED; do
+    [ -f "$file" ] || continue
+    MATCH="$(git diff --cached -U0 -- "$file" 2>/dev/null \
+        | grep -a '^+' | grep -av '^+++' \
+        | grep -aP -- "$COMBINED" 2>/dev/null | head -3 || true)"
+    if [ -n "$MATCH" ]; then
+        echo "SECRET DETECTED in $file:"
+        printf '%s\n' "$MATCH"
+        FOUND=1
+    fi
+done
+
+if [ $FOUND -eq 1 ]; then
+    echo ""
+    echo "COMMIT BLOCKED — secret pattern detected."
+    echo "Override (NOT RECOMMENDED): git commit --no-verify"
+    exit 1
+fi
+
+exit 0

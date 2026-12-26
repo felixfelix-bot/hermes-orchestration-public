@@ -1,0 +1,11 @@
+[Unit]
+Description=Reconcile shared-router lease every 30s (ADR-014)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=30s
+AccuracySec=10s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

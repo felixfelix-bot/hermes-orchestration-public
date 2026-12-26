@@ -1,0 +1,109 @@
+---
+# /tmp placement. Gated by memory_tmp_mode (default none = untouched).
+#
+#  mask: /tmp becomes a normal directory on the root filesystem. Supported
+#        upstream — systemd's NEWS states /tmp tmpfs "can be masked and
+#        /etc/fstab can override it". For build-heavy hosts whose scratch
+#        legitimately wants tens of GB, on disk is the honest answer: a bounded
+#        RAM disk just fails with ENOSPC later instead of now.
+#  cap : keep the RAM disk but bound it, so an overrun fails loudly.
+#
+# Both modes only take effect after a reboot, which is why the last task says so
+# explicitly rather than leaving the operator to discover it.
+
+- name: Check the current /tmp filesystem
+  ansible.builtin.command: findmnt -no FSTYPE /tmp
+  register: _tmp_fstype
+  changed_when: false
+  failed_when: false
+  when: memory_tmp_mode != 'none'
+
+- name: Ensure the tmp.mount drop-in directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/system/tmp.mount.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  when: memory_tmp_mode == 'cap'
+
+- name: Cap the tmpfs /tmp at {{ memory_tmp_cap_size }}
+  ansible.builtin.template:
+    src: tmp-mount-size.conf.j2
+    dest: /etc/systemd/system/tmp.mount.d/size.conf
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  notify: Reload systemd
+  when: memory_tmp_mode == 'cap'
+
+- name: Remove the tmpfs cap
+  ansible.builtin.file:
+    path: /etc/systemd/system/tmp.mount.d/size.conf
+    state: absent
+  become: true
+  notify: Reload systemd
+  when: memory_tmp_mode != 'cap'
+
+- name: Make /tmp disk-backed by masking tmp.mount
+  ansible.builtin.file:
+    src: /dev/null
+    dest: /etc/systemd/system/tmp.mount
+    state: link
+    force: true
+  become: true
+  notify: Reload systemd
+  when: memory_tmp_mode == 'mask'
+
+# Only remove the mask if WE created it. `state: absent` on this path is
+# unconditional, so before this guard a converge with memory_tmp_mode=cap deleted
+# whatever /etc/systemd/system/tmp.mount happened to be there — including an
+# operator's hand-written unit or an fstab-generated one. Removing provenance
+# from a file the role does not own is how a converge becomes destructive.
+- name: Stat any existing tmp.mount override
+  ansible.builtin.stat:
+    path: /etc/systemd/system/tmp.mount
+    follow: false
+  register: _tmp_mount_override
+  become: true
+  when: memory_tmp_mode != 'mask'
+
+- name: Remove the tmp.mount mask (only if it is our symlink to /dev/null)
+  ansible.builtin.file:
+    path: /etc/systemd/system/tmp.mount
+    state: absent
+  become: true
+  notify: Reload systemd
+  when:
+    - memory_tmp_mode != 'mask'
+    - _tmp_mount_override.stat.exists | default(false)
+    - _tmp_mount_override.stat.islnk | default(false)
+    - (_tmp_mount_override.stat.lnk_target | default('')) == '/dev/null'
+
+- name: Warn about a tmp.mount override this role did not create
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: /etc/systemd/system/tmp.mount exists and is not this role's
+      /dev/null mask (it is {{ 'a symlink to ' ~ _tmp_mount_override.stat.lnk_target
+      if _tmp_mount_override.stat.islnk | default(false) else 'a real file' }}).
+      Leaving it in place — memory_tmp_mode={{ memory_tmp_mode }} does not own it.
+      Remove it by hand if it was meant to be temporary.
+  when:
+    - memory_tmp_mode != 'mask'
+    - _tmp_mount_override.stat.exists | default(false)
+    - not (
+        (_tmp_mount_override.stat.islnk | default(false)) and
+        ((_tmp_mount_override.stat.lnk_target | default('')) == '/dev/null')
+      )
+
+- name: Flag the reboot needed to detach the RAM disk
+  ansible.builtin.debug:
+    msg: >-
+      /tmp is still a tmpfs mount in this boot. Reboot to make /tmp
+      disk-backed, then confirm with: findmnt /tmp  (expects no output)
+  when:
+    - memory_tmp_mode == 'mask'
+    - _tmp_fstype.stdout is defined
+    - (_tmp_fstype.stdout | trim) == 'tmpfs'

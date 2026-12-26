@@ -1,0 +1,6 @@
+---
+# 27-router-failover defaults — D-125 Phase 3 / D-131 10.8 (forwarding node only).
+fleet_router_failover: false
+fleet_cw_ssh: ""
+fleet_cw_ssh_key: "~/.ssh/laptop_sync"
+fleet_router_failover_enable: 1

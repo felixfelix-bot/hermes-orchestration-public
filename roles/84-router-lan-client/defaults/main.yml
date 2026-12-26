@@ -1,0 +1,87 @@
+---
+# 84-router-lan-client — point a fleet node at CW's token-authed router share
+# (fleet P1, t_d219612e) and REMOVE duplicate upstream keys so there is a
+# SINGLE quota authority (CW's zai_proxy). Off by default; enable per host:
+#   router_lan_client_enabled=true
+#   router_lan_client_router_ssh="operator@example.com"   (CW, primary)
+#   router_lan_client_router_netbird="fleet@198.51.100.101.9"     (overlay fallback)
+#   router_lan_client_ssh_key="~/.ssh/laptop_sync"
+#
+# The NetBird value MUST be the IPv4 overlay form (198.51.100.x.y). A node's wt0
+# interface commonly has NO IPv6 address, so the ULA form (fd97:…) that some
+# inventories carried could never dial; and a LAN IP there just duplicates the
+# primary. Both were observed live on node-b (2026-10-08).
+#
+# What it does on the client node:
+#   1. Pulls the share token from CW over SSH (no_log; never in git), trying the
+#      LAN host first and the NetBird address second — a stale mDNS window used
+#      to abort the whole converge.
+#   2. Installs cw-router-tunnel.sh + unit (local 127.0.0.1:9099 -> CW:9098),
+#      LAN primary + real NetBird fallback, auto-restart.
+#   3. Repoints model.base_url to http://127.0.0.1:9099 (kills the localhost
+#      IPv6 trap) in the home config AND every profile config, and writes
+#      GLM_API_KEY=<share token> + GLM_BASE_URL into the home env AND every
+#      profile env: the router share front authenticates EVERY request, so a
+#      profile that carries no credential at all would 401 (it used to be
+#      served for free by the loopback-trusted proxy).
+#   4. Disarms the passive failover watcher (fleet_router_failover_enable=0
+#      semantics + the watcher unit itself) — starting a local proxy would
+#      double-spend quota — and pins the failover state to `tunnel` so the
+#      */5 proxy-watchdog keeps declining instead of trying to manage :9099.
+#   5. Strips upstream provider keys from the home env and every profile env
+#      (backup first, timestamps in the file name) — the router holds ALL
+#      provider credentials now; the client holds only the share token.
+router_lan_client_enabled: false
+router_lan_client_router_ssh: ""
+# Fallback dial target = the FIPS mesh name. The fleet transport is FIPS; NetBird
+# is no longer installed anywhere, so an overlay fallback could never answer
+# (that is exactly the bug the 2026-10-08 comment below records twice over).
+router_lan_client_router_fips: ""
+# DEPRECATED, kept only so an older inventory does not hard-fail mid-converge.
+# Not rendered into the tunnel env any more: the tunnel dials LAN -> FIPS.
+router_lan_client_router_netbird: ""
+router_lan_client_ssh_key: "~/.ssh/laptop_sync"
+# The fleet router's working proxy port. :9098 is the token-authed share
+# sidecar; :9099 is the raw follower port with NO auth.
+#
+# This is a lan-share CLIENT: it holds a share token (GLM_API_KEY) and the
+# tunnel's whole purpose is that the token is verified at the far end. Pointing
+# it at :9099 skips the token check completely — measured 2026-11-28 on node-b:
+# unauthenticated POST and a bogus Bearer both returned 200 through the tunnel,
+# while :9098 answered 401. Use the authed sidecar or the token is decoration.
+router_lan_client_remote_port: 9098
+# Disarm the failover machinery (watcher unit + state pin). Off only for a
+# deliberate local-proxy node, which is the opposite of a lan-share client.
+router_lan_client_disarm_failover: true
+# NetBird overlay: interface name + the MTU clamp that makes the fallback path
+# usable (see the 2b block in tasks/main.yml for the measurement). 0 = leave the
+# host as NetBird configured it (1280).
+router_lan_client_netbird_iface: wt0
+router_lan_client_netbird_mtu: 0
+# Remote path of the sidecar's token on the router host.
+router_share_token_remote: "~/.hermes/bot/lan_share_token"
+# Scoped by discovery on the client (find runs on the TARGET; a control-node
+# fileglob would resolve against the controller and silently skip profiles).
+# The discovered lists are set_fact'd in tasks/main.yml (_client_config_files,
+# _client_env_files) — defaults must not reference a registered var.
+router_lan_client_scan_depth: 2
+# Upstream provider key prefixes to remove on the client (share token only).
+router_lan_client_key_prefixes:
+  - ZAI_OUR_KEY
+  - ZAI_API_KEY
+  - Z_AI_API_KEY
+  - GLM_API_KEY_ORIG
+  - DEEPINFRA_API_KEY
+  - NEURALWATT_API_KEY
+  - TELNYX_API_KEY
+  - ROUTSTR_API_KEY
+  - ROUTSTRD_API_KEY
+  - OPENROUTER_API_KEY
+  - OLLAMA_CLOUD_API_KEY
+  - OLLAMA_CLOUD_API_KEY_2
+  - OLLAMA_CLOUD_API_KEY_3_STOIC_HERSCHEL_499
+  - OLLAMA_CLOUD_API_KEY_4_SLEEPY_EASLEY_477
+  - DEEPSEEK_API_KEY
+  - OPENCODE_GO_API_KEY
+  - PPQ_API_KEY
+  - KIMI_PLATFORM_API_KEY

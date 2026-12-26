@@ -1,0 +1,5 @@
+---
+- name: Reload fleet-agent units
+  ansible.builtin.systemd:
+    daemon_reload: true
+    scope: user

@@ -1,0 +1,64 @@
+# cred-needles-exclude v1 — rule IDs the fleet literal gate does NOT enforce.
+# Card t_3f2c9f1d (2026-09-23). Format:
+#     <rule-id> TAB <owner-card> TAB <why>
+#
+# WHY THIS FILE EXISTS
+#   ~/secrets/cred-scan-rules.json is the source of truth for the needle table, and
+#   its rule set grew (CRED-H2/H6, 2026-09-20) by 7 `hexpriv_doc_20260920_*` ids that
+#   are DOCUMENTATION / E2E PLACEHOLDER values, not retired live secrets. Enforcing
+#   them adds no leak-recovery value and refuses legitimate content:
+#     * with them in the table, `cred_gate.sh --tree HEAD` returned rc=1 (refused)
+#       on hermes-orchestration itself — 10 hits — and on the market clone — 2 hits
+#       in `.github/workflows/e2e.yml` + `e2e/test-config.ts` (measured 2026-09-23,
+#       the same trees that were clean under the 30-rule table);
+#     * the 7 ids match 762 files on this host (738 under ~/worktrees, 24 under
+#       ~/reports) plus 2998 rows / 5623 occurrences in the local state.db
+#       transcripts (2026-09-22 H6 re-scan). Probe: t_3f2c9f1d workspace
+#       probe-impact.out. 5 of the 7 are near-constant strings (see below), so most
+#       of that is other people's test data, not our leak.
+#
+# WHAT AN EXCLUSION IS AND IS NOT
+#   * It removes ONE rule id from the ENFORCED table: the fleet stops looking for it.
+#   * It is NOT a path exemption (that is cred-exempt.txt) and NOT a source edit —
+#     the rules stay in the JSON; build-cred-needles.py prints them under
+#     "EXCLUDED (n)" on every generation and stamps `# excluded=n exclude_sha256=…`
+#     into the table header, so the divergence is visible and auditable rather than
+#     silent. Before this file, the same 7 ids were absent from the deployed table
+#     with NO record of why, and `--check` reported STALE forever.
+#   * Re-enforcing an id = delete its row here, then
+#     `python3 ~/.git-hooks/build-cred-needles.py --install` (and record the decision
+#     in README -> needle-table policy). A row naming an id that is not in the source
+#     is warned about as inert; a malformed row is ignored — both only make the gate
+#     STRICTER, so a typo can never silently widen the policy.
+#
+# CHARACTERISATION OF THE 7 (masked: length + character-class only, never a value)
+#   all are len=64 hex:
+#     hexpriv_doc_20260920_00000000  distinct=2, 63/64 identical  -> a "small
+#         integer" secp256k1 private-key test vector; occurs 13x in each vendored
+#         `libsecp256k1/src/wycheproof/ecdh_secp256k1_test.json` (balloon-* trees).
+#     hexpriv_doc_20260920_E2E00000 / _e2e00000  distinct=4, 60/64 identical -> a
+#         synthetic placeholder key; published on purpose by the market clones'
+#         e2e CI (`e2e.yml`, `e2e/test-config.ts`) and the e2e docs.
+#     hexpriv_doc_20260920_E2E22222 / _e2e22222  distinct=2, 62/64 identical -> the
+#         second e2e placeholder key; published in the same files.
+#     hexpriv_doc_20260920_8D3F031A / _8d3f031a  distinct=16 (full hex alphabet, so
+#         NOT a placeholder) -> a real-looking key, published on purpose inside the
+#         fleet's OWN audit/skills docs (`devops/travel-data-audit/references/
+#         node-b-audit-2026-07.md`, repeated in hermes-orchestration,
+#         hermes-manager-skills-publish and key-migration copies).
+#
+# RESIDUAL RISK (recorded, not hidden)
+#   Excluding the 8D3F031A pair means the gate no longer detects that value anywhere,
+#   including in a new file. It was NOT detected before this card either (it was
+#   simply missing from the 30-rule table), so this file changes no detection that
+#   ever ran — but a future rotation should either re-enforce the pair and exempt its
+#   documentation carriers per repo (`cred-exempt.txt`, now repo-scoped), or confirm
+#   the value is a documentation example. The 5 placeholders carry no such risk.
+
+hexpriv_doc_20260920_00000000	t_3f2c9f1d	secp256k1 "small integer" test vector, 13x in each vendored wycheproof ecdh test JSON — third-party test data, not a secret
+hexpriv_doc_20260920_E2E00000	t_3f2c9f1d	synthetic e2e placeholder key (upper-case spelling) published by the market clones' e2e CI and docs
+hexpriv_doc_20260920_e2e00000	t_3f2c9f1d	synthetic e2e placeholder key published in .github/workflows/e2e.yml + e2e/test-config.ts + e2e docs
+hexpriv_doc_20260920_E2E22222	t_3f2c9f1d	second synthetic e2e placeholder key (upper-case spelling), same published carrier files
+hexpriv_doc_20260920_e2e22222	t_3f2c9f1d	second synthetic e2e placeholder key, same published carrier files
+hexpriv_doc_20260920_8D3F031A	t_3f2c9f1d	real-looking key published on purpose in the fleet's own audit/skills docs (node-b-audit-2026-07.md) — see RESIDUAL RISK above
+hexpriv_doc_20260920_8d3f031a	t_3f2c9f1d	the same doc-published key in the other letter case — see RESIDUAL RISK above

@@ -1,0 +1,123 @@
+---
+# 93-repo-layout — declare WHERE every loop repo lives on every node, and make
+# `$HOME/repos/<name>` resolve for the canonical checkouts.
+#
+# Why this role exists (2026-10-18, operator request)
+# --------------------------------------------------
+# The node-f home migration (2026-10-16) rebuilt `~/repos` with REAL CLONES of one
+# repo set while 17 canonical checkouts stayed in `/data/repos`. Manager scripts
+# resolve `Path.home()/"repos"/"<repo>"` — a documented layout
+# (cross-host-work-handover/references/post-migration-long-tail.md) — so for
+# those repos the path simply did not resolve. The failures surfaced to the
+# operator as `no_agent` cron alarms:
+#
+#   * work-and-apartment-open-items -> "data file missing .../open-items.json"
+#   * work-and-apartment-deadlines  -> "data file missing .../deadlines.json"
+#
+# The script was correct and the repo existed; only the path was gone. There was
+# no guard because NOTHING DECLARED THE REPO SET — `00-bootstrap` merely scans
+# `$HOME/*` for `.git` dirs and writes `repos.txt`, and no role enumerates the
+# repos a node is expected to carry. A migration therefore had no checklist.
+#
+# This role is that declaration + the reconciliation:
+#   1. assert every declared repo resolves on the node (fail loudly, at converge
+#      time, instead of at 19:00 in a cron alarm);
+#   2. link each canonical checkout into `$HOME/repos/<name>` so the documented
+#      layout resolves (the same healer as `scripts/fleet/fleet_repo_layout_reconcile.py`,
+#      which stays as the runtime/cron path);
+#   3. install that reconciler + register its cron, so a rebuild of `~/repos`
+#      self-heals between converges.
+#
+# Gating: a host with no declared repos is a NO-OP, so the uniform playbook
+# (playbook-node.yml) stays safe on every node.
+
+- name: Resolve the declared repo set for this node
+  ansible.builtin.set_fact:
+    repo_layout_expected: "{{ repo_layout_repos | default([]) }}"
+    repo_layout_shared: "{{ repo_layout_shared_dir | default('/data/repos') }}"
+    repo_layout_home_repos: "{{ hermes_operator_home }}/repos"
+    repo_layout_reconciler: "{{ scripts_dir }}/fleet_repo_layout_reconcile.py"
+
+- name: Repo layout (skip when this node declares no repos)
+  when: repo_layout_expected | length > 0
+  block:
+    # ORDER MATTERS: install the reconciler FIRST. Every decision in this role
+    # (what is missing, what to link, what is still unresolved) is made by that
+    # script in tested Python, never by Jinja set arithmetic.
+    #
+    # Why (2026-10-18): the first version of this role computed "missing" with
+    # `selectattr('stat.exists') | difference(...)` over looped (repo, layout)
+    # tuples. A negative test with a deliberately-absent repo reported
+    # "All assertions passed" — a guard that could not fail. The rule now lives
+    # once, in scripts/fleet/fleet_repo_layout_reconcile.py (unit tested).
+    - name: Install the runtime repo-layout reconciler
+      ansible.builtin.copy:
+        src: "{{ repo_dir }}/scripts/fleet/fleet_repo_layout_reconcile.py"
+        dest: "{{ repo_layout_reconciler }}"
+        mode: "0755"
+        owner: "{{ hermes_operator_user }}"
+
+    - name: Fail when a declared repo resolves in NO layout
+      ansible.builtin.command:
+        argv: "{{ [ansible_playbook_python | default('python3'),
+                    repo_layout_reconciler, '--check',
+                    '--expected', repo_layout_expected | join(','),
+                    '--home-repos', repo_layout_home_repos,
+                    '--shared', repo_layout_shared] }}"
+      register: repo_layout_check
+      changed_when: false
+      # rc 1 == at least one declared repo is absent from every layout. That is
+      # exactly the 2026-10-18 failure: fail the converge, not a 19:00 cron.
+      failed_when: repo_layout_check.rc != 0
+
+    - name: Link canonical checkouts into $HOME/repos (documented layout)
+      # Idempotent: `force: false` never replaces an existing entry, so a real
+      # clone under $HOME/repos always wins over a symlink. The script links
+      # only repos present in the shared dir AND absent from $HOME/repos, and
+      # is silent when there is nothing to do.
+      ansible.builtin.command:
+        argv: "{{ [ansible_playbook_python | default('python3'),
+                    repo_layout_reconciler,
+                    '--home-repos', repo_layout_home_repos,
+                    '--shared', repo_layout_shared] }}"
+      register: repo_layout_link
+      changed_when: "'linked' in repo_layout_link.stdout"
+
+    - name: Verify the declared layout resolves (read back from the node)
+      ansible.builtin.command:
+        argv: "{{ [ansible_playbook_python | default('python3'),
+                    repo_layout_reconciler, '--dry-run',
+                    '--home-repos', repo_layout_home_repos,
+                    '--shared', repo_layout_shared] }}"
+      register: repo_layout_verify
+      changed_when: false
+
+    # Parity: the declaration vs what is actually on disk. Deliberately a
+    # WARNING (failed_when: false), not a failure: a repo cloned today and not yet
+    # added to host_vars is ordinary drift, and failing the converge for it would
+    # paint the fleet red for doing normal work. The dangerous direction —
+    # declared but resolvable nowhere — is enforced above by --check.
+    - name: Report repos on disk that the declaration does not mention
+      ansible.builtin.command:
+        argv: "{{ [ansible_playbook_python | default('python3'),
+                    repo_layout_reconciler, '--parity',
+                    '--expected', repo_layout_expected | join(','),
+                    '--home-repos', repo_layout_home_repos,
+                    '--shared', repo_layout_shared] }}"
+      register: repo_layout_parity
+      changed_when: false
+      failed_when: false
+
+    - name: Surface undeclared repos (drift, not an error)
+      ansible.builtin.debug:
+        msg: "{{ repo_layout_parity.stdout_lines }}"
+      when: repo_layout_parity.stdout | length > 0
+
+    - name: Assert nothing is left to link
+      ansible.builtin.assert:
+        that:
+          - "'dry-run' not in repo_layout_verify.stdout"
+        fail_msg: >-
+          repo-layout: after linking, {{ inventory_hostname }} still has repos
+          needing a $HOME/repos entry: {{ repo_layout_verify.stdout }}
+        quiet: true

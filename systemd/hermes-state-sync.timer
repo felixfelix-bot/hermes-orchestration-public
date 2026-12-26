@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily Hermes state sync to ngit
+[Timer]
+OnCalendar=*-*-* 04:00:00
+Persistent=true
+RandomizedDelaySec=300
+[Install]
+WantedBy=timers.target

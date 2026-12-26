@@ -1,0 +1,11 @@
+[Unit]
+Description=Fleet soak check every 30 min
+
+[Timer]
+OnBootSec=300
+OnUnitActiveSec=1800
+AccuracySec=60
+Persistent=true
+
+[Install]
+WantedBy=timers.target

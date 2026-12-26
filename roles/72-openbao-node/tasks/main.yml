@@ -1,0 +1,79 @@
+---
+# 72-openbao-node tasks. The AppRole wrapping set is decrypted ON THE CONTROLLER
+# only when credential (re)delivery is explicitly enabled (see defaults).
+- name: Decrypt the AppRole wrapping set (controller)
+  ansible.builtin.command: "{{ openbao_sops_bin }} -d {{ openbao_approle_sops }}"
+  environment:
+    SOPS_AGE_KEY_FILE: "{{ openbao_age_key_file }}"
+  delegate_to: localhost
+  become: false
+  register: _openbao_wrap
+  changed_when: false
+  check_mode: false   # must run in --check to feed the creds fact
+  no_log: true
+  when:
+    - openbao_node_enabled | bool
+    - openbao_approle_delivery_enabled | bool
+
+- name: Resolve this node's AppRole credentials
+  ansible.builtin.set_fact:
+    _openbao_creds: "{{ (_openbao_wrap.stdout | from_yaml).nodes.get(fleet_node, {}) }}"
+  when:
+    - openbao_node_enabled | bool
+    - openbao_approle_delivery_enabled | bool
+  no_log: true
+
+- name: OpenBao node access
+  when: openbao_node_enabled | bool
+  block:
+    - name: Ensure the OpenBao creds dir
+      ansible.builtin.file:
+        path: "{{ home_dir }}/.hermes/openbao"
+        state: directory
+        mode: "0700"
+
+    - name: Install the AppRole-aware fleet_secret helper
+      ansible.builtin.copy:
+        src: "{{ repo_dir }}/scripts/fleet/fleet_secret.py"
+        dest: "{{ hermes_home }}/scripts/fleet_secret.py"
+        mode: "0755"
+
+    - name: Install the trust-root request client
+      ansible.builtin.copy:
+        src: "{{ repo_dir }}/scripts/fleet/broker_request.py"
+        dest: "{{ hermes_home }}/scripts/broker_request.py"
+        mode: "0755"
+
+    # OFF unless openbao_approle_delivery_enabled: a converge must not clobber the
+    # node's trust-root (out-of-band) AppRole creds with the old VPS wrapping.
+    - name: Write the node AppRole credentials (delivery only)
+      ansible.builtin.copy:
+        content: "{{ item.value }}\n"
+        dest: "{{ home_dir }}/.hermes/openbao/{{ item.key }}"
+        mode: "0600"
+      loop:
+        - { key: "role-id", value: "{{ _openbao_creds.role_id }}" }
+        - { key: "secret-id", value: "{{ _openbao_creds.secret_id }}" }
+      loop_control: { label: "{{ item.key }}" }
+      no_log: true
+      when:
+        - openbao_approle_delivery_enabled | bool
+        - _openbao_creds.role_id is defined
+
+    - name: Write the OpenBao env file
+      ansible.builtin.copy:
+        dest: "{{ home_dir }}/.hermes/openbao/env"
+        mode: "0600"
+        content: |
+          export OPENBAO_ADDR={{ openbao_mesh_url }}
+          export OPENBAO_ROLE_ID_FILE={{ home_dir }}/.hermes/openbao/role-id
+          export OPENBAO_SECRET_ID_FILE={{ home_dir }}/.hermes/openbao/secret-id
+
+    - name: Source the OpenBao env from the login shell
+      ansible.builtin.blockinfile:
+        path: "{{ home_dir }}/.bashrc"
+        create: true
+        mode: "0644"
+        marker: "# {mark} ANSIBLE MANAGED openbao env (ADR-020)"
+        block: |
+          [ -f {{ home_dir }}/.hermes/openbao/env ] && . {{ home_dir }}/.hermes/openbao/env

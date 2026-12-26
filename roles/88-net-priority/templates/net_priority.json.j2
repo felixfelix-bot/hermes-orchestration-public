@@ -1,0 +1,7 @@
+{
+  "_comment": "Rendered by roles/88-net-priority. Do not hand-edit.",
+  "wired_metric": {{ net_priority_wired_metric | int }},
+  "wifi_metric": {{ net_priority_wifi_metric | int }},
+  "ethernet_allowlist_macs": {{ (net_priority_allow_macs | default('') | string).split(',') | map('trim') | select() | list | to_json }},
+  "secondary_macs": {{ (net_priority_secondary_macs | default('') | string).split(',') | map('trim') | select() | list | to_json }}
+}

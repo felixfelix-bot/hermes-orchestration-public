@@ -1,0 +1,6 @@
+DEFAULT install
+LABEL install
+  MENU LABEL Ubuntu {{ pxe_ubuntu_version }} autoinstall
+  KERNEL linux
+  INITRD initrd
+  APPEND ip=dhcp nameserver=1.1.1.1 url=http://{{ pxe_gateway_ip }}:{{ pxe_http_port }}/{{ pxe_iso_name }} autoinstall ds=nocloud-net;s=http://{{ pxe_gateway_ip }}:{{ pxe_http_port }}/ ---

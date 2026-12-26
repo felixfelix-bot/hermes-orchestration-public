@@ -1,0 +1,179 @@
+---
+# 29-live-router defaults (D-134).
+router_model_deepseek_flash_canonical: deepseek/deepseek-flash
+# Applied model defaults are TIER aliases (resolved by the flat router), not
+# concrete pins, so no single exhausted lane can take a lane down.
+router_model_global_tier: tier/worker-heavy
+router_model_manager_tier: tier/manager-min
+# The gateway must resolve a provider that has a key in the
+# default (pre-profile) scope; the local flat router does the
+# actual selection. Keep this off z.ai unless it is funded.
+router_model_provider: openrouter
+router_proxy_base_url: http://127.0.0.1:9099
+# Python for the router host's own tooling (e.g. the viz renderer's matplotlib
+# probe). Role 29 USED this without defining it — it only existed in role
+# 49-sqlite's defaults, so `playbook-live-router.yml` (roles 29/51/82/83, no 49)
+# failed at check with "'hermes_venv_dir' is undefined" and the focused router
+# deploy could never run (found 2026-10-14). Mirror role 49's value here.
+hermes_venv_dir: "{{ hermes_home }}/hermes-agent/venv"
+router_aux_cap_usd_per_m: 0.20
+router_aux_hard_usd_per_m: 0.50
+router_live_routing: true
+# D-135: Signal is a Tier-LOW platform (no edit support) so the long-running
+# heartbeat is off by default. Give Signal an explicit per-platform override so
+# a long autonomous turn reports progress instead of going silent.
+display_signal_notify_interval: 300
+# Where this host's USER systemd units live. Use the per-host `home_dir`
+# (inventory) — NOT lookup('env','HOME'), which resolves to the CONTROLLER's home
+# and breaks on any node whose user differs (e.g. fleet laptops). Falls back
+# to /home/<ansible_user> so it is safe under gather_facts: false.
+proxy_user_systemd_dir: "{{ home_dir | default('/home/' ~ (hermes_operator_user | default('root'))) }}/.config/systemd/user"
+# Canonical router modules owned by this role (single source of truth).
+router_engine_files:
+  - zai_proxy.py
+  - session_budget.py   # 2026-10-29 burn stop: per-worker-session cap
+  - flat_router.py
+  - router_state.py
+  # Sibling imported by zai_proxy.py (flat-router 503 body). Was in the
+  # repo but omitted from this install list -> bot_dir lacked it -> zai-proxy
+  # crash-looped (ModuleNotFoundError) and the pricing monitor went red every
+  # tick. t_e7c5d5534f00.
+  - router_error_body.py
+  - lane_cascade.py
+  - compression_cost_governor.py
+  - model_tier_router.py   # deprecated registry-backed shim (Phase M5)
+  # Phase H (2026-09-17): Kalman health is version-controlled + deployed here so
+  # the MIN_SCORED fix (no scored verdict from 1-2 points) can't drift live-only.
+  - kalman_health.py
+  # Phase M5 (2026-09-17): compression_model_router.py retired (dead hook).
+  # OpenAI Codex (ChatGPT-subscription) lane client, t_983e7570. Imported
+  # lazily by Handler._try_external_codex, so it must be present in bot_dir or
+  # the lane fails closed with a ModuleNotFoundError in the log.
+  - codex_lane.py
+  # Vendored copy of ~/.hermes/hermes-agent/tools/schema_sanitizer.py (same
+  # card) — the proxy cannot import the Hermes tree, see the file's header.
+  - tool_schema_sanitizer.py
+  # Manager context-length governor (2026-10-04). Tracked in git but listed in
+  # NO role's deploy list, so a rebuilt manager node never installed it — the
+  # exact D-141 drift this list exists to prevent. It was ALSO deployed only by
+  # role 23's catch-all glob, which meant the live copy could silently diverge
+  # from origin/master (it did: the 256k pin lived only on a local branch while
+  # master still shipped 1_048_576 = unbounded manager context). Listed here as
+  # the single explicit owner; role 23's glob now excludes it.
+  - dynamic_context_length_governor.py
+  # Provider time-of-day PRICE schedule (2026-10-11, pr/peak-price-dispatch).
+  # flat_router.py imports it to factor DeepSeek peak/off-peak into the lane
+  # price; without it the import fails to None and the factor is inert.
+  - peak_schedule.py
+  # Router request queue + congestion pricing (2026-10-11,
+  # pr/dispatch-offload-queue): imports into zai_proxy (the hold+retry queue) and
+  # flat_router (the congestion price multiplier). Missing -> inert.
+  - router_queue.py
+
+# D-141: the proxy's env gates are NOT in the unit file — systemd folds them in
+# from ~/.config/systemd/user/zai-proxy.service.d/*.conf. Before this role owned
+# them they were live-only hand edits (`cat > .../spend-cap.conf` in
+# scripts/engine/lower-spend-cap.sh), so a rebuilt node silently lost the whole
+# pricing/resilience/spend-cap configuration. Canonical copies now live in
+# systemd/zai-proxy.service.d/ in this repo and are deployed from here.
+router_retired_lanes:
+  # t_72683a93 (2026-10-07): explicit manual retire of the dead z.ai `friend`
+  # lane. Operator decision 2026-09-21 (docs/PLAN-retire-zai-friend-key-2026-09-21.md)
+  # — keep `ours`, retire the courtesy key permanently. Phase M (2026-09-26,
+  # af14e4ad) already removed the credential + loader, so `friend` never enters
+  # KEYS and can never be dialed; this flag is the belt-and-braces operator
+  # marker so the lane is skipped by _is_manually_disabled() FIRST (before any
+  # health backoff / ghost-registry probe burns a cycle) and the self-healing
+  # auto-clear NEVER removes it (P1 policy: sidecar placed_by=operator).
+  friend:
+    reason: >-
+      Operator (Felix) 2026-09-21 decision, recorded in
+      docs/PLAN-retire-zai-friend-key-2026-09-21.md: z.ai courtesy key
+      ZAI_API_KEY retired permanently (dead since 2026-08-20; last success
+      2026-09-13; credential scrubbed 2026-09-26 Phase M). Lane structurally
+      retired from the loader in af14e4ad. NEVER auto-clear; re-enabling
+      requires a new operator-provisioned key, not this flag.
+    placed_by: operator
+    expiry: null
+  telnyx:
+    reason: >-
+      Operator credential-burn decision 2026-12-26: TELNYX_API_KEY was exposed
+      in retired private history. Telnyx is unused and must remain unavailable,
+      including its keyless demo endpoint. NEVER auto-clear; re-enabling requires
+      an explicit operator decision and a newly provisioned credential.
+    placed_by: operator
+    expiry: null
+router_proxy_dropins:
+  - pricing-phase-a.conf
+  - pricing-phase-b.conf
+  - pricing-phase-c.conf
+  - pricing-phase-d.conf
+  - resilience.conf
+  - spend-cap.conf
+  - openbao-keys.conf
+  # 2026-10-03: caller attribution (PROXY_CALLER_TAGGING) — names the process
+  # behind untagged inference traffic in api_calls.caller. It MUST be listed
+  # here or a rebuilt node silently loses the setting (exactly the D-141 drift
+  # this list exists to prevent).
+  - caller-tagging.conf
+
+# Verify the gates actually reached the RUNNING process. live_router.py reads
+# these as module-level constants (import time) and zai_proxy.py reads
+# SPEND_CAP_* at request time, so daemon-reload alone applies NOTHING — a
+# restart is required, and "on disk" is not evidence.
+#
+# Baseline (checked 2026-09-22 against pid 620846, started 13:29): all eight were
+# already present in the live process, so this check is a regression guard rather
+# than a fix for existing drift. The first converge that changes a drop-in is the
+# case it exists for.
+#
+# t_761e65be: pricing-phase-d.conf used to set four more Environment lines —
+# OPENROUTER_QUOTA_PRESSURE_ENABLED / DEEPINFRA_QUOTA_PRESSURE_ENABLED /
+# ROUTSTR_QUOTA_PRESSURE_ENABLED / ROUTSTRD_QUOTA_PRESSURE_ENABLED — that no
+# code reads (live_router.py branches on the *_CREDIT_PRESSURE_ENABLED names
+# for openrouter/deepinfra). They read as if phase-d enabled those gates but
+# did nothing, and the pricing health check asserted the dead spellings
+# (false green). All four are deleted; the list below is the complete set of
+# gates the router/proxy actually imports, and state/manager/scripts/
+# pricing-health-check.py asserts exactly the same list (pinned by
+# tests/test_pricing_health_check_gates.py).
+#
+# Deliberately absent: TELNYX_CREDIT_PRESSURE_ENABLED is read by
+# live_router.py but no drop-in enables it yet — add it here AND to the
+# producing drop-in when telnyx pressure rolls out. SPEND_CAP_METERED was
+# removed 2026-09-08 with the global metered cap: it had no code reader
+# (operator directive — a market-based router carries no spend kill-switch),
+# so asserting it was pure deploy-contract parity with nothing to guard.
+router_proxy_expected_env:
+  - OLLAMA_QUOTA_PRESSURE_ENABLED=true
+  - ZAI_QUOTA_PRESSURE_ENABLED=true
+  - PPQ_QUOTA_PRESSURE_ENABLED=true
+  - OPENROUTER_CREDIT_PRESSURE_ENABLED=true
+  - DEEPINFRA_CREDIT_PRESSURE_ENABLED=true
+  - PER_MODEL_PRICING_ENABLED=true
+  - LIVE_ROUTER_DYNAMIC_RATES_ENABLED=true
+
+# ADR-020 / deadlock-2026-10-08: the OpenBao materializer, the timer that
+# re-runs it, and the decoupled reload units are all owned here so a rebuilt node
+# cannot lose them (the timer and the proxy-restarting ExecStartPost were
+# live-only before this). The reload is a PathChanged watcher, NOT an
+# ExecStartPost restart, so no oneshot ever restarts a unit ordered after it.
+# All match the top-level `systemd-units` authority rule (systemd/*.service,
+# *.timer, *.path), so drift on them is repo-enforced.
+router_openbao_env_units:
+  - openbao-env.service
+  - openbao-env.timer
+  - openbao-providers-reload.service
+  - openbao-providers-reload.path
+# Enabled (not just installed) on converge: the timer drives the materializer,
+# the path unit drives the reload.
+router_openbao_env_enable:
+  - openbao-env.timer
+  - openbao-providers-reload.path
+
+# Cooldown (seconds) for the router-reload handler (2026-10-09 router flap).
+# The handler restarts zai-proxy on every converge that changes a router file;
+# a converge retry loop restarted :9099 every iteration and, because zai_proxy
+# takes ~15 s to bind, the port stayed down. router_reload.sh allows at most one
+# restart per this window so no loop/watchdog can storm the router.
+router_reload_cooldown_s: 180

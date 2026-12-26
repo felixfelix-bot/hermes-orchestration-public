@@ -1,0 +1,9 @@
+---
+# 58-disk-meter — measure real disk footprints so placement can reserve space
+# (Phase V6.0). Samples the filesystem on a timer and records per-run deltas
+# (the per-run hook lives in fleet_scheduler.py).
+disk_meter_interval: "1min"
+disk_meter_path: "/"
+disk_meter_margin: 2.0
+disk_meter_floor_gb: 5
+disk_meter_python: /usr/bin/python3

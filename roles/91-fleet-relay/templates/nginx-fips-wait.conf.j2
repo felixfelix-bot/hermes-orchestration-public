@@ -1,0 +1,9 @@
+# Managed by Ansible — role 91-fleet-relay. Do not edit in place.
+#
+# The relay's only listener binds the node's fips0 address. That interface is
+# created by the FIPS daemon, so without this ordering nginx can start first and
+# fail to bind ([::]:80 style wildcards fail too — here it is the mesh address
+# that must already exist). Also covers a manual `systemctl restart nginx`.
+[Unit]
+After=fips.service
+Wants=fips.service

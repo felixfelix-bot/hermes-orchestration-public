@@ -1,0 +1,133 @@
+---
+# D-166: kill the ngit-CI act cache-save tar storm.
+#
+# `actions/setup-go`'s cache-save zstd-tars the ENTIRE Go module cache once per
+# job; six-plus staggered tars saturated a 4-core node's root disk (886 w/s,
+# await 57 ms, aqu-sz 22.8, %util 82%) and drove load to 166 with PSI-io
+# some avg10=85% — the single biggest contributor to node-b's meltdown.
+#
+# ngit-ci passes act a cache-server path only when the cache is enabled
+# (src/runner/socket_adapter.rs: `settings.cache_enabled.then_some(...)`), so
+# NGIT_CI_ACT_CACHE_ENABLED=false makes act run with `--no-cache-server` and
+# the cache-save step can no longer tar or upload anything.
+#
+# Scoped by the deploy dir existing: nodes that do not run ngit-ci skip this.
+- name: Detect the ngit-CI deploy dir
+  stat: { path: "{{ ngit_ci_deploy_dir | default(home_dir + '/ngit-ci-deploy') }}" }
+  register: ngit_ci_deploy
+  failed_when: false
+
+- name: Disable the act cache server (removes the cache-save tar storm)
+  lineinfile:
+    path: "{{ ngit_ci_deploy.stat.path }}/.env"
+    regexp: '^NGIT_CI_ACT_CACHE_ENABLED='
+    line: "NGIT_CI_ACT_CACHE_ENABLED={{ 'true' if (ngit_ci_act_cache_enabled | default(false) | bool) else 'false' }}"
+  when: ngit_ci_deploy.stat.exists
+  register: ngit_ci_cache_flag
+
+- name: Pin the runner concurrency ceiling when declared
+  lineinfile:
+    path: "{{ ngit_ci_deploy.stat.path }}/.env"
+    regexp: '^NGIT_CI_MAX_CONCURRENT_JOBS='
+    line: "NGIT_CI_MAX_CONCURRENT_JOBS={{ ngit_ci_max_concurrent_jobs | default(1) | int }}"
+  when:
+    - ngit_ci_deploy.stat.exists
+    - ngit_ci_pin_max_concurrent_jobs | default(false) | bool
+  register: ngit_ci_concurrency_flag
+
+
+# ── t_5777047f: the WATCH LIST (NGIT_CI_REPOS) as IaC ────────────────────────
+# Until 2026-10-08 the watch list lived only as a live .env edit on the host:
+# a redeploy of the compose stack, or the CI duty moving between hosts,
+# silently dropped coverage — exactly how both CVM repos ended up inert after
+# node-b's coordinator was stood down for metered-WAN containment
+# (PLAN-wan-data-containment-20261007.md Phase 4). The AUTHORISED CI host
+# (node-c) declares its list in host_vars/node-c.yml
+# (ngit_ci_watchlist); this converges the .env onto it. A host without a
+# declared list (or an empty one) is left untouched.
+- name: Slurp the coordinator .env
+  slurp:
+    src: "{{ ngit_ci_deploy.stat.path }}/.env"
+  register: ngit_ci_env_slurp
+  when:
+    - ngit_ci_deploy.stat.exists | default(false)
+    - (ngit_ci_watchlist | default([])) | length > 0
+
+- name: Compute current watch list from the .env
+  set_fact:
+    ngit_ci_repos_current: >-
+      {{ ((ngit_ci_env_slurp['content'] | default('') | b64decode
+          | regex_findall('(?m)^NGIT_CI_REPOS=(.*)$') | first | default('')) | trim) }}
+  when:
+    - ngit_ci_deploy.stat.exists | default(false)
+    - (ngit_ci_watchlist | default([])) | length > 0
+
+- name: Report watch-list drift before converging
+  debug:
+    msg: >-
+      ngit-ci watchlist: entries={{ (ngit_ci_watchlist | default([])) | length }}
+      drift={{ ngit_ci_repos_current | default('') != (ngit_ci_watchlist | default([])) | join(',') }}
+  when:
+    - ngit_ci_deploy.stat.exists | default(false)
+    - (ngit_ci_watchlist | default([])) | length > 0
+
+- name: Converge NGIT_CI_REPOS onto the declared watch list
+  lineinfile:
+    path: "{{ ngit_ci_deploy.stat.path }}/.env"
+    regexp: '^NGIT_CI_REPOS='
+    line: "NGIT_CI_REPOS={{ ngit_ci_watchlist | join(',') }}"
+  when:
+    - ngit_ci_deploy.stat.exists | default(false)
+    - (ngit_ci_watchlist | default([])) | length > 0
+  register: ngit_ci_repos_flag
+
+# Compose pitfall (hit for real on 2026-09-27): a recreate can leave the OLD
+# container stuck AND a temp-named duplicate (<id>_ngit-ci-deploy-coordinator-1)
+# behind, so `up` fails with "Error when allocating new name: Conflict". Remove
+# every container squatting the name first, then bring exactly one up.
+- name: Recreate the coordinator so the new env takes effect
+  when: (ngit_ci_cache_flag.changed | default(false)) or (ngit_ci_concurrency_flag.changed | default(false)) or (ngit_ci_repos_flag.changed | default(false))
+  become: true
+  block:
+    - name: Remove any container squatting the coordinator name
+      shell: |
+        ids=$(docker ps -aq --filter name=ngit-ci-deploy-coordinator-1)
+        if [ -n "$ids" ]; then docker rm -f $ids >/dev/null 2>&1 || true; fi
+      changed_when: false
+
+    - name: Bring the coordinator back up
+      command: docker compose up -d coordinator
+      args: { chdir: "{{ ngit_ci_deploy.stat.path }}" }
+
+    - name: Confirm the live container carries the new cache flag
+      shell: |
+        docker inspect ngit-ci-deploy-coordinator-1 \
+          --format '{{ "{{" }}json .Config.Env{{ "}}" }}' | tr ',' '\n' \
+          | grep -c '^"NGIT_CI_ACT_CACHE_ENABLED=false"$'
+      register: ngit_ci_env_check
+      changed_when: false
+      failed_when: (ngit_ci_env_check.stdout | trim | int) != 1
+      when: ngit_ci_cache_flag.changed | default(false)
+
+- name: ngit-CI deploy status
+  debug:
+    msg: "ngit-ci deploy={{ ngit_ci_deploy.stat.exists | default(false) }} cache_enabled={{ ngit_ci_act_cache_enabled | default(false) }}"
+  when: ngit_ci_deploy.stat.exists | default(false)
+
+# Always verify when a watchlist is declared (not only after a recreate): this
+# is the IaC contract — the LIVE container must carry exactly the declared list.
+# NOTE: use Go-template {{range .Config.Env}}{{println .}}{{end}} to get one
+# env entry per line; `tr ',' '\n'` on the json blob is WRONG here because the
+# NGIT_CI_REPOS value itself contains commas and would be split mid-value
+# (first deploy learned this the hard way: verify failed with the list correct).
+- name: Confirm the live container carries the declared watch list
+  shell: |
+    docker inspect ngit-ci-deploy-coordinator-1 \
+      --format '{{ "{{" }}range .Config.Env{{ "}}" }}{{ "{{" }}println .{{ "}}" }}{{ "{{" }}end{{ "}}" }}' \
+      | grep -cxF 'NGIT_CI_REPOS={{ ngit_ci_watchlist | join(",") }}'
+  register: ngit_ci_repos_env_check
+  changed_when: false
+  failed_when: (ngit_ci_repos_env_check.stdout | trim | int) != 1
+  when:
+    - ngit_ci_deploy.stat.exists | default(false)
+    - (ngit_ci_watchlist | default([])) | length > 0

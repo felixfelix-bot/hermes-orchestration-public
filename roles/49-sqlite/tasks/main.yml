@@ -1,0 +1,208 @@
+---
+# 49-sqlite — reproducible modern SQLite (amalgamation + pysqlite3 + shim).
+# Idempotent: a venv already at the target version skips the build and only
+# re-asserts the shim.
+- name: Read the venv's current sqlite3 version
+  command: >-
+    {{ hermes_venv_dir }}/bin/python -c
+    "import sqlite3,sys;sys.stdout.write(sqlite3.sqlite_version or '0')"
+  register: sqlite_current
+  changed_when: false
+  failed_when: false
+
+- name: Decide whether a SQLite build is needed
+  set_fact:
+    sqlite_needs_build: >-
+      {{ (sqlite_current.stdout | default('0', true) | trim)
+         is version_compare(sqlite_target_version, '<') }}
+
+- name: Create the SQLite build directory
+  file:
+    path: "{{ sqlite_build_dir }}"
+    state: directory
+    mode: "0755"
+  when: sqlite_needs_build and not ansible_check_mode
+
+# retries/delay: this host sits behind a NAT64/DNS64 path whose IPv6 route is
+# intermittent (see D-143), so a single-shot fetch of an external artifact is not
+# reliable even when the URL is correct.
+- name: Download the SQLite amalgamation ({{ sqlite_target_version }})
+  get_url:
+    url: "https://www.sqlite.org/{{ sqlite_year }}/sqlite-amalgamation-{{ sqlite_amalgamation_version }}.zip"
+    dest: "{{ sqlite_build_dir }}/sqlite-amalgamation.zip"
+    mode: "0644"
+    timeout: 60
+  register: sqlite_dl
+  # retries/delay are TASK-level keywords, not get_url module args (passing them
+  # inside the module fails the task with 'Unsupported parameters').
+  retries: 3
+  delay: 5
+  until: sqlite_dl is succeeded
+  when: sqlite_needs_build and not ansible_check_mode
+
+- name: Unpack the amalgamation
+  unarchive:
+    src: "{{ sqlite_build_dir }}/sqlite-amalgamation.zip"
+    dest: "{{ sqlite_build_dir }}"
+    remote_src: yes
+  when: sqlite_needs_build and not ansible_check_mode
+
+- name: Compile libsqlite3.a (FTS5/FTS3/RTREE/math/column-metadata)
+  shell: >-
+    set -e
+    SRC="{{ sqlite_build_dir }}/sqlite-amalgamation-{{ sqlite_amalgamation_version }}"
+    cc {{ sqlite_compile_flags }} -I"$SRC" -c "$SRC/sqlite3.c" -o "$SRC/sqlite3.o"
+    ar rcs "$SRC/libsqlite3.a" "$SRC/sqlite3.o"
+  args:
+    creates: "{{ sqlite_build_dir }}/sqlite-amalgamation-{{ sqlite_amalgamation_version }}/libsqlite3.a"
+  when: sqlite_needs_build and not ansible_check_mode
+
+- name: Install pysqlite3 ({{ pysqlite3_version }}) against the built SQLite
+  shell: >-
+    set -e
+    SRC="{{ sqlite_build_dir }}/sqlite-amalgamation-{{ sqlite_amalgamation_version }}"
+    PYSQLITE3_USE_SYSTEM_SQLITE=1
+    CFLAGS="-I$SRC {{ sqlite_compile_flags }}"
+    LDFLAGS="-L$SRC"
+    "{{ hermes_venv_dir }}/bin/pip" install --no-binary :all: --no-cache-dir
+      pysqlite3=={{ pysqlite3_version }}
+  when: sqlite_needs_build and not ansible_check_mode
+
+- name: Install the sitecustomize shim (stdlib sqlite3 -> pysqlite3)
+  block:
+    - name: Detect the venv's python minor version
+      command: "{{ hermes_venv_dir }}/bin/python -c 'import sys;print(f\"{sys.version_info[0]}.{sys.version_info[1]}\")'"
+      register: venv_pyver
+      changed_when: false
+
+    - name: Shim into the versioned site-packages
+      template:
+        src: sitecustomize.py.j2
+        dest: "{{ hermes_venv_dir }}/lib/python{{ venv_pyver.stdout | trim }}/site-packages/sitecustomize.py"
+        mode: "0644"
+
+- name: Verify the venv now reports the target SQLite + FTS5 trigram
+  command: >-
+    {{ hermes_venv_dir }}/bin/python -c
+    "import sqlite3;assert sqlite3.sqlite_version>='{{ sqlite_target_version }}',sqlite3.sqlite_version;c=sqlite3.connect(':memory:');c.execute(\"CREATE VIRTUAL TABLE t USING fts5(x, tokenize='trigram')\");print(sqlite3.sqlite_version)"
+  register: sqlite_verify
+  changed_when: false
+  # In check mode with a build pending, the build chain above was skipped, so there
+  # is nothing new to verify and asserting here would fail the --check pre-flight on
+  # a host whose venv is still on the old SQLite. Verify whenever a build either ran
+  # or was genuinely unnecessary.
+  when: not (sqlite_needs_build and ansible_check_mode)
+
+- name: Assert the SQLite upgrade took effect
+  assert:
+    that: sqlite_verify.rc == 0
+    success_msg: "SQLite {{ sqlite_verify.stdout | trim }} + FTS5 trigram OK"
+    fail_msg: "SQLite verification failed; the venv is not at {{ sqlite_target_version }}"
+  when: not (sqlite_needs_build and ansible_check_mode)
+
+# ── System-wide fixed SQLite (2026-10-04 incident) ──────────────────────────
+# See defaults comment. The venv shim is not enough: /usr/bin/python3 (host
+# cron) links the vulnerable distro libsqlite3. Build a shared lib from the
+# same amalgamation and install it to /usr/local/lib; ldconfig makes
+# /usr/bin/python3 and the sqlite3 CLI pick it up (libc.conf already lists
+# /usr/local/lib ahead of /usr/lib).
+
+- name: Read the system python's sqlite3 version
+  command: >-
+    /usr/bin/python3 -c
+    "import sqlite3,sys;sys.stdout.write(sqlite3.sqlite_version or '0')"
+  register: sqlite_system_current
+  changed_when: false
+  failed_when: false
+
+- name: Decide whether a system-wide SQLite install is needed
+  set_fact:
+    sqlite_system_needs_build: >-
+      {{ (sqlite_system_current.stdout | default('0', true) | trim)
+         is version_compare(sqlite_target_version, '<') }}
+
+- name: Ensure the SQLite build dir exists (system install)
+  file:
+    path: "{{ sqlite_build_dir }}"
+    state: directory
+    mode: "0755"
+  when: sqlite_system_needs_build and not ansible_check_mode
+
+- name: Download the SQLite amalgamation (system install)
+  get_url:
+    url: "https://www.sqlite.org/{{ sqlite_year }}/sqlite-amalgamation-{{ sqlite_amalgamation_version }}.zip"
+    dest: "{{ sqlite_build_dir }}/sqlite-amalgamation.zip"
+    mode: "0644"
+    timeout: 60
+  register: sqlite_system_dl
+  retries: 3
+  delay: 5
+  until: sqlite_system_dl is succeeded
+  when: sqlite_system_needs_build and not ansible_check_mode
+
+- name: Unpack the amalgamation (system install)
+  unarchive:
+    src: "{{ sqlite_build_dir }}/sqlite-amalgamation.zip"
+    dest: "{{ sqlite_build_dir }}"
+    remote_src: yes
+  when: sqlite_system_needs_build and not ansible_check_mode
+
+- name: Compile the shared libsqlite3.so (system install)
+  shell: >-
+    set -e
+    SRC="{{ sqlite_build_dir }}/sqlite-amalgamation-{{ sqlite_amalgamation_version }}"
+    cc {{ sqlite_compile_flags }} -I"$SRC" -shared "$SRC/sqlite3.c"
+       -o "$SRC/libsqlite3.so.0.8.6" -ldl -lpthread -lm
+  args:
+    creates: "{{ sqlite_build_dir }}/sqlite-amalgamation-{{ sqlite_amalgamation_version }}/libsqlite3.so.0.8.6"
+  when: sqlite_system_needs_build and not ansible_check_mode
+
+- name: Install the shared SQLite library + symlinks, then ldconfig
+  become: true
+  shell: >-
+    set -e
+    SRC="{{ sqlite_build_dir }}/sqlite-amalgamation-{{ sqlite_amalgamation_version }}"
+    install -m 0755 "$SRC/libsqlite3.so.0.8.6" "{{ sqlite_system_libdir }}/libsqlite3.so.0.8.6"
+    ln -sf libsqlite3.so.0.8.6 "{{ sqlite_system_libdir }}/libsqlite3.so.0"
+    ln -sf libsqlite3.so.0.8.6 "{{ sqlite_system_libdir }}/libsqlite3.so"
+    ldconfig
+  when: sqlite_system_needs_build and not ansible_check_mode
+
+# ld.so.conf.d ordering: libc.conf lists /usr/local/lib, but the kernel-side
+# loader resolves sonames from the cache in entry order — an explicit early
+# entry is required so libsqlite3.so.0 resolves to /usr/local (fixed) instead
+# of /usr/lib (distro, WAL-reset vulnerable). Must be a superset build
+# (SESSION enabled — see defaults) or node/libnode breaks on missing
+# sqlite3session_* symbols.
+- name: Pin ld.so search order so /usr/local/lib wins for libsqlite3
+  become: true
+  copy:
+    dest: /etc/ld.so.conf.d/00-sqlite-local-first.conf
+    content: |
+      # Managed by role 49-sqlite (2026-10-08). /usr/local/lib must be searched
+      # before /usr/lib for libsqlite3.so.0 (system python + fleet cron writers
+      # were still loading the vulnerable distro 3.46.1 despite libc.conf).
+      /usr/local/lib
+    mode: "0644"
+  register: sqlite_ldconf
+  when: not ansible_check_mode
+
+- name: Rebuild the loader cache after the ordering pin
+  become: true
+  command: ldconfig
+  when: sqlite_ldconf is changed and not ansible_check_mode
+
+- name: Verify the system python now reports the target SQLite
+  command: >-
+    /usr/bin/python3 -c
+    "import sqlite3;assert sqlite3.sqlite_version>='{{ sqlite_target_version }}',sqlite3.sqlite_version;c=sqlite3.connect(':memory:');c.execute(\"CREATE VIRTUAL TABLE t USING fts5(x, tokenize='trigram')\");print(sqlite3.sqlite_version)"
+  register: sqlite_system_verify
+  changed_when: false
+  when: not (sqlite_system_needs_build and ansible_check_mode)
+
+- name: Assert the system-wide SQLite upgrade took effect
+  assert:
+    that: sqlite_system_verify.rc == 0
+    success_msg: "System SQLite {{ sqlite_system_verify.stdout | trim }} + FTS5 trigram OK"
+    fail_msg: "System SQLite upgrade failed; /usr/bin/python3 not at {{ sqlite_target_version }}"
+  when: not (sqlite_system_needs_build and ansible_check_mode)

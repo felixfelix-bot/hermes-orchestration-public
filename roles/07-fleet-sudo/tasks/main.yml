@@ -1,0 +1,113 @@
+---
+# 07-fleet-sudo — separate automation identity. INERT unless fleet_sudo_enabled.
+#
+# Everything is gated on fleet_sudo_enabled so merging this role does NOT change
+# any node until an operator opts in during a maintenance window. Order matters:
+# create + authorize fleet-admin and write the new rules FIRST, validate sudoers,
+# and only THEN remove the operator NOPASSWD grants (that removal takes away the
+# privilege this very run's become is using).
+
+- name: Assert a Debian-family host
+  ansible.builtin.assert:
+    that: ansible_os_family == "Debian"
+    fail_msg: "07-fleet-sudo targets Debian/Ubuntu"
+  when: fleet_sudo_enabled | bool
+
+- name: Read the fleet-admin public key (must be committed as code)
+  ansible.builtin.slurp:
+    src: "{{ fleet_sudo_admin_pubkey_file }}"
+  register: fleet_sudo_admin_pub
+  become: false
+  when: fleet_sudo_enabled | bool
+
+- name: Create the fleet-admin automation account (no password)
+  ansible.builtin.user:
+    name: "{{ fleet_sudo_admin_user }}"
+    groups: sudo
+    shell: /bin/bash
+    create_home: true
+    password: "!"
+    state: present
+  become: true
+  when: fleet_sudo_enabled | bool
+
+- name: Authorize the fleet-admin key for unattended automation
+  ansible.posix.authorized_key:
+    user: "{{ fleet_sudo_admin_user }}"
+    # Explicit path so the task also works under `--check` (the user does not
+    # exist yet in check mode, and the module otherwise errors). deploy.sh runs
+    # a mandatory --check first, so this must not fail there.
+    path: "{{ fleet_sudo_admin_home }}/.ssh/authorized_keys"
+    key: "{{ fleet_sudo_admin_pub.content | b64decode }}"
+    state: present
+    comment: "fleet-admin (07-fleet-sudo)"
+  become: true
+  when: fleet_sudo_enabled | bool
+
+- name: Grant fleet-admin scoped NOPASSWD (validated below)
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/90-fleet-admin
+    owner: root
+    group: root
+    mode: "0440"
+    content: |
+      # Managed by hermes-orchestration roles/07-fleet-sudo.
+      {{ fleet_sudo_admin_user }} ALL=(ALL) NOPASSWD: ALL
+  become: true
+  when: fleet_sudo_enabled | bool
+
+- name: Require a password for operator sudo
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/89-operator-password
+    owner: root
+    group: root
+    mode: "0440"
+    content: |
+      # Managed by hermes-orchestration roles/07-fleet-sudo.
+      {% for u in fleet_sudo_operator_users %}
+      {{ u }} ALL=(ALL) ALL
+      {% endfor %}
+  become: true
+  when:
+    - fleet_sudo_enabled | bool
+    - fleet_sudo_operator_users | length > 0
+
+- name: Narrow NOPASSWD allowlist for the hermes agent
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/91-hermes-nopasswd
+    owner: root
+    group: root
+    mode: "0440"
+    content: |
+      # Managed by hermes-orchestration roles/07-fleet-sudo.
+      {% for line in fleet_sudo_hermes_allow %}
+      {{ line }}
+      {% endfor %}
+  become: true
+  when:
+    - fleet_sudo_enabled | bool
+    - fleet_sudo_hermes_allow | length > 0
+
+- name: Validate sudoers (fail closed — never leave a broken file)
+  ansible.builtin.command: visudo -cf /etc/sudoers
+  become: true
+  changed_when: false
+  when: fleet_sudo_enabled | bool
+
+# LAST: removing the operator NOPASSWD grants also removes the privilege
+# Ansible's become is using for THIS run. Keep it after every become task so a
+# single-play converge cannot lose its own sudo path mid-run.
+- name: Remove blanket NOPASSWD drop-ins (operator accounts)
+  ansible.builtin.file:
+    path: "/etc/sudoers.d/{{ item }}"
+    state: absent
+  loop: "{{ fleet_sudo_remove_dropins }}"
+  become: true
+  when: fleet_sudo_enabled | bool
+
+- name: Separation summary
+  ansible.builtin.debug:
+    msg: >-
+      07-fleet-sudo: automation={{ fleet_sudo_admin_user }} NOPASSWD;
+      operators require a password: {{ fleet_sudo_operator_users }}
+  when: fleet_sudo_enabled | bool

@@ -1,0 +1,26 @@
+---
+# 51-kanban-git (ADR-013): git-backed shared kanban. Per-task JSON files in a
+# SEPARATE private repo + deterministic claims, so nodes dispatch independently
+# without duplicate work. Retires the legacy kanban.db rsync.
+kanban_git_enabled: true
+kanban_git_repo: "{{ hermes_operator_home | default('/home/' + hermes_operator_user) }}/hermes-kanban"
+kanban_git_boards_root: "{{ hermes_home }}/kanban/boards"
+kanban_git_sync_timer: true
+# Bound the align fetch: the shared repo once held ~17M objects, and an
+# unbounded `git fetch` here stalled the role-51 deploy for minutes-to-forever
+# (2026-10-06). A timed-out fetch is tolerated (`|| true`); the sync timer
+# retries. After the history squash the repo is tiny and this completes fast.
+kanban_git_fetch_timeout: 120
+# ADR-013 cross-node transport: the shared bare repo both nodes push/pull.
+# Per-host (set in inventory): node-b uses the local path (it hosts the hub),
+# node-a uses the ssh URL. Empty => no transport (single-node only).
+kanban_git_remote: ""
+# Optional scope: board slugs to share (empty = all boards). Passed as
+# `sync --board <slug>` per entry when set.
+kanban_git_boards: []
+# History-squash support (Phase C). Run only with `--tags kanban-resquash` and
+# exactly one phase flag at a time. Default false so normal runs are unaffected.
+kanban_resquash_quiesce: false
+kanban_resquash_verify: false
+kanban_resquash_reset: false
+kanban_resquash_resume: false

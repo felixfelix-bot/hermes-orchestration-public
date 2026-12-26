@@ -1,0 +1,24 @@
+---
+# 83-router-lan-share defaults (fleet P1: single quota authority, t_d219612e).
+#
+# Off by default; enabled per host in the inventory with
+#   router_lan_share_enabled=true
+# (node-a serves; other hosts get the client side via role vars).
+router_lan_share_enabled: false
+router_lan_share_port: 9098
+# Where the sidecar script lands (bot/src — same deploy surface as tag-sidecar).
+router_lan_share_script_dst: "{{ bot_dir }}/src/lan-share-sidecar.py"
+# Token file on the server. TWO flows:
+#   (a) DEFAULT: leave router_lan_share_token empty ('') — the role GENERATES
+#       the token server-side on first deploy (openssl rand -hex 24). Nothing
+#       secret ever enters git or ansible variables. Clients pull the token
+#       over SSH (role 84). Rotate: rm the file + redeploy + client playbook.
+#   (b) EXPLICIT: set router_lan_share_token in inventory to pin the value
+#       (no_log). Useful for reproducible test nodes.
+router_lan_share_token: ""
+router_lan_share_token_file: "{{ bot_dir }}/lan_share_token"
+# User-unit dir, same derivation as role 29's proxy_user_systemd_dir (the
+# focused playbook loads ONLY role 83, so role 29's defaults are not in scope).
+proxy_user_systemd_dir: >-
+  {{ home_dir | default('/home/' ~ (hermes_operator_user | default('root')))
+   }}/.config/systemd/user

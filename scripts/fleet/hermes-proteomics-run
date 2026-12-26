@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# hermes-proteomics-run — serialized, low-priority R/pytest/pdflatex runner for
+# the fleet proteomics hosts. Installed to /usr/local/bin/hermes-proteomics-run
+# by role 85-proteomics-runner; called by scripts/fleet/proteomics-offload.sh.
+#
+# Usage: hermes-proteomics-run <workdir> <command...>
+#
+# Why the environment is set HERE and not in a profile.d drop-in: an
+# ssh-dispatched command runs a NON-interactive shell, which sources no
+# profile.d. Installing the toolchain is then not enough — without R_LIBS_USER
+# the job's Rscript searches only the default user library and dies with
+# "there is no package called 'ggplot2'", and without the role venv on PATH the
+# pinned pytest is invisible. That is role 79's PATH-order defect class.
+#
+# Why a lock: the runner is shared and these jobs are memory-hungry (loading the
+# pipeline's package set alone measured 575 MiB RSS). Two concurrent heavy R
+# trees on a 4-core laptop make both flaky, and a flaky render reads as a code
+# failure. Serialize, and stay out of the way.
+set -euo pipefail
+d="${1:?usage: hermes-proteomics-run <workdir> <command...>}"
+shift
+cd "$d"
+
+# Versioned, role-owned R library: the newest /srv/hermes-proteomics/r-libs/<R
+# version> the role created. An explicit R_LIBS_USER from the caller wins.
+if [ -z "${R_LIBS_USER:-}" ]; then
+  R_LIBS_USER="$(ls -d /srv/hermes-proteomics/r-libs/*/ 2>/dev/null | tail -1 || true)"
+fi
+export R_LIBS_USER="${R_LIBS_USER%/}"
+export PATH="/srv/hermes-proteomics/venv/bin:/usr/local/bin:$PATH"
+
+exec flock -w "${PROTEOMICS_LOCK_WAIT:-1800}" /srv/hermes-proteomics/.lock \
+  nice -n "${PROTEOMICS_NICE:-15}" ionice -c3 "$@"

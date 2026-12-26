@@ -1,0 +1,466 @@
+---
+# 17-root-active tasks (idempotent). Additive; guarded by root_active_role.
+
+- name: Keep socat (unrelated consumers may still use it)
+  # The router transport no longer uses socat (see the relay below), but other
+  # fleet tooling still does; leaving the package installed keeps a converge from
+  # removing something an operator depends on. Not a dependency of this role any
+  # more.
+  ansible.builtin.apt: { name: socat, state: present, update_cache: false }
+  become: true
+  failed_when: false
+  when: root_active_role | bool
+
+- name: Ensure scripts dir
+  ansible.builtin.file: { path: "{{ scripts_dir }}", state: directory, mode: "0755" }
+
+- name: Install root-election + watch scripts
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ scripts_dir }}/{{ item }}"
+    mode: "0755"
+  loop:
+    - hermes_node_id.py
+    - fleet_root.py
+    - root_watch.py
+    - router_failover.py
+    - router_mesh_relay.py
+    - root_contention_drill.py
+  when: root_active_role | bool
+
+# ── Mesh ingress allowlist (audit 2026-12-04 C2/H3) ─────────────────────────
+# Resolve each fleet peer's FIPS tunnel address so 40-router.nft can be rendered
+# source-scoped. hermes_node_id.py is the canonical implementation of the
+# daemon's npub -> fd00:: address rule; deriving here (rather than trusting
+# nodes.json's optional `fips_addr`) keeps one definition of the address.
+# Runs AFTER the script is installed above, and the assert fails CLOSED so an
+# empty roster can never degrade to an unscoped (mesh-wide) rule set.
+- name: Load the fleet roster for the mesh ingress allowlist
+  ansible.builtin.set_fact:
+    root_active_roster: "{{ (lookup('file', root_active_nodes_file) | from_json).nodes }}"
+  when: root_active_role | bool
+
+- name: Derive the mesh ingress allowlist from the roster
+  # Derived on the CONTROLLER from the repo's own implementation, not by running
+  # the target's installed copy. Two reasons, both measured:
+  #
+  #  1. `--check` safety. An `ansible.builtin.command` is skipped in check mode,
+  #     so stdout is empty, and the fail-closed assert below then aborts EVERY
+  #     `--check` pre-flight — which deploy.sh runs before each apply. The only
+  #     way past that is --no-check, i.e. disabling the guard rail.
+  #  2. Version skew. On the first converge the target's copy is still the OLD
+  #     script (the install task is skipped under --check), and a pre-`--cidrs`
+  #     hermes_node_id.py fails with "unrecognized arguments" — so the rule set
+  #     could never even be computed for the run that deploys it.
+  #
+  # The rule is pure arithmetic over the roster (npub -> fd00::/8 address), so
+  # running it on the controller is equivalent and has no ordering dependency.
+  ansible.builtin.set_fact:
+    root_active_cidrs:
+      stdout_lines: >-
+        {{ (query('pipe',
+                  (ansible_python_interpreter | default('python3')) ~ ' '
+                  ~ (repo_root | default((role_path | dirname | dirname)))
+                  ~ '/scripts/fleet/hermes_node_id.py --cidrs '
+                  ~ (root_active_roster | map(attribute='fips_npub') | list) | join(','))
+             | first).splitlines()
+           | map('trim') | select | list }}
+  changed_when: false
+  when: root_active_role | bool
+
+- name: Refuse to write an unscoped mesh rule set (fail closed)
+  ansible.builtin.assert:
+    that: (root_active_cidrs.stdout_lines | default([]) | length) > 0
+    fail_msg: >-
+      40-router.nft would be empty: no mesh peers were resolved from
+      {{ root_active_nodes_file }}. Refusing to write an uncovered rule set.
+      Fix the roster, or set router_coordinator_allow_cidrs explicitly.
+  when: root_active_role | bool
+
+- name: Set the derived allowlist
+  ansible.builtin.set_fact:
+    router_coordinator_allow_cidrs: "{{ root_active_cidrs.stdout_lines }}"
+  when: root_active_role | bool
+
+- name: Install failover policy (default disabled)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/router_failover.yaml"
+    dest: "{{ hermes_home }}/bot/router_failover.yaml"
+    mode: "0644"
+  when: root_active_role | bool
+
+# ── Mesh router token (audit 2026-12-04 C2: the authentication half) ─────────
+# Source-address scoping above bounds WHICH hosts may open :9099; it is not
+# authentication (a compromised peer sources its own tunnel address). This token
+# is what a peer must also HOLD. Delivered as a 0600 file so a follower can read
+# it without being handed the OpenBao AppRole, and so it never appears in argv,
+# `ps`, or a systemd unit line.
+#
+# Generation: the FIRST converge on the fleet mints it; every later converge
+# leaves an existing token alone (rotate by deleting the file, then converging
+# the leader and then the followers). An operator-pinned value wins, for
+# reproducible rebuilds.
+- name: Ensure the router token path exists
+  ansible.builtin.file:
+    path: "{{ hermes_home }}/bot"
+    state: directory
+    mode: "0755"
+  when: root_active_role | bool
+
+- name: Install the operator-pinned router token (when provided)
+  ansible.builtin.copy:
+    content: "{{ root_active_router_token }}\n"
+    dest: "{{ root_active_router_token_file }}"
+    mode: "0600"
+  no_log: true
+  when:
+    - root_active_role | bool
+    - root_active_router_token | length > 0
+
+# The leader MINTS; a follower FETCHES. Minting per node (the first draft of this
+# role) produced seven independent tokens: the leader's relay required its own
+# and every follower injected a different one, so the mesh 401'd everywhere while
+# the converge still reported green. The token is a shared secret — one value,
+# one authority.
+- name: Mint the router token on the leader (never overwrites)
+  ansible.builtin.shell: >-
+    umask 077;
+    if [ ! -s {{ root_active_router_token_file }} ]; then
+      openssl rand -hex -out {{ root_active_router_token_file }} 32;
+    fi;
+    chmod 600 {{ root_active_router_token_file }}
+  args:
+    executable: /bin/sh
+    creates: "{{ root_active_router_token_file }}"
+  no_log: true
+  when:
+    - root_active_role | bool
+    - root_active_router_token | length == 0
+    - inventory_hostname == root_active_leader
+    - not ansible_check_mode
+
+- name: Take the leader's router token for a follower (never overwrites)
+  # The controller reads the leader's token and distributes it, rather than each
+  # follower ssh-ing the leader itself: the controller already has a connection
+  # to every node, whereas a follower may have no working `.fips` name
+  # (measured: node-d resolves nothing, dials the literal address fine).
+  #
+  # Ordering is safe in ONE play: Ansible runs a task across all hosts before
+  # starting the next, so the leader's mint above has completed by the time this
+  # slurp runs. A follower that already holds the token is left untouched.
+  ansible.builtin.slurp:
+    src: "{{ root_active_leader_token_file }}"
+  delegate_to: "{{ root_active_leader }}"
+  register: root_active_token_blob
+  no_log: true
+  failed_when: false
+  when:
+    - root_active_role | bool
+    - root_active_router_token | length == 0
+    - inventory_hostname != root_active_leader
+    - not ansible_check_mode
+
+- name: Write the leader's router token on a follower (never overwrites)
+  ansible.builtin.copy:
+    content: "{{ root_active_token_blob.content | b64decode }}"
+    dest: "{{ root_active_router_token_file }}"
+    mode: "0600"
+    force: false
+  no_log: true
+  when:
+    - root_active_role | bool
+    - root_active_router_token | length == 0
+    - inventory_hostname != root_active_leader
+    - root_active_token_blob is defined
+    - (root_active_token_blob.content | default('')) | length > 0
+    - not ansible_check_mode
+
+- name: Read the token length on the TARGET (evidence for the fail-closed assert)
+  ansible.builtin.stat:
+    path: "{{ root_active_router_token_file }}"
+  register: root_active_token_stat
+  when: root_active_role | bool and not ansible_check_mode
+
+- name: Refuse to leave the mesh router unauthenticated (fail closed)
+  ansible.builtin.assert:
+    that: root_active_token_stat.stat.exists and root_active_token_stat.stat.size >= 32
+    fail_msg: >-
+      No usable router token at {{ root_active_router_token_file }}. The mesh
+      relay would refuse every mesh request (fail closed) and the fleet's shared
+      router would be unreachable from the followers — refusing to converge that
+      state silently.
+  when: root_active_role | bool and not ansible_check_mode
+
+- name: Ensure user systemd dir
+  ansible.builtin.file: { path: "{{ home_dir }}/.config/systemd/user", state: directory, mode: "0755" }
+  when: root_active_role | bool
+
+- name: Install root-role units
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - root-watch.service
+    - root-watch.timer
+  register: root_units
+  when: root_active_role | bool
+
+# ── Mesh transport units (audit 2026-12-04 C2) ──────────────────────────────
+# These replace the two socat hops. socat is a raw byte relay: it cannot carry a
+# credential, and on the leader it re-dialled from loopback, so the router could
+# not distinguish a mesh peer from a local process. Both units run
+# router_mesh_relay.py, which holds the token at the mesh edge.
+#
+#   router-share-forward  (leader)   listen <fips0>:9099, REQUIRE token,
+#                                    forward 127.0.0.1:<port>
+#   router-forward        (follower) listen 127.0.0.1:<port> ONLY, forward
+#                                    <leader fips0>:9099, ADD token
+#
+# The follower bind is loopback on purpose and the relay enforces it: a
+# token-injecting listener on a routable address would be a confused deputy,
+# handing the leader's budget to anything that reached it (the old socat units
+# bound `*:9099`). Local clients are unchanged — they still dial 127.0.0.1:9099.
+- name: Resolve this node's FIPS address (leader share bind)
+  ansible.builtin.shell: >-
+    ip -6 -o addr show dev fips0 scope global 2>/dev/null
+    | awk '{print $4}' | cut -d/ -f1 | head -1
+  register: root_active_fips0
+  changed_when: false
+  failed_when: false
+  when: root_active_role | bool
+
+- name: Install the mesh share unit (leader)
+  ansible.builtin.copy:
+    dest: "{{ home_dir }}/.config/systemd/user/router-share-forward.service"
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Share the flat router over the FIPS mesh (token-authed)
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      Environment=HOME=%h
+      ExecStart=/usr/bin/python3 {{ scripts_dir }}/router_mesh_relay.py --mode serve --listen {{ (root_active_fips0.stdout | trim) or '::1' }} --port {{ router_port }} --upstream 127.0.0.1 --upstream-port {{ router_port }}
+      Restart=always
+      RestartSec=2
+      StandardOutput=journal
+      StandardError=journal
+
+      [Install]
+      WantedBy=default.target
+  register: root_active_share_unit
+  when: root_active_role | bool
+
+- name: Install the mesh forward unit (follower)
+  # ROUTER_LEADER is rewritten by root_watch.py on failover; the relay reads it
+  # from the env file so a leader change needs no unit change.
+  ansible.builtin.copy:
+    dest: "{{ home_dir }}/.config/systemd/user/router-forward.service"
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Local flat-router forward to the FIPS leader (token-authed)
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      Environment=HOME=%h
+      # Written by root_watch.py: ROUTER_LEADER=<leader fips addr>, ROUTER_PORT=9099
+      EnvironmentFile=-%h/.config/router-forward.env
+      # WS1: fail fast when the leader is unreachable (was socat connect-timeout=3).
+      Environment=ROUTER_RELAY_CONNECT_TIMEOUT_S=3
+      # %%s is escaped: bare %s is a systemd specifier for the user shell.
+      ExecStart=/bin/sh -c 'exec /usr/bin/python3 {{ scripts_dir }}/router_mesh_relay.py --mode inject --listen 127.0.0.1 --port ${ROUTER_PORT} --upstream $(printf "%%s" "${ROUTER_LEADER}" | tr -d "[]") --upstream-port ${ROUTER_PORT}'
+      Restart=always
+      RestartSec=2
+      StandardOutput=journal
+      StandardError=journal
+
+      [Install]
+      WantedBy=default.target
+  register: root_active_forward_unit
+  when: root_active_role | bool
+
+- name: Reload user systemd (mesh transport units)
+  ansible.builtin.command: systemctl --user daemon-reload
+  changed_when: false
+  failed_when: false
+  when: >-
+    root_active_role | bool and
+    ((root_active_share_unit.changed | default(false))
+     or (root_active_forward_unit.changed | default(false)))
+
+# A written unit file is NOT a replaced transport. `systemctl start` on an
+# already-active unit is a no-op, and root_watch only restarts the forwarder when
+# ROUTER_LEADER drifts — so without this, the OLD socat process (the unauthenticated
+# one) keeps serving :9099 while the converge reports green. Restart explicitly on
+# a unit CONTENT change; `Restart=always` then covers every later crash.
+- name: Restart the mesh share relay when its unit changed (leader)
+  ansible.builtin.systemd:
+    name: router-share-forward.service
+    state: restarted
+    scope: user
+  when:
+    - root_active_role | bool
+    - inventory_hostname == root_active_leader
+    - root_active_share_unit.changed | default(false)
+
+- name: Restart the mesh forward relay when its unit changed (follower)
+  ansible.builtin.systemd:
+    name: router-forward.service
+    state: restarted
+    scope: user
+  when:
+    - root_active_role | bool
+    - inventory_hostname != root_active_leader
+    - root_active_forward_unit.changed | default(false)
+
+# `enabled` is the ONLY bit that survives a reboot. Live node-f proved the gap:
+# router-share-forward was ACTIVE but DISABLED, so the token-authed leader would
+# have vanished on the next restart while every check inside the converge still
+# read green — the same "merged != deployed" failure, one layer down. `enabled`
+# without `state: started` leaves the unit stopped until reboot, so set both.
+#
+# OWNERSHIP: roles 17 and 50 are mutually exclusive by design (17 = FIPS share,
+# 50 = NetBird shared mode) but nothing enforced it, and both now render
+# `router-forward.service`. Without the gate below, 50's lease watcher stops the
+# forwarder on a non-leader box and 17's `enabled: true` re-starts it — a flap
+# neither role can see. Gate on role 50 being off instead of trusting the split.
+- name: Enable and start the mesh share relay (leader)
+  ansible.builtin.systemd:
+    name: router-share-forward.service
+    enabled: true
+    state: started
+    scope: user
+  when:
+    - root_active_role | bool
+    - not (router_ha_shared_enabled | default(false) | bool)
+    - inventory_hostname == root_active_leader
+
+- name: Enable and start the mesh forward relay (follower)
+  ansible.builtin.systemd:
+    name: router-forward.service
+    enabled: true
+    state: started
+    scope: user
+  when:
+    - root_active_role | bool
+    - not (router_ha_shared_enabled | default(false) | bool)
+    - inventory_hostname != root_active_leader
+
+# The half a host does NOT own must be left disabled. A node that enabled both
+# (from an older converge, or by hand) ends up with two listeners on :9099 — the
+# serve bind and the inject bind — and the failure is silent.
+- name: Ensure the non-owner relay unit is disabled
+  ansible.builtin.systemd:
+    name: "{{ 'router-forward.service' if inventory_hostname == root_active_leader else 'router-share-forward.service' }}"
+    enabled: false
+    state: stopped
+    scope: user
+  failed_when: false
+  when:
+    - root_active_role | bool
+    - not (router_ha_shared_enabled | default(false) | bool)
+
+- name: Allow the router port inbound on fips0 (source-scoped)
+  # SECURITY (audit 2026-12-04, C2/H3): these lines were UNscoped, so every one
+  # of the ~14 allowlisted mesh peers — and anything that compromised a peer —
+  # could reach the LLM router (:9099). Peers may only be reachable by the
+  # fleet, so scope to the mesh peers that legitimately need it.
+  #
+  # `router_coordinator_allow_cidrs` is derived from the fleet roster above; an
+  # empty list means "no source restriction" and is refused earlier so an
+  # unconfigured node cannot silently re-open the hole.
+  #
+  # :9110 is opened ONLY where the coordinator actually listens
+  # (roles/95-fleet-coordinator, fleet_coordinator_primary). Every other node
+  # used to accept :9110 on the mesh with nothing behind it — a rule that
+  # documented a service the box did not run.
+  ansible.builtin.copy:
+    dest: /etc/fips/fips.d/40-router.nft
+    mode: "0644"
+    content: |
+      # Managed by Ansible — role 17-root-active. Source-scoped on purpose:
+      # an unscoped `tcp dport 9099 accept` exposes the router to the whole mesh.
+      # The router also requires the fleet bearer token at the mesh edge.
+      {% for cidr in router_coordinator_allow_cidrs %}
+      ip6 saddr {{ cidr }} tcp dport {{ router_port }} ct state new accept
+      {% endfor %}
+      {% if root_active_coordinator_here | bool %}
+      # :9110 — placement coordinator (roles/95-fleet-coordinator). Opened only
+      # on the host that runs it.
+      {% for cidr in router_coordinator_allow_cidrs %}
+      ip6 saddr {{ cidr }} tcp dport {{ coordinator_port }} ct state new accept
+      {% endfor %}
+      {% endif %}
+  become: true
+  when: root_active_role | bool
+  notify: reload fips firewall
+
+
+- name: Reload user systemd
+  ansible.builtin.systemd: { daemon_reload: true, scope: user }
+  when: root_active_role | bool and (root_units.changed | default(false))
+
+- name: Enable the root-watch timer
+  ansible.builtin.systemd:
+    name: root-watch.timer
+    enabled: true
+    state: started
+    scope: user
+  failed_when: false
+  when: root_active_role | bool
+
+# ── U4 — root resource policy (protect LLM traffic on the root) ──────────────
+# Weights are the portable lever (cgroup-v2, no privilege). Nice is best-effort:
+# probe whether this user can set a negative nice; only render it if so, because
+# an unappliable Nice= would fail the unit to start.
+
+- name: Probe whether negative nice is permitted (best-effort Nice)
+  ansible.builtin.command: nice -n -10 true
+  register: nice_probe
+  changed_when: false
+  failed_when: false
+  when: root_resource_policy | bool
+
+- name: Set the Nice-capability fact
+  ansible.builtin.set_fact:
+    root_priority_nice_ok: "{{ (nice_probe.rc | default(1)) == 0 }}"
+  when: root_resource_policy | bool
+
+- name: Ensure per-unit drop-in dirs for the serving set
+  ansible.builtin.file:
+    path: "{{ home_dir }}/.config/systemd/user/{{ item }}.d"
+    state: directory
+    mode: "0755"
+  loop: "{{ root_serving_units }}"
+  when: root_resource_policy | bool
+
+- name: Deploy priority drop-ins (CPUWeight/IOWeight; Nice best-effort)
+  ansible.builtin.template:
+    src: priority.service.d.conf.j2
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}.d/00-priority.conf"
+    mode: "0644"
+  loop: "{{ root_serving_units }}"
+  register: root_priority
+  when: root_resource_policy | bool
+
+- name: Reload user systemd (priority drop-ins)
+  ansible.builtin.command: systemctl --user daemon-reload
+  changed_when: false
+  failed_when: false
+  when: root_resource_policy | bool and (root_priority.changed | default(false))
+
+- name: Apply live weights to running serving units (set-property; no restart)
+  ansible.builtin.command: >-
+    systemctl --user set-property {{ item }}
+    CPUWeight={{ root_serving_cpu_weight | default(1000) }}
+    IOWeight={{ root_serving_io_weight | default(1000) }}
+  loop: "{{ root_serving_units }}"
+  changed_when: false
+  failed_when: false
+  when: root_resource_policy | bool

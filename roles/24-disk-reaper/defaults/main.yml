@@ -1,0 +1,16 @@
+---
+# 24-disk-reaper defaults.
+#
+# Fallback free-space thresholds used only when a node has no explicit entry in
+# state/fleet/disk_guard_nodes.json. Derived from the per-node disk reserve so a
+# larger-reserve node acts earlier. Role 24 renders the effective values into
+# ~/.hermes/bot/disk_guard.json.
+disk_warn_gb: "{{ [30, (fleet_disk_reserve_gb | default(10) | int) + 20] | max }}"
+disk_critical_gb: "{{ [15, (fleet_disk_reserve_gb | default(10) | int) + 5] | max }}"
+# Cold-data offload store for this node. Reuses the external store adopted by
+# role 13 (fleet_external_store_path, e.g. /mnt/cw-store). Offload is enabled
+# only where fleet_external_store is true; the guard still runs its safe reclaim.
+disk_offload_store_mount: "{{ fleet_external_store_path | default('/mnt/cw-store') }}"
+disk_offload_store_enabled: "{{ fleet_external_store | default(false) }}"
+# Fail closed if the store is not a real mount with its sentinel present.
+disk_offload_store_sentinel: ".cw-store"

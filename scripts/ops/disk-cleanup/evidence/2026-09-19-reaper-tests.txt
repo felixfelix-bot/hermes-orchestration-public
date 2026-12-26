@@ -1,0 +1,68 @@
+== 1. plan only, default policy (--min-size-mb 2) ==
+  PASS  planner exit 0
+  PASS  planner stderr empty
+  PASS  DELETE basenames
+  PASS  exactly 5 deletes
+  PASS  no unreadable boards
+  PASS  blocked default is 30d in summary
+  PASS  projects scanned by default
+  PASS  project class is not scratch
+  PASS  active card protects nested tree
+  PASS  todo card protects
+  PASS  shared dir kind protects
+  PASS  blocked needs policy
+  PASS  48h hard floor
+  PASS  7d policy floor
+  PASS  small tree skipped
+  PASS  symlinked tree never followed
+  PASS  git-tracked content vetoes
+  PASS  open fd vetoes
+  PASS  protect file honoured
+== 1b. consolidation HARD GATE (Felix 2026-09-13) ==
+  PASS  consolidated unit is eligible
+  PASS  dirty worktree refused
+  PASS  unpushed commit refused
+  PASS  non-git unit refused
+  PASS  guard counts recorded (guard_counts + skip_reasons)
+  PASS  guard examples recorded
+== 1c. board-text ownership + live-build-process guards ==
+  PASS  non-terminal board-text ref protects
+  PASS  live compiler protects its unit
+  PASS  live-build-proc counted
+  PASS  orphan refused by board text
+== 2. --include-blocked (the policy switch) + 30d default ==
+  PASS  blocked + stale(14d) becomes eligible
+  PASS  blocked + 20d stays skipped at the 30d default
+  PASS    reason names the 30d gate
+== 3. wrapper: dry-run must not delete ==
+  PASS  dry-run exit 0
+  PASS  dry-run deleted nothing
+  PASS  dry-run stdout silent
+  PASS  dry-run logged the guard counts
+  PASS  dry-run logged NEEDS-DECISION lines
+== 4. wrapper: --execute with the blocked tier enabled ==
+  PASS  execute exit 0
+  PASS  stdout silent on success
+  PASS  all 6 eligible trees deleted (incl. blocked tier + project root)
+  PASS  all 16 protected/refused trees survived
+  PASS  6 DELETED log lines
+  PASS  0 FAILED log lines
+  PASS  summary delete_count=6
+  PASS  df before/after logged
+  PASS  run header logged
+== 5. idempotent second run ==
+  PASS  second run exit 0
+  PASS  second run deletes nothing
+== 6. headroom gate ==
+  PASS  headroom gate exits 0
+  PASS  headroom gate logged
+== 7. holder-count self-test (regression: empty lsof output != 1 holder) ==
+  PASS  self-test exit 0
+  PASS  self-test all ok
+== 8. an open fd inside a candidate tree prevents deletion end-to-end ==
+  PASS  jit run exit 0
+  PASS  jit run deleted nothing
+  PASS  open-fd holder vetoed the tree
+  PASS  held tree still present
+
+PASS=56 FAIL=0

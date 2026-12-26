@@ -1,0 +1,15 @@
+---
+# 45-kanban-class-schema — shared ticket-class + card-schema logic (ADR-001/002).
+- name: Install ticket_class.py (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/ticket_class.py"
+    dest: "{{ item }}"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts/ticket_class.py"
+    - "{{ hermes_home }}/profiles/manager/scripts/ticket_class.py"
+  failed_when: false
+
+- name: Kanban class/schema logic status
+  debug:
+    msg: "ticket_class installed (class names, class envelope, card field validation)"

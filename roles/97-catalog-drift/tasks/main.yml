@@ -1,0 +1,66 @@
+---
+# 97-catalog-drift — ensure the CATALOG DRIFT monitor is scheduled, once, from
+# code. Runs only where `catalog_drift_enabled` is true (the router-authority
+# node); the script itself is deployed by 23-state-sync.
+- name: Check the drift-check script is deployed
+  ansible.builtin.stat:
+    path: "{{ catalog_drift_script }}"
+  register: catalog_drift_src
+  changed_when: false
+
+- name: Fail loudly when the script is missing
+  ansible.builtin.assert:
+    that: catalog_drift_src.stat.exists
+    fail_msg: >-
+      {{ catalog_drift_script }} is not deployed on {{ inventory_hostname }}.
+      23-state-sync ships it from scripts/engine/src/catalog_drift_check.py —
+      converge that role first (or check the script was not renamed).
+
+# The line this role replaces was hand-edited and carried no `#Ansible:` marker,
+# so the cron module cannot recognise it as its own. Strip every unmanaged
+# catalog_drift_check entry first; the managed block is then written below, so a
+# node that still has the old line converges to exactly one entry.
+- name: Remove legacy hand-managed catalog-drift cron entries
+  ansible.builtin.shell: |
+    set -eu
+    tmp="$(mktemp)"
+    crontab -l 2>/dev/null | awk '
+      /^#Ansible: {{ catalog_drift_cron_name }}$/ { managed = 1; print; next }
+      managed == 1 && /catalog_drift_check\.py/ { managed = 0; print; next }
+      /catalog_drift_check\.py/ { next }   # unmanaged duplicate → drop
+      { print }
+    ' > "$tmp" || true
+    crontab "$tmp"
+    rm -f "$tmp"
+  changed_when: false
+  failed_when: false
+
+- name: Schedule the CATALOG DRIFT monitor ({{ catalog_drift_minute }} {{ catalog_drift_hour }} * * *)
+  ansible.builtin.cron:
+    name: "{{ catalog_drift_cron_name }}"
+    minute: "{{ catalog_drift_minute }}"
+    hour: "{{ catalog_drift_hour }}"
+    day: "*"
+    month: "*"
+    weekday: "*"
+    job: >-
+      {{ catalog_drift_bulk_serial }} /bin/sh -c
+      '{{ catalog_drift_python }} {{ catalog_drift_script }}
+      >> {{ catalog_drift_log }} 2>&1'
+    state: present
+
+- name: Read the resulting crontab entry back
+  ansible.builtin.shell: |
+    set -eu
+    crontab -l | grep -c 'catalog_drift_check\.py'
+  register: catalog_drift_entries
+  changed_when: false
+  failed_when: false
+
+- name: Assert exactly one scheduled entry
+  ansible.builtin.assert:
+    that: catalog_drift_entries.stdout | int == 1
+    fail_msg: >-
+      expected exactly 1 catalog_drift_check cron entry on
+      {{ inventory_hostname }}, found {{ catalog_drift_entries.stdout }}
+  when: not ansible_check_mode

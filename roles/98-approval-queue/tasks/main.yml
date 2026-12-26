@@ -1,0 +1,87 @@
+---
+# 98-approval-queue — install the spool CLI, its config, and the drain timer.
+#
+# Deliberately small: this role owns ONE concern (a durable, retried path to the
+# root's approval broker). It does not approve anything, and it has no key —
+# approval stays root-side by design.
+
+- name: Ensure the script dirs exist (default home + manager mirror)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+
+- name: Install approval_queue.py (default home + manager mirror)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/approval_queue.py"
+    dest: "{{ item }}"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts/approval_queue.py"
+    - "{{ hermes_home }}/profiles/manager/scripts/approval_queue.py"
+
+- name: Ensure the spool directories exist
+  # Created by the role, not lazily by the script, so the post-condition can be
+  # read back from the node and the drain never runs against a missing root.
+  ansible.builtin.file:
+    path: "{{ approval_queue_root }}/{{ item }}"
+    state: directory
+    mode: "0700"
+  loop:
+    - pending
+    - done
+    - dead
+
+- name: Render the broker address as config (never a unit-file literal)
+  # The timer's ExecStart reads ${APPROVAL_BROKER_ADDR} from this EnvironmentFile.
+  # Kept out of the unit so a re-keyed broker address is a converge, not a unit
+  # edit that the next deploy would silently revert.
+  ansible.builtin.copy:
+    dest: "{{ hermes_home }}/bot/approval_queue.env"
+    mode: "0644"
+    content: |
+      # Managed by role 98-approval-queue. Do not edit on the node.
+      APPROVAL_BROKER_ADDR={{ approval_broker_addr }}
+      APPROVAL_QUEUE_ROOT={{ approval_queue_root }}
+
+- name: Ensure the target user's systemd dir exists
+  ansible.builtin.file:
+    path: "{{ hermes_operator_home }}/.config/systemd/user"
+    state: directory
+    mode: "0755"
+
+- name: Install the drain service
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/approval-queue-drain.service"
+    dest: "{{ hermes_operator_home }}/.config/systemd/user/approval-queue-drain.service"
+    mode: "0644"
+  notify: fleet-component-reload
+
+- name: Render the drain timer from the declared cadence (config-as-code)
+  ansible.builtin.template:
+    src: "{{ repo_dir }}/systemd/approval-queue-drain.timer.j2"
+    dest: "{{ hermes_operator_home }}/.config/systemd/user/approval-queue-drain.timer"
+    mode: "0644"
+  notify: fleet-component-reload
+
+- name: Enable and start the drain timer
+  ansible.builtin.systemd:
+    name: approval-queue-drain.timer
+    enabled: true
+    state: started
+    scope: user
+  # A node without a running user systemd (container, fresh box) must not fail
+  # the converge here — the script and spool are still installed and usable by
+  # hand. But the state is reported, never assumed.
+  register: approval_queue_timer
+  failed_when: false
+
+- name: Report timer state (so a silently-disabled timer is visible)
+  ansible.builtin.debug:
+    msg: >-
+      approval-queue-drain.timer
+      enabled={{ approval_queue_timer.enabled | default('unknown') }}
+      state={{ approval_queue_timer.state | default('unknown') }}

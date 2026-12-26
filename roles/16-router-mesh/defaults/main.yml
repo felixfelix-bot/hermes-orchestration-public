@@ -1,0 +1,45 @@
+---
+# 16-router-mesh — share the flat router over the FIPS mesh (Phase T).
+#
+# Leader: expose the existing local router (127.0.0.1:9099) on the FIPS address
+#         via socat — additive; the leader's own router is never touched.
+# Follower: local 127.0.0.1:9099 -> <leader>.fips:9099, so model.base_url stays
+#         http://127.0.0.1:9099 everywhere. (Chosen over role 50's shared mode,
+#         which stops the leader's local zai-proxy.)
+#
+# OFF by default: role 17-root-active is the canonical FIPS share mechanism and
+# already installs router-share-forward/router-forward, so enabling both would
+# fight over the same units. Turn this on only where role 17's election is not
+# used. The leader is a CONFIG value (the credential/data holder), never a
+# hardcoded node id.
+router_mesh_enabled: false
+router_mesh_port: 9099
+# Config-as-code leader pin: default to the shared-router pin in
+# state/fleet/router.json (fleet_router_leader, set from inventory). The proxy
+# must serve from the node holding the LLM credential + recorded data.
+router_mesh_leader_host: "{{ fleet_router_leader | default('node-a') }}"
+router_mesh_role: "{{ 'leader' if inventory_hostname == router_mesh_leader_host else 'follower' }}"
+router_mesh_leader: "{{ router_mesh_leader_host }}.fips"
+router_mesh_model_base_url: "http://127.0.0.1:9099"
+
+# ── Mesh router bearer token (audit 2026-12-04 C2) ───────────────────────────
+# Same secret and same file as role 17-root-active, so the two transports cannot
+# disagree. Empty ⇒ minted on the first converge and never overwritten.
+# Rotate: delete the file on the leader, converge the leader, then the followers.
+router_mesh_token_file: "{{ hermes_home }}/bot/router_token"
+router_mesh_token: ""
+# The leader's token path as seen from ANOTHER host: `delegate_to` keeps the
+# CALLING host's variable context, so `hermes_home` would resolve to the wrong
+# home and the slurp would silently miss.
+router_mesh_leader_token_file: >-
+  {{ (hostvars[router_mesh_leader_host].hermes_home
+      | default((hostvars[router_mesh_leader_host].home_dir
+                 | default('/home/' ~ (hostvars[router_mesh_leader_host].hermes_operator_user
+                                       | default('fleet')))) ~ '/.hermes'))
+     ~ '/bot/router_token' }}
+
+# Mesh peers the ingress rule is scoped to. Derived from the fleet roster — the
+# same config-as-code source role 17 uses — so a rule set is never hand-written.
+router_mesh_nodes_file: "{{ repo_root | default((role_path | dirname | dirname)) }}/state/fleet/nodes.json"
+router_mesh_roster: "{{ (lookup('file', router_mesh_nodes_file) | from_json).nodes }}"
+

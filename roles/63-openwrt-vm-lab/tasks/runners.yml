@@ -1,0 +1,104 @@
+---
+# Host-side runners (thin orchestration). The actual test code runs INSIDE the
+# LXD VM via the orchestrator, so untrusted PR code never runs on the host.
+# Credentials come from OpenBao via fleet_secret.py (no_log); registration is
+# skipped and the unit left disabled when a secret is absent.
+
+- name: Ensure lab runner dir
+  file: { path: /opt/openwrt-lab, state: directory, mode: "0755" }
+  become: true
+
+# ── ngit-ci act runner (primary) ────────────────────────────────────────────
+- name: Fetch ngit-ci runner nsec from OpenBao
+  command: "{{ hermes_home }}/scripts/fleet_secret.py get openwrt-lab-ngitci --field nsec"
+  register: lab_ngitci_nsec
+  changed_when: false
+  failed_when: false
+  no_log: true
+  when: openwrt_lab_runner_ngitci | bool
+
+- name: Write ngit-ci runner environment (mode 600)
+  copy:
+    dest: /opt/openwrt-lab/ngitci.env
+    mode: "0600"
+    content: |
+      ACT_RUNNER_NSEC={{ lab_ngitci_nsec.stdout | default('') }}
+      NGIT_CI_COORDINATOR={{ openwrt_lab_ngitci_coordinator | default('') }}
+      LABEL=openwrt-qemu
+  become: true
+  no_log: true
+  when:
+    - openwrt_lab_runner_ngitci | bool
+    - lab_ngitci_nsec.rc == 0
+    - (lab_ngitci_nsec.stdout | default('') | length) > 0
+
+- name: Install ngit-ci runner unit
+  template:
+    src: openwrt-lab-ngitci-runner.service.j2
+    dest: /etc/systemd/system/openwrt-lab-ngitci-runner.service
+    mode: "0644"
+  become: true
+  when: openwrt_lab_runner_ngitci | bool
+
+- name: Enable ngit-ci runner (only with a credential)
+  systemd:
+    name: openwrt-lab-ngitci-runner.service
+    enabled: true
+    state: started
+    daemon_reload: true
+  become: true
+  when:
+    - openwrt_lab_runner_ngitci | bool
+    - lab_ngitci_nsec.rc == 0
+    - (lab_ngitci_nsec.stdout | default('') | length) > 0
+
+- name: Warn when the ngit-ci credential is missing
+  debug:
+    msg: "ngit-ci runner disabled: seed openwrt-lab-ngitci in OpenBao to enable"
+  when:
+    - openwrt_lab_runner_ngitci | bool
+    - (lab_ngitci_nsec.stdout | default('') | length) == 0
+
+# ── GitHub actions-runner (secondary) ───────────────────────────────────────
+- name: Fetch GitHub runner token from OpenBao
+  command: "{{ hermes_home }}/scripts/fleet_secret.py get openwrt-lab-github --field token"
+  register: lab_gh_token
+  changed_when: false
+  failed_when: false
+  no_log: true
+  when: openwrt_lab_runner_github | bool
+
+- name: Write GitHub runner environment (mode 600)
+  copy:
+    dest: /opt/openwrt-lab/github.env
+    mode: "0600"
+    content: |
+      GH_RUNNER_TOKEN={{ lab_gh_token.stdout | default('') }}
+      GH_REPO={{ openwrt_lab_github_repo | default('OpenTollGate/physical-router-test-automation') }}
+      LABEL=openwrt-qemu
+  become: true
+  no_log: true
+  when:
+    - openwrt_lab_runner_github | bool
+    - lab_gh_token.rc == 0
+    - (lab_gh_token.stdout | default('') | length) > 0
+
+- name: Install GitHub runner unit
+  template:
+    src: openwrt-lab-github-runner.service.j2
+    dest: /etc/systemd/system/openwrt-lab-github-runner.service
+    mode: "0644"
+  become: true
+  when: openwrt_lab_runner_github | bool
+
+- name: Enable GitHub runner (only with a token)
+  systemd:
+    name: openwrt-lab-github-runner.service
+    enabled: true
+    state: started
+    daemon_reload: true
+  become: true
+  when:
+    - openwrt_lab_runner_github | bool
+    - lab_gh_token.rc == 0
+    - (lab_gh_token.stdout | default('') | length) > 0

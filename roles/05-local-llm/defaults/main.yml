@@ -1,0 +1,10 @@
+---
+# 05-local-llm — on-box Ollama.
+#
+# 2026-10-12 (pr/retire-local-inference): on-box local inference is RETIRED by
+# default. No tier falls back to a local model, and the manager must never run
+# on an underpowered on-box model. With this false the role STOPS + MASKS the
+# `ollama` service, disables the zai_proxy ollama fallback, and removes the
+# local-only `local-secure` profile (frees ~23% RAM on a small box). Set true
+# only to deliberately restore the local lane.
+ollama_local_enabled: false

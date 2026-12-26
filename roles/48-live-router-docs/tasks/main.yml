@@ -1,0 +1,38 @@
+---
+# 48-live-router-docs — point every node at the canonical LIVE-ROUTER.md (ADR-007).
+#
+# The authoritative doc lives in the merchant-routing-engine repo; a clobbered
+# router is recovered by reading it + the ADRs. This role caches a copy locally
+# (best-effort fetch) so the pointer survives even if the repo is unreachable.
+- name: Ensure docs dir
+  file:
+    path: "{{ live_router_doc_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: Cache the canonical LIVE-ROUTER.md (best-effort)
+  get_url:
+    url: "{{ live_router_doc_url }}"
+    dest: "{{ live_router_doc_dir }}/LIVE-ROUTER.md"
+    mode: "0644"
+    force: false
+  failed_when: false
+
+- name: Write the recovery pointer (always)
+  copy:
+    dest: "{{ live_router_doc_dir }}/README-recovery.md"
+    mode: "0644"
+    content: |
+      # Live-router recovery pointer
+
+      If the live router is clobbered or regresses, read (in order):
+
+      1. `docs/LIVE-ROUTER.md` (this dir; canonical copy of
+         {{ live_router_doc_url }})
+      2. The ADRs `ADR-001`…`ADR-019` in `merchant-routing-engine/docs/adr/`
+      3. `hermes-orchestration/docs/PLAN-operator-channel.md` §32
+
+      Then redeploy with the focused playbook:
+
+          ansible-playbook -i inventory.ini playbook-live-router.yml \
+            --limit node-a -c local -e repo_dir=<clean origin/master checkout>

@@ -1,0 +1,42 @@
+---
+# 40-signal-escalation — install signal-cli binary + daemon unit + Hermes env placeholders.
+# Registration (needs JMP number + CAPTCHA) is the Playwright spec signal-register.spec.ts,
+# run manually after the number is provisioned. Binary install needs NO user input.
+- name: Ensure dirs
+  file: { path: "{{ item }}", state: directory, mode: "0755" }
+  loop:
+    - "{{ home_dir }}/.local/share/signal-cli"
+    - "{{ home_dir }}/.local/bin"
+
+- name: Download + extract signal-cli {{ signal_cli_ver | default('0.14.5') }}
+  unarchive:
+    src: "https://github.com/AsamK/signal-cli/releases/download/v{{ signal_cli_ver | default('0.14.5') }}/signal-cli-{{ signal_cli_ver | default('0.14.5') }}.tar.gz"
+    dest: "/tmp"
+    remote_src: yes
+    creates: "{{ home_dir }}/.local/share/signal-cli/bin/signal-cli"
+
+- name: Install signal-cli to prefix (native lib is embedded in libsignal-client jar)
+  copy: { src: "/tmp/signal-cli-{{ signal_cli_ver | default('0.14.5') }}/{{ item }}/", dest: "{{ home_dir }}/.local/share/signal-cli/{{ item }}/", remote_src: yes, mode: "preserve" }
+  loop: [bin, lib, man]
+
+- name: Wrapper symlink
+  file: { src: "{{ home_dir }}/.local/share/signal-cli/bin/signal-cli", dest: "{{ home_dir }}/.local/bin/signal-cli", state: link, force: yes }
+
+- name: signal-cli version
+  command: "{{ home_dir }}/.local/bin/signal-cli --version"
+  register: scv
+  changed_when: false
+- debug: { var: scv.stdout }
+
+- name: Install daemon unit (NOT enabled until registered)
+  copy: { src: "{{ repo_dir }}/systemd/signal-cli.service", dest: "{{ home_dir }}/.config/systemd/user/signal-cli.service", mode: "0644" }
+
+- name: Hermes env placeholders (activate after registration)
+  lineinfile: { path: "{{ home_dir }}/.hermes/.env", regexp: "^{{ item.k }}=", line: "{{ item.k }}={{ item.v }}" }
+  loop:
+    - { k: "SIGNAL_HTTP_URL", v: "# http://127.0.0.1:8080  # uncomment after register" }
+    - { k: "SIGNAL_ACCOUNT", v: "# +<jmp-number>          # set after register" }
+
+- name: Next steps (need JMP number)
+  debug:
+    msg: "Binary ready. To finish: 1) npm run install-browser  2) JMP number ready  3) npx playwright test signal-register.spec.ts (solve CAPTCHA)  4) systemctl --user enable --now signal-cli  5) uncomment SIGNAL_* in .env, restart gateway."

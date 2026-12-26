@@ -1,0 +1,11 @@
+---
+# 46-cron-dispatcher (ADR-004 / D-149): reversible cron retirement + dedupe,
+# and (future) the single pressure-gated hygiene dispatcher.
+# Retire (never hard-delete): jobs move to jobs.json.retired-<ts>.
+cron_retire_names:
+  - cf-wr632ax-alive-watch      # positive heartbeat for a manual HW session that is done
+  - balloon-sub-manager-pulse   # managers are no longer layered
+  - IndiaMART Price Intelligence  # decommissioned 2026-09-17 (operator decision; archived)
+  - adaptive-model-tuner        # Phase M5: dead tier-threshold tuner retired (one router)
+cron_dedupe_names:
+  - reviewer-family-check       # was duplicated x3

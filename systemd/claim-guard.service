@@ -1,0 +1,10 @@
+[Unit]
+Description=Claim-attempt guard (park cards stuck in claim/reclaim loops)
+
+[Service]
+Type=oneshot
+Environment=HOME=%h
+ExecStart=%h/.hermes/hermes-agent/venv/bin/python %h/.hermes/scripts/claim_guard.py --apply
+Nice=10
+StandardOutput=journal
+StandardError=journal

@@ -1,0 +1,27 @@
+config: {}
+networks:
+  - name: {{ openwrt_lab_bridge }}
+    type: bridge
+    config:
+      ipv4.address: {{ openwrt_lab_bridge_cidr }}
+      ipv4.nat: "true"
+      ipv6.address: none
+storage_pools:
+  - name: {{ openwrt_lab_lxd_pool }}
+    driver: lvm
+    config:
+      source: {{ openwrt_lab_vg }}
+      lvm.vg.force_reuse: "true"
+      size: {{ openwrt_lab_lxd_pool_size }}
+profiles:
+  - name: default
+    description: Default LXD profile
+    devices:
+      root:
+        path: /
+        pool: {{ openwrt_lab_lxd_pool }}
+        type: disk
+      eth0:
+        name: eth0
+        network: {{ openwrt_lab_bridge }}
+        type: nic

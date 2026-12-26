@@ -1,0 +1,25 @@
+[Unit]
+Description=Materialize OpenBao secrets into systemd env files (ADR-020)
+Documentation=file://%h/hermes-orchestration/docs/PLAN-secret-consolidation.md
+
+[Service]
+Type=oneshot
+Environment=HOME=%h
+# TELNYX_API_KEY was intentionally burned on 2026-12-26. Exclude it at
+# materialization so no scheduled refresh can reintroduce it to the router.
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/openbao_env_file.py --name providers --exclude-field TELNYX_API_KEY --out %t/hermes-openbao/providers.env
+# ADR-020 / deadlock-2026-10-08: this unit ONLY materializes the OpenBao secret.
+# It MUST NOT restart zai-proxy: zai-proxy.service is ordered
+# After=/Wants=openbao-env.service (zai-proxy.service.d/openbao-keys.conf), so a
+# restart issued from inside this oneshot's own transaction deadlocks — the
+# restart waits for this unit to finish, this unit waits for the restart, and an
+# oneshot's default TimeoutStartSec is infinity (observed 2026-10-08: the router
+# on :9099 stayed down for minutes, hermes printed "Primary model failed ->
+# switching to fallback ...").
+# The reload is now a separate, decoupled unit:
+#   openbao-providers-reload.path   (PathChanged= providers.env)
+#     -> openbao-providers-reload.service   (try-restart zai-proxy)
+# and openbao_env_file.py is idempotent, so that path unit fires only when the
+# content actually changes (not on every 5-minute timer tick).
+# Defense-in-depth: a hung ExecStart can never wedge this unit forever.
+TimeoutStartSec=60
