@@ -1,0 +1,164 @@
+---
+# 88-fleet-metrics-tunnel — tasks
+#
+# Runs ON the metrics host (the node running VictoriaMetrics). Creates one
+# persistent loopback SSH tunnel per fleet node so its node_exporter becomes
+# scrapeable without opening any port on the node.
+#
+# This role does NOT install node_exporter on the nodes — that is
+# 99-observability's job. This only builds the transport.
+
+- name: Refuse to run anywhere but the metrics host
+  ansible.builtin.assert:
+    that:
+      - inventory_hostname == fleet_metrics_host
+    fail_msg: >-
+      This role creates tunnels on the metrics host only. It was targeted at
+      {{ inventory_hostname }} but fleet_metrics_host is {{ fleet_metrics_host }}.
+      A tunnel created on the wrong host forwards nothing and looks healthy.
+    quiet: true
+
+- name: Fail when no targets are defined
+  ansible.builtin.assert:
+    that:
+      - fleet_metrics_targets | length > 0
+    fail_msg: >-
+      fleet_metrics_targets is empty, so this role would create zero tunnels and
+      report success — the vacuous-green case. Set it (e.g. from host_vars or
+      group_vars) to a list of {name, fips, local_port}.
+    quiet: true
+
+- name: Every target needs a name, a fips address and a unique local port
+  ansible.builtin.assert:
+    that:
+      - item.name is defined and item.name | length > 0
+      - item.fips is defined and item.fips | length > 0
+      - item.local_port is defined
+    fail_msg: "target {{ item }} is missing name/fips/local_port"
+    quiet: true
+  loop: "{{ fleet_metrics_targets }}"
+  loop_control:
+    label: "{{ item.name | default('?') }}"
+
+- name: Local tunnel ports must be unique
+  ansible.builtin.assert:
+    that:
+      - fleet_metrics_targets | map(attribute='local_port') | list | unique | length
+        == fleet_metrics_targets | length
+    fail_msg: >-
+      Two targets share a local_port. The second `ssh -L` would fail to bind and
+      systemd would restart-loop it — while the first target's metrics kept being
+      scraped under the second's name.
+    quiet: true
+
+- name: Ensure the tunnel user's known_hosts exists (accept-new cannot write otherwise)
+  ansible.builtin.file:
+    path: "/home/{{ fleet_metrics_tunnel_user }}/.ssh"
+    state: directory
+    owner: "{{ fleet_metrics_tunnel_user }}"
+    mode: "0700"
+  become: true
+
+- name: Create the known_hosts file if absent
+  ansible.builtin.file:
+    path: "/home/{{ fleet_metrics_tunnel_user }}/.ssh/known_hosts"
+    state: touch
+    owner: "{{ fleet_metrics_tunnel_user }}"
+    mode: "0644"
+    modification_time: preserve
+    access_time: preserve
+  become: true
+
+- name: Install one tunnel unit per fleet node
+  ansible.builtin.copy:
+    dest: "{{ fleet_metrics_unit_dir }}/fleet-metrics-{{ item.name }}.service"
+    mode: "0644"
+    content: |
+      # 88-fleet-metrics-tunnel — managed by Ansible. Do not hand-edit.
+      #
+      # Forwards {{ fleet_metrics_bind }}:{{ item.local_port }} on this host to
+      # {{ item.fips }}:{{ fleet_metrics_remote_port }} ({{ item.name }}'s
+      # node_exporter) over SSH. The node keeps :{{ fleet_metrics_remote_port }}
+      # closed to the network; the exporter stays loopback-only.
+      [Unit]
+      Description=Fleet metrics tunnel — {{ item.name }} node_exporter
+      After=network-online.target
+      Wants=network-online.target
+      # Restart forever: a node rebooting must not leave a dead tunnel that
+      # Prometheus silently marks as a gap.
+      StartLimitIntervalSec=0
+
+      [Service]
+      User={{ fleet_metrics_tunnel_user }}
+      ExecStart=/usr/bin/ssh -N -p {{ fleet_metrics_ssh_port }} \
+        -o BatchMode=yes -o ExitOnForwardFailure=yes \
+        -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+        -o StrictHostKeyChecking=accept-new \
+        -o UserKnownHostsFile=/home/{{ fleet_metrics_tunnel_user }}/.ssh/known_hosts \
+        -i {{ fleet_metrics_tunnel_key }} \
+        -L {{ fleet_metrics_bind }}:{{ item.local_port }}:{{ item.fips }}:{{ fleet_metrics_remote_port }} \
+        {{ fleet_metrics_tunnel_user }}@{{ item.fips }}
+      Restart=always
+      RestartSec=10
+
+      [Install]
+      WantedBy=multi-user.target
+  become: true
+  loop: "{{ fleet_metrics_targets }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: fleet_metrics_units
+
+- name: Reload systemd when any tunnel unit changed
+  ansible.builtin.systemd:
+    daemon_reload: true
+  become: true
+  when: fleet_metrics_units.changed
+
+- name: Enable + start every tunnel
+  ansible.builtin.systemd:
+    name: "fleet-metrics-{{ item.name }}.service"
+    enabled: true
+    state: started
+  become: true
+  loop: "{{ fleet_metrics_targets }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# Read back the transport rather than trusting the units' self-report. A unit can
+# be "active" while ssh is retrying a refused forward — ExitOnForwardFailure
+# makes that a restart loop, but the state check below is what proves it bound.
+- name: Verify each tunnel actually bound its local port
+  ansible.builtin.wait_for:
+    host: "{{ fleet_metrics_bind }}"
+    port: "{{ item.local_port }}"
+    timeout: 20
+    state: started
+  become: false
+  loop: "{{ fleet_metrics_targets }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: fleet_metrics_bound
+  failed_when: false
+
+- name: Report tunnels that did NOT bind
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: {{ item.item.name }} did not bind {{ fleet_metrics_bind }}:{{ item.item.local_port }}
+      within 20s — check `systemctl status fleet-metrics-{{ item.item.name }}` and
+      that {{ item.item.fips }} answers SSH. This node will show NO metrics.
+    verbatim: true
+  loop: "{{ fleet_metrics_bound.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.name | default('?') }}"
+  when: item.failed | default(false)
+
+- name: Fail loudly when any tunnel failed to bind
+  ansible.builtin.assert:
+    that:
+      - fleet_metrics_bound.results | selectattr('failed', 'defined') | selectattr('failed') | list | length == 0
+    fail_msg: >-
+      One or more fleet metrics tunnels did not bind. Prometheus will scrape
+      nothing for those nodes and the dashboard will look healthy with machines
+      missing — exactly the failure this role exists to prevent.
+    quiet: true

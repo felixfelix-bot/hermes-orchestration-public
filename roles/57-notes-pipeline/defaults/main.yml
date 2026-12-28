@@ -1,0 +1,10 @@
+---
+# 57-notes-pipeline — keep the per-context-window notes pipeline in the repo
+# (authority=repo) so it cannot be lost or overwritten by live drift. Fixes the
+# recurring cross-CW notes clobber (2026-09-23 alert; design: docs/NOTES-SPLIT-DESIGN.md).
+notes_pipeline_profile: manager
+notes_pipeline_scripts:
+  - append_note.py
+  - notes-clobber-watchdog.py
+  - notes_rotation.py
+  - notes_pipeline_advance.py

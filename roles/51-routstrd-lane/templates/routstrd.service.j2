@@ -1,0 +1,47 @@
+[Unit]
+Description=routstrd — Routstr daemon (buy lane {{ routstrd_lane_host }}:{{ routstrd_lane_port }})
+Documentation=file:{{ routstrd_lane_bun_real }}/install/global/node_modules/routstrd/SKILL.md
+After=network-online.target
+Wants=network-online.target
+# Mount ordering, pinned from the RESOLVED mount backing ~/.bun (readlink -f +
+# findmnt at converge time) instead of from someone's shell history. bun and the
+# routstrd package itself resolve into {{ routstrd_lane_bun_mount }}:
+#   ~/.bun -> {{ routstrd_lane_bun_real }}
+# Starting before that mount is up loses the daemon's own entrypoint, and
+# Restart=always then spins on it.
+RequiresMountsFor={{ routstrd_lane_bun_mount }} {{ routstrd_lane_bun_real }}
+# Bounded restart (see defaults/main.yml: the 2026-09-20 park recorded a
+# restart-loop counter of 27753).
+StartLimitIntervalSec={{ routstrd_lane_start_limit_interval_s }}
+StartLimitBurst={{ routstrd_lane_start_limit_burst }}
+
+[Service]
+Type=simple
+# The daemon entrypoint directly — NOT `routstrd start`, which double-forks a
+# background daemon (Type=simple would see the parent exit immediately and the
+# unit would flap). This is also verbatim how the hand-started stray was invoked,
+# so supervision does not change runtime behaviour.
+ExecStart={{ routstrd_lane_bun_bin }} {{ routstrd_lane_daemon_entry }} --port {{ routstrd_lane_port }} --host {{ routstrd_lane_host }}
+# Single-instance guarantee: if anything else already holds the lane port — in
+# practice the hand-started stray — refuse to start and print the pid, cgroup and
+# the exact remediation (or reclaim, when routstrd_lane_reclaim_stray is on).
+ExecStartPre={{ routstrd_lane_guard_script }} --port {{ routstrd_lane_port }}{{ ' --reclaim' if routstrd_lane_reclaim_stray | bool else '' }}
+Environment=HOME=%h
+# The wallet path is the whole point of this unit file: pin BOTH vars so the
+# daemon can never fall back to the legacy (now empty) ~/.cocod/coco.db.
+Environment=ROUTSTRD_DIR=%h/.routstrd
+Environment=ROUTSTRD_WALLET_DIR=%h/.routstrd/wallet
+# The daemon spawns `cocod` as a CHILD process for the Cashu wallet, resolving it
+# off PATH — so ~/.bun/bin must be on it.
+Environment=PATH=%h/.bun/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=%h
+Restart=always
+RestartSec={{ routstrd_lane_restart_sec }}
+# Default KillMode=control-group: the cocod wallet child is torn down with the
+# daemon, so a restart never leaves two wallet holders behind.
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

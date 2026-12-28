@@ -1,0 +1,15 @@
+[Unit]
+Description=Evaluate the Hermes-root role every 30s (Phase U)
+
+[Timer]
+# 2026-12-14: was 10s. Each tick also pulled the openbao-env oneshot through
+# zai-proxy.service's Wants=, costing ~700 unit starts/hour on the root node.
+# 30s keeps failover detection inside the 60s standby threshold; a host may
+# lengthen further with a drop-in.
+OnBootSec=30
+OnUnitActiveSec=30
+AccuracySec=3
+Persistent=true
+
+[Install]
+WantedBy=timers.target

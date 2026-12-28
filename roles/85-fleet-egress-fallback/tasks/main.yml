@@ -1,0 +1,292 @@
+---
+# 85-fleet-egress-fallback — see defaults/main.yml for the contract.
+
+- name: Detect WiFi interfaces
+  ansible.builtin.set_fact:
+    _fef_wifi_ifaces: >-
+      {{ ansible_facts['interfaces'] | default([]) | select('match', '^wl') | list }}
+    _fef_wifi_iface: >-
+      {{ (ansible_facts['interfaces'] | default([]) | select('match', '^wl') | list | first) | default('') }}
+  tags: [always]
+
+- name: Decide whether this host runs the fallback
+  ansible.builtin.set_fact:
+    _fef_active: >-
+      {{ (fleet_egress_fallback_enabled | bool)
+         and ((_fef_wifi_ifaces | length) > 0) }}
+  tags: [always]
+
+- name: Explain the skip on hosts without a WiFi radio
+  ansible.builtin.debug:
+    msg: >-
+      fleet-egress-fallback skipped: enabled={{ fleet_egress_fallback_enabled | bool }},
+      wifi_interfaces={{ _fef_wifi_ifaces }}
+  when: not (_fef_active | bool)
+  tags: [always]
+
+# ───────────────────────────────────────────────────────────────── rollback
+- name: Roll back the fleet egress fallback
+  when:
+    - fleet_egress_fallback_state | default('present') == 'absent'
+  become: true
+  tags: [rollback]
+  block:
+    - name: Deactivate the fallback before removing the timer
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ fleet_egress_fallback_script_path }}"
+          - --deactivate
+          - --config
+          - "{{ fleet_egress_fallback_config_path }}"
+      failed_when: false
+      changed_when: false
+
+    - name: Stop and disable the fallback timer
+      ansible.builtin.systemd_service:
+        name: hermes-egress-fallback.timer
+        state: stopped
+        enabled: false
+        daemon_reload: true
+      failed_when: false
+
+    - name: Remove installed units and config
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/hermes-egress-fallback.service
+        - /etc/systemd/system/hermes-egress-fallback.timer
+        - "{{ fleet_egress_fallback_config_path }}"
+        - "{{ fleet_egress_fallback_script_path }}"
+        - "{{ fleet_egress_fallback_helper_dir }}/wifi_profiles_apply.py"
+
+    - name: Reload systemd after removal
+      ansible.builtin.command: systemctl daemon-reload
+      changed_when: false
+      failed_when: false
+
+# ──────────────────────────────────────────────────────────────── install/run
+- name: Install and enable the fleet egress fallback
+  when:
+    - _fef_active | bool
+    - fleet_egress_fallback_state | default('present') != 'absent'
+  become: true
+  tags: [bootstrap]
+  block:
+    - name: Ensure the config, helper and state directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /etc/hermes
+        - "{{ fleet_egress_fallback_helper_dir }}"
+        - "{{ fleet_egress_fallback_state_dir }}"
+
+    - name: Install the WiFi profile renderer
+      ansible.builtin.copy:
+        src: "{{ fleet_egress_fallback_repo_root }}/scripts/fleet/wifi_profiles_apply.py"
+        dest: "{{ fleet_egress_fallback_helper_dir }}/wifi_profiles_apply.py"
+        mode: "0755"
+
+    - name: Install the egress fallback watchdog
+      ansible.builtin.copy:
+        src: "{{ fleet_egress_fallback_repo_root }}/scripts/fleet/fleet_egress_fallback.py"
+        dest: "{{ fleet_egress_fallback_script_path }}"
+        mode: "0755"
+      notify: Reload and restart the egress fallback
+
+    - name: Detect whether NetworkManager manages the WiFi interface
+      ansible.builtin.shell: |
+        nmcli -t -f DEVICE,STATE device 2>/dev/null \
+          | awk -F: -v d="{{ _fef_wifi_iface }}" \
+              '$1==d && $2!="unmanaged"{found=1} END{exit(found?0:1)}'
+      register: _fef_nm_manages
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Check for PyYAML (the profile renderer requires it)
+      ansible.builtin.command: python3 -c "import yaml"
+      register: _fef_yaml
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Install python3-yaml when missing
+      ansible.builtin.apt:
+        name: python3-yaml
+        state: present
+        update_cache: false
+      when: _fef_yaml.rc != 0
+
+    - name: Render the fallback WiFi profile
+      when: fleet_egress_fallback_manage_profile | bool
+      block:
+        - name: Normalize the fallback profile set
+          ansible.builtin.set_fact:
+            _fef_profiles: >-
+              {{ fleet_egress_fallback_profiles
+                 if (fleet_egress_fallback_profiles | length > 0)
+                 else ([{'ssid': fleet_egress_fallback_ssid,
+                         'key_mgmt': fleet_egress_fallback_key_mgmt,
+                         'psk': fleet_egress_fallback_psk}]
+                       if (fleet_egress_fallback_ssid | length > 0) else []) }}
+          no_log: true
+
+        - name: Validate the fallback profile set
+          ansible.builtin.assert:
+            that:
+              - _fef_profiles | length > 0
+              - _fef_profiles | selectattr('ssid', 'defined') | list | length == _fef_profiles | length
+              - _fef_profiles | map(attribute='psk') | map('length') | min >= 8
+            fail_msg: >-
+              Supply FLEET_WIFI_FALLBACK_PROFILES as a JSON list of
+              {ssid, key_mgmt, psk} objects (PSKs at least 8 chars), or set
+              fleet_egress_fallback_manage_profile=false on a verify-only run.
+            quiet: true
+          no_log: true
+
+        - name: Build the in-memory profile payload
+          ansible.builtin.set_fact:
+            _fef_profile_payload: >-
+              {{ {'profiles': _fef_profiles} | to_json }}
+          no_log: true
+
+        - name: Render the profile with NetworkManager
+          ansible.builtin.command:
+            argv:
+              - python3
+              - "{{ fleet_egress_fallback_helper_dir }}/wifi_profiles_apply.py"
+              - --renderer
+              - nm
+              - --trusted-priority
+              - "100"
+              - --update-existing
+              - --reload
+              - --json
+          args:
+            stdin: "{{ _fef_profile_payload }}"
+          when: _fef_nm_manages.rc == 0
+          register: _fef_apply_nm
+          changed_when: >-
+            ((_fef_apply_nm.stdout | default('{}') | from_json).get('changed', []) | length) > 0
+          no_log: true
+
+        - name: Render the profile with systemd-networkd
+          ansible.builtin.command:
+            argv:
+              - python3
+              - "{{ fleet_egress_fallback_helper_dir }}/wifi_profiles_apply.py"
+              - --renderer
+              - networkd
+              - --update-existing
+              - --reload
+              - --json
+          args:
+            stdin: "{{ _fef_profile_payload }}"
+          when: _fef_nm_manages.rc != 0
+          register: _fef_apply_netd
+          changed_when: >-
+            ((_fef_apply_netd.stdout | default('{}') | from_json).get('changed', []) | length) > 0
+          no_log: true
+
+        - name: Report the rendered profile
+          ansible.builtin.debug:
+            msg: >-
+              renderer={{ 'nm' if _fef_nm_manages.rc == 0 else 'networkd' }},
+              profiles={{ _fef_profiles | map(attribute='ssid') | list }},
+              changed={{ (_fef_apply_nm is defined and _fef_apply_nm.changed) or
+                         (_fef_apply_netd is defined and _fef_apply_netd.changed) }}
+
+    - name: Reload wpa_supplicant so the new networkd profile is selectable
+      ansible.builtin.command:
+        argv:
+          - wpa_cli
+          - -i
+          - "{{ _fef_wifi_iface }}"
+          - reconfigure
+      when:
+        - _fef_nm_manages.rc != 0
+        - fleet_egress_fallback_manage_profile | bool
+      changed_when: false
+      failed_when: false
+
+    - name: Render the fallback policy config
+      ansible.builtin.template:
+        src: egress-fallback.json.j2
+        dest: "{{ fleet_egress_fallback_config_path }}"
+        mode: "0644"
+      notify: Reload and restart the egress fallback
+
+    - name: Install the fallback service
+      ansible.builtin.template:
+        src: hermes-egress-fallback.service.j2
+        dest: /etc/systemd/system/hermes-egress-fallback.service
+        mode: "0644"
+      notify: Reload and restart the egress fallback
+
+    - name: Install the fallback timer
+      ansible.builtin.template:
+        src: hermes-egress-fallback.timer.j2
+        dest: /etc/systemd/system/hermes-egress-fallback.timer
+        mode: "0644"
+      notify: Reload and restart the egress fallback
+
+    - name: Enable the fallback timer
+      ansible.builtin.systemd_service:
+        name: hermes-egress-fallback.timer
+        enabled: "{{ fleet_egress_fallback_activate != 'never' }}"
+        state: "{{ 'stopped' if fleet_egress_fallback_activate == 'never' else 'started' }}"
+        daemon_reload: true
+
+    - name: Activate the fallback immediately (explicit opt-in)
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ fleet_egress_fallback_script_path }}"
+          - --activate
+          - --config
+          - "{{ fleet_egress_fallback_config_path }}"
+          - --state
+          - "{{ fleet_egress_fallback_state_file }}"
+          - --lock
+          - "{{ fleet_egress_fallback_lock_file }}"
+      when: fleet_egress_fallback_activate == 'now'
+      register: _fef_activate_now
+      changed_when: _fef_activate_now.rc == 0
+      failed_when: false
+
+    - name: Report an immediate activation
+      ansible.builtin.debug:
+        msg: "{{ _fef_activate_now.stdout_lines | default([]) }}"
+      when:
+        - fleet_egress_fallback_activate == 'now'
+        - _fef_activate_now is defined
+
+# ────────────────────────────────────────────────────────────────── verify
+- name: Report the current fallback verdict
+  when: _fef_active | bool
+  become: true
+  tags: [verify]
+  block:
+    - name: Read the current fallback verdict
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ fleet_egress_fallback_script_path }}"
+          - --status
+          - --config
+          - "{{ fleet_egress_fallback_config_path }}"
+          - --state
+          - "{{ fleet_egress_fallback_state_file }}"
+      register: _fef_status
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Show the fallback verdict
+      ansible.builtin.debug:
+        msg: "{{ _fef_status.stdout_lines | default([]) }}"
+

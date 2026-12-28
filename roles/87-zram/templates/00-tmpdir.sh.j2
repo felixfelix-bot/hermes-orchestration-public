@@ -1,0 +1,16 @@
+# Managed by Ansible (roles/87-zram) — do not edit by hand.
+#
+# Keep heavy build output off the RAM disk. /var/tmp survives reboots and /tmp
+# may not, so an interrupted build is not lost either.
+if [ -n "${USER:-}" ] && [ "$(id -u)" -ne 0 ]; then
+  export TMPDIR="{{ memory_build_root }}/$USER"
+  [ -d "$TMPDIR" ] || mkdir -p "$TMPDIR" 2>/dev/null
+fi
+{% if memory_tool_cache_exports %}
+# Tool caches whose big directories ignore TMPDIR. Opt-in
+# (memory_tool_cache_exports): relocating where every user's toolchain writes is
+# not a memory decision.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-{{ memory_build_root }}/${USER:-root}/cargo-target}"
+export GOCACHE="${GOCACHE:-{{ memory_build_root }}/${USER:-root}/go-cache}"
+export GOTMPDIR="${GOTMPDIR:-{{ memory_build_root }}/${USER:-root}}"
+{% endif %}

@@ -1,0 +1,5 @@
+---
+# 48-live-router-docs (ADR-007): keep the canonical live-router reference
+# discoverable on every node so a clobbered router can be recovered fast.
+live_router_doc_url: "https://raw.githubusercontent.com/example-user/merchant-routing-engine/main/docs/LIVE-ROUTER.md"
+live_router_doc_dir: "{{ hermes_home }}/docs"

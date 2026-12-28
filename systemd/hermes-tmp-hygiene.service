@@ -1,0 +1,5 @@
+[Unit]
+Description=Hermes /tmp + TMPDIR hygiene
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/scripts/hermes_tmp_hygiene.sh

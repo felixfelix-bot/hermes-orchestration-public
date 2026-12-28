@@ -1,0 +1,105 @@
+---
+# 91-tollgate-gateway — pinned TollGate MPTCP gateway (GL-MT3000) converge.
+#
+# Runs on the controller (localhost): the script SSHs to the router and drives
+# only the generic TollGate schema config + standard OpenWrt UCI. No site
+# secrets live in the repo; they are read from the trust-root OpenBao at apply
+# time and piped to the router over SSH stdin.
+tollgate_gateway_enabled: false
+
+tollgate_gateway_host: "192.0.2.97.1"
+tollgate_gateway_user: "root"
+tollgate_gateway_ssh_key: "{{ ansible_facts['env']['HOME'] | default('/home/fleet') }}/.ssh/hermes_glmt3000_ed25519"
+tollgate_gateway_apply_script: "{{ role_path }}/../../scripts/fleet/tollgate_gateway_apply.py"
+tollgate_gateway_openbao_command: "{{ ansible_facts['env']['HOME'] | default('/home/fleet') }}/hermes-trust-root/scripts/bao-t14"
+
+# Pinned tollgate-module-basic-go artifact. Override the commit/sha256 with the
+# tested main commit; the artifact is built with the TollGate repo's pinned SDK.
+tollgate_gateway_commit: ""
+tollgate_gateway_artifact_path: "{{ ansible_facts['env']['HOME'] | default('/home/fleet') }}/.hermes/artifacts/tollgate-76aa/tollgate-wrt-0.6.0_rc4-r0.apk"
+tollgate_gateway_artifact_sha256: ""
+tollgate_gateway_install_artifact: true
+
+tollgate_gateway_stealth_mode: false
+
+# Follow-on schema fields (transport composition + suggestion-only stealth
+# naming + ContextVM read tier). Keep manage=false until the pinned artifact
+# includes these fields; setting guest_ssid is explicit operator selection and
+# is never generated/applied automatically.
+tollgate_gateway_followons_manage: false
+tollgate_gateway_transport_mode: "failover"
+tollgate_gateway_fips_underlay: "routed"
+tollgate_gateway_fips_scope: "control_peer_only"
+tollgate_gateway_mesh_underlay: "none"
+tollgate_gateway_stealth_ssid_mode: "branded"
+tollgate_gateway_guest_ssid: ""
+tollgate_gateway_cvm_read_policy: "public"
+
+# Opt-in mining / ehash settlement (Phase 6). Keep manage=false until the
+# pinned artifact includes the schema-backed `mining` block. When manage=true,
+# the generic mining config is rendered from these values; the pool password is
+# fetched from the trust-root OpenBao secret named below (empty = none) at
+# apply time and never appears in the desired file or repo.
+tollgate_gateway_mining_manage: false
+tollgate_gateway_mining_enabled: false
+tollgate_gateway_mining_backend: "stratum_v1"
+tollgate_gateway_mining_listen_port: 3333
+tollgate_gateway_mining_upstream_pool: ""
+tollgate_gateway_mining_pool_worker: ""
+tollgate_gateway_mining_pool_password_secret: ""
+tollgate_gateway_mining_pool_password_field: "pool_password"
+tollgate_gateway_mining_stratum_v1:
+  credit_bytes_per_difficulty: 0
+  credit_millis_per_difficulty: 0
+  min_share_difficulty: 1.0
+  max_session_credit_bytes: 0
+  max_session_credit_millis: 0
+  allow_preauth_stratum: false
+  validate_shares: true
+tollgate_gateway_mining_stratum_v2:
+  ehash_mint_url: ""
+  mint_keyset_id: ""
+  unit: "ehash"
+  pool_noise_pubkey: ""
+  cdk_socket: "/var/run/cdk-walletd.sock"
+  sidecar_socket: "/var/run/tollgate-sv2-sidecar.sock"
+
+# Hermes secret names (values are never committed):
+tollgate_gateway_omr_secret: "omr-server"
+tollgate_gateway_omr_key_field: "shadowsocks_key"
+tollgate_gateway_omr_method_field: "shadowsocks_encryption"
+tollgate_gateway_omr_port_field: "shadowsocks_port"
+tollgate_gateway_wifi_secret: "tollgate-76aa-uplinks"
+tollgate_gateway_wifi_ssid_field: "fritz_ssid"
+tollgate_gateway_wifi_psk_field: "fritz_psk"
+
+# Generic MPTCP bond settings (values are site choices supplied by group_vars):
+tollgate_gateway_mptcp_server_host: "167.235.218.44"
+tollgate_gateway_mptcp_uplinks:
+  - phy0-sta0
+  - eth0
+tollgate_gateway_mptcp_policy: "guest_only"
+tollgate_gateway_mptcp_transport: "proxy-terminated"
+tollgate_gateway_mptcp_key_format: "base64-key"
+tollgate_gateway_mptcp_subflows: 8
+tollgate_gateway_mptcp_steering_cidr: "192.0.2.1.0/24"
+tollgate_gateway_mptcp_trusted_steering_cidrs:
+  - "192.0.2.97.0/24"
+tollgate_gateway_mptcp_socks_port: 1081
+tollgate_gateway_mptcp_tproxy_port: 1082
+tollgate_gateway_mptcp_fwmark: "0x1"
+tollgate_gateway_mptcp_fwmark_table: 100
+tollgate_gateway_mptcp_reconcile_interval_s: 30
+tollgate_gateway_bonded_sta_names:
+  - uplink_fritz
+
+# Guest APs stealth mode may hide; private management APs must stay visible.
+tollgate_gateway_stealth_guest_sections:
+  - wireless.default_radio0
+  - wireless.default_radio1
+tollgate_gateway_stealth_private_sections:
+  - wireless.private_radio0
+
+# UCI convergence data (OpenWrt wireless/network/nodogsplash). Secret refs use
+# {secret: wifi, field: ssid|psk}; the script resolves them at apply time.
+tollgate_gateway_uci: {}

@@ -1,0 +1,25 @@
+---
+# 65-router-bench-gateway — provision the ELECTED router-bench-gateway.
+# The gateway is a fleet host reachable from the ngit-ci coordinator (node-b) that
+# can reach the test targets (QEMU lab on 192.0.2.2.x, physical bench on the
+# router LAN). It is a capability-scoped elected singleton (state/fleet/roles.json).
+router_bench_framework_repo: https://github.com/OpenTollGate/physical-router-test-automation.git
+router_bench_framework_ref: a09e41c5393773f06761e6d0a9a73995315cd76a
+router_bench_src: "{{ home_dir }}/src/physical-router-test-automation"
+# Lab venues (2026-10-06). `bare` = node-f QEMU-on-host; `lxd` = node-e suite inside
+# the `router-lab` LXD VM (restores the immutable base snapshot per run, so it is
+# flock-serialized). `auto` tries router_bench_lab_order and uses the first venue
+# whose on-host health gate is green. Corrected: the old single lab host
+# 192.0.2.2.18 is dead (DHCP churn; node-f is .20, node-e is .21).
+router_bench_labs:
+  - {name: bare, host: "fleet@192.0.2.2.20", fallback: "operator@example.com"}
+  - {name: lxd,  host: "fleet@192.0.2.2.21", fallback: "operator@example.com"}
+# `auto` round-robins across the gate-green venues (persisted counter) so BOTH
+# the bare node-f lab and the LXD node-e lab are used and neither is overloaded.
+# Force one with ROUTER_BENCH_LAB=bare|lxd. `order` sets the rotation order.
+router_bench_lab_default: auto
+router_bench_lab_order: "bare lxd"
+router_bench_lxd_framework_ref: "a09e41c5393773f06761e6d0a9a73995315cd76a"
+router_bench_physical_ip: "192.0.2.1.1"
+router_bench_capabilities: ["cap:lab-node-f"]
+router_bench_gatekeeper_script: "{{ hermes_home }}/scripts/router_bench_test.sh"

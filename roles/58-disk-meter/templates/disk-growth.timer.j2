@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the disk growth sampler every {{ disk_growth_interval }}
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec={{ disk_growth_interval }}
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

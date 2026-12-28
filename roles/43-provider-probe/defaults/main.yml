@@ -1,0 +1,12 @@
+---
+# 43-provider-probe defaults (D-136 addendum).
+# Per-endpoint inference health probe feeding the flat router's price/health
+# gate (flat_router._is_provider_healthy reads provider_probe.json).
+provider_probe_schedule: "*/2 * * * *"   # every 2 min (cheap GET)
+provider_probe_deep_every: 5             # run --deep (tiny completion) every Nth tick
+
+# PLAN-router-monitor-integrity-2026-09-27 §2.5: a monitor delivers to a READER.
+# The fleet's operator Signal group comes from inventory [all:vars]; the fallback
+# keeps a sandbox converge working (a monitor on 'origin' with no origin is the
+# F2 defect this fixes, never the default we want on a real node).
+monitor_operator_deliver: "{{ monitor_operator_deliver_fleet | default('origin') }}"

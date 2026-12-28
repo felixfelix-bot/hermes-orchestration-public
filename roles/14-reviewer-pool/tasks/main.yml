@@ -1,0 +1,246 @@
+---
+# 14-reviewer-pool — pinned, cross-family reviewer profiles + drift check (D-114/D-115/D-128).
+# N4 (2026-09-16): reviewers pin a FAMILY TIER (tier/review-<family>) instead of a
+# concrete model, so one lane exhausting can't starve a family (the "Qwen+GLM
+# never ran" incident). The proxy resolves the tier to the cheapest healthy model
+# meeting the family benchmark floor (min solid/good, see model_tiers.yaml); the
+# review_benchmark_floor gate enforces that floor per review.
+- name: Ensure reviewer profile dirs
+  file: { path: "{{ hermes_home }}/profiles/{{ item.name }}", state: directory, mode: "0700" }
+  loop:
+    - { name: worker-reviewer-glm,  model: "tier/review-glm" }
+    - { name: worker-reviewer-kimi, model: "tier/review-kimi" }
+    # (the alibaba reviewer row was retired 2026-10-16 — see the plan doc)
+    # cheap deepseek lane named in state/fleet/review_family_priority.json
+    # (registry cost_rank 2, detector FALLBACK_GATE2) — t_c76339fe
+    - { name: worker-reviewer-ds, model: "deepseek-flash" }
+    # cheap moonshot lane named in state/fleet/review_family_priority.json
+    - { name: worker-reviewer-kimi-code, model: "kimi-k2.7-code" }
+    # Tencent family (2026-09-27, hy4-reviewer): the only non-zhipu/deepseek/
+    # moonshot/alibaba pro lane cheaper than qwen3.5:397b. NOTE the benchmark
+    # caveat: Hy4 is a REASONING model — max_tokens must be generous (>=12000)
+    # or content comes back empty with finish_reason=length.
+    - { name: worker-reviewer-hy4, model: "tier/review-tencent" }
+    - { name: worker-reviewer-openai, model: "tier/review-spatial" }
+
+# Retired reviewer profiles (2026-10-16): remove any already-provisioned copy so
+# a deleted tier cannot linger as a dispatchable profile on a node that was
+# provisioned before the retirement (review R2: source-text absence != node
+# state). Currently: the alibaba/qwen reviewer.
+- name: Remove retired reviewer profile dirs
+  file:
+    path: "{{ hermes_home }}/profiles/{{ item }}"
+    state: absent
+  loop:
+    - worker-reviewer-qwen
+
+- name: Pin reviewer family tiers (canonical; converges on change)
+  template:
+    src: reviewer.config.yaml.j2
+    dest: "{{ hermes_home }}/profiles/{{ item.name }}/config.yaml"
+    force: yes
+    mode: "0644"
+  vars:
+    reviewer_model: "{{ item.model }}"
+    reviewer_base_url: "http://localhost:9099"
+    reviewer_skills_dir: "{{ hermes_home }}/profiles/manager/skills"
+  loop:
+    - { name: worker-reviewer-glm,  model: "tier/review-glm" }
+    - { name: worker-reviewer-kimi, model: "tier/review-kimi" }
+    - { name: worker-reviewer-ds, model: "deepseek-flash" }
+    - { name: worker-reviewer-kimi-code, model: "kimi-k2.7-code" }
+    - { name: worker-reviewer-hy4, model: "tier/review-tencent" }
+    - { name: worker-reviewer-openai, model: "tier/review-spatial" }
+
+# ── Visual consultant (t_417d8d76, operator directive 2026-10-06) ─────────────
+# "openai astra 6 is now available in our hermes fleet. Please make a dedicated
+# visual consultant that uses this language model for its spatial reasoning
+# skills and helps us in challenging situations." (fleet)
+#
+# This profile is a pinned-profile ONE-SHOT consultant, NOT a reviewer. Do NOT
+# add it to the reviewer POOL list below (its "reviewers" array) or to
+# state/fleet/review_family_priority.json: worker-reviewer-openai already covers
+# pinned spatial REVIEWS, and a second OpenAI pool member would break the
+# cross-family coverage guard.
+#
+# It pins the CONCRETE id `gpt-6-astra`, never a tier/* alias: a stale live tier
+# file currently resolves tier/vision-plot to glm-4.6v, which would silently
+# downgrade the consultant the operator asked for. `tier/visual-consultant`
+# exists in the tier registry for LATER tier-based dispatch only.
+- name: Ensure consultant profile dirs
+  file: { path: "{{ hermes_home }}/profiles/{{ item.name }}", state: directory, mode: "0700" }
+  loop:
+    - { name: astra-consultant, model: "tier/visual-consultant" }
+
+- name: Pin consultant profiles (config-as-code; concrete id, never a tier)
+  template:
+    src: consultant.config.yaml.j2
+    dest: "{{ hermes_home }}/profiles/{{ item.name }}/config.yaml"
+    force: yes
+    mode: "0644"
+  vars:
+    consultant_model: "{{ item.model }}"
+    consultant_base_url: "http://localhost:9099"
+    consultant_context_length: 1048576
+    consultant_skills_dir: "{{ hermes_home }}/profiles/manager/skills"
+  loop:
+    - { name: astra-consultant, model: "tier/visual-consultant" }
+
+# These profiles used to carry a physical, dated copy of sdlc-review that drifted
+# from the canonical skill; external_dirs now supersedes it, so remove the stale
+# copy to avoid shadowing the manager skills.
+- name: Remove stale per-profile review-skill copies
+  file:
+    path: "{{ hermes_home }}/profiles/{{ item.name }}/skills/devops/sdlc-review"
+    state: absent
+  loop:
+    - { name: worker-reviewer-glm }
+    - { name: worker-reviewer-kimi }
+
+# D-142: this manifest is what the family-check gate reads, and the repo copy is
+# the source of truth. `force: no` meant the repo's own source was NEVER applied,
+# so the live file stayed frozen at its 2026-09-13 content — 4 reviewers, no
+# worker-reviewer-kimi-code, no worker-reviewer-hy4 — while the repo grew both.
+# That is drift by construction: a role that refuses to apply its own source can
+# never correct it. Applied like every other managed file; edit the role, not the
+# live tree.
+- name: Write reviewer pool manifest (repo is authoritative)
+  copy:
+    dest: "{{ bot_dir }}/reviewer_pool.json"
+    force: yes
+    mode: "0644"
+    content: |
+      {
+        "reviewers": ["worker-reviewer-glm", "worker-reviewer-kimi", "worker-reviewer-ds", "worker-reviewer-kimi-code", "worker-reviewer-hy4", "worker-reviewer-openai"],
+        "consultants": {"astra-consultant": "tier/visual-consultant"},
+        "authors": ["worker-base", "worker-admin", "worker-node-b"],
+        "require_cross_family": true,
+        "tiers": {"worker-reviewer-glm": "tier/review-glm",
+                  "worker-reviewer-kimi": "tier/review-kimi",
+                  "worker-reviewer-ds": "deepseek-flash",
+                  "worker-reviewer-hy4": "tier/review-tencent",
+                  "worker-reviewer-kimi-code": "kimi-k2.7-code",
+                  "worker-reviewer-openai": "tier/review-spatial"},
+        "note": "D-115 + N4: reviewers pin a family TIER (benchmark-floored), not a concrete model. Verdicts must cite reviewer_model. INFORMATIONAL (no consumer yet, kept so the role-14 inventory matches reality): `consultants` maps pinned-profile ONE-SHOTS (profile -> concrete id) — they are NOT pool reviewers and must never be added to `reviewers`; `tiers` stays reviewer-family only."
+      }
+
+- name: Register reviewer-family drift-check cron (daily 06:00, idempotent)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name reviewer-family-check
+    --script reviewer_family_check.py --schedule '0 6 * * *' --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: rf
+  changed_when: "'created' in rf.stdout or 'removed' in rf.stdout"
+  failed_when: false
+
+# Reviewer choice for the internal kanban review path (operator policy
+# 2026-09-22): the card creators call reviewer_assign.choose_markers, so the
+# module must exist wherever the detector/loop run from.
+- name: Install reviewer_assign.py (fleet + manager scripts dirs)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/reviewer_assign.py"
+    dest: "{{ item }}/reviewer_assign.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+# G6 (2026-09-16): every review family must span >=2 provider families — the
+# "Qwen+GLM never ran" guard.
+- name: Install reviewer_coverage_check.py (fleet + manager scripts dirs)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/reviewer_coverage_check.py"
+    dest: "{{ item }}/reviewer_coverage_check.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Register reviewer-coverage cron (daily 06:33, jittered)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name reviewer-coverage
+    --script reviewer_coverage_check.py --schedule '33 6 * * *' --deliver local
+    --jitter 5 --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: rcov
+  changed_when: "'created' in rcov.stdout or 'removed' in rcov.stdout"
+  failed_when: false
+
+# ── Generic review->fix->re-review loop (config-as-code, R3.4) ────────────────
+# The loop is driven by state/fleet/review_targets.json; adding a repo is a
+# config change. All three crons are no-agent (0 tokens).
+# D-163 (2026-09-23, card t_a8401ded): the cron runner resolves a relative
+# `script:` under THE PROFILE's scripts dir (cron_hermes_home/scripts) and
+# REFUSES an absolute path outside it (scheduler "path traversal guard"), so a
+# wrapper that exists only in ~/.hermes/scripts can never be run by cron. These
+# three jobs did exactly that and failed every 15 min for days — silently,
+# because deliver=local. Install into BOTH dirs: the profile dir is what cron
+# executes, the fleet dir is what non-cron callers and state-sync expect.
+- name: Install review-loop scripts + cron wrappers (cron dir + fleet dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item.1 }}"
+    dest: "{{ item.0 }}/{{ item.1 }}"
+    mode: "0755"
+  loop: "{{ review_loop_script_dirs | product(review_loop_scripts) | list }}"
+  vars:
+    review_loop_script_dirs:
+      - "{{ hermes_home }}/scripts"
+      - "{{ hermes_home }}/profiles/manager/scripts"
+    review_loop_scripts:
+      - review_loop.py
+      - review_findings_apply.py
+      - review_fix_emit.py
+      - review-loop-detect.sh
+      - review-loop-enqueue.sh
+      - review-findings-apply.sh
+
+# 2026-10-10: the review detector lived only as a cron reference, so no role kept
+# its live copy in sync with state/manager/scripts/. Install it explicitly (it
+# reads REVIEW_TASK to route spatial reviews to the OpenAI reviewer).
+- name: Install the review detector (cron dir + fleet dir)
+  copy:
+    src: "{{ repo_dir }}/state/manager/scripts/plebeian-review-detector.py"
+    dest: "{{ item }}/plebeian-review-detector.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Install review-targets registry (canonical)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/review_targets.json"
+    dest: "{{ bot_dir }}/review_targets.json"
+    mode: "0644"
+
+- name: Ensure review-findings drop dir
+  file: { path: "{{ hermes_home }}/state/review_findings", state: directory, mode: "0755" }
+
+- name: Register review-loop crons (detect 15m, enqueue hourly, findings 15m)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name {{ item.name }}
+    --script {{ item.script }} --schedule "{{ item.schedule }}" --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  loop:
+    - { name: "review-loop-detect",     script: "review-loop-detect.sh",     schedule: "*/15 * * * *" }
+    - { name: "review-loop-enqueue",    script: "review-loop-enqueue.sh",    schedule: "7 * * * *" }
+    - { name: "review-findings-apply",  script: "review-findings-apply.sh",  schedule: "*/15 * * * *" }
+  register: review_crons
+  changed_when: "'created' in review_crons.stdout or 'removed' in review_crons.stdout"
+  failed_when: false
+
+- name: Reviewer-pool status
+  # Robustness fix (2026-09-27, pr/hy4-reviewer): in --check mode the `script:`
+  # cron-registration task above is reported as SKIPPED, so its loop items carry
+  # no 'stdout' key and `map(attribute='stdout')` raised "object of type 'dict'
+  # has no attribute 'stdout'" — aborting the play and therefore
+  # `scripts/deploy.sh`'s mandatory pre-flight --check for EVERY governance
+  # deploy (reproduced on ad80be21, i.e. pre-existing, not caused by this
+  # change). `default='skipped'` keeps the summary honest instead of failing the
+  # play.
+  debug:
+    msg: >-
+      reviewer profiles ensured + drift-check cron registered; review-loop crons
+      {{ review_crons.results | map(attribute='stdout', default='skipped') | list
+         if review_crons is defined and review_crons.results is defined else 'n/a' }}

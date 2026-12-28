@@ -1,0 +1,6 @@
+---
+vps_node_exporter_listen: "127.0.0.1:9100"
+vps_node_exporter_user: hermes-deploy
+# Public key only: this is the node-c id_fleet public key, used by the
+# SSH tunnel service on node-c to reach the loopback exporter.
+vps_node_exporter_authorized_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILCwoO3qc809Sfwh+rbj5aXAVKZjF1dSRXFPTtdAO3BU node-c@fleet"

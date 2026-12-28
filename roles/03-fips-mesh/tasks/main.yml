@@ -1,0 +1,373 @@
+---
+# 03-fips-mesh — install and converge the private FIPS mesh.
+#
+# Self-guarded on `fips_enabled`; all nodes in [hermes] run it. Config is rendered
+# from the fleet roster (nodes.json + fips.json) — never hand-edited on the host.
+
+- name: Ensure Debian/Ubuntu host
+  ansible.builtin.assert:
+    that:
+      - ansible_distribution in ["Ubuntu", "Debian"]
+    fail_msg: "03-fips-mesh supports Ubuntu/Debian only."
+
+- name: Load the fleet FIPS roster
+  ansible.builtin.set_fact:
+    fips_policy: "{{ lookup('file', fips_roster_file) | from_json }}"
+    fips_nodes: "{{ (lookup('file', fips_nodes_file) | from_json).nodes }}"
+    fips_self: "{{ fleet_node | default(ansible_hostname) }}"
+  when: fips_enabled | bool
+
+- name: Raise UDP socket buffers for FIPS
+  ansible.posix.sysctl:
+    name: "{{ item.name }}"
+    value: "{{ item.value }}"
+    sysctl_set: true
+    state: present
+    reload: true
+  loop:
+    - { name: "net.core.rmem_max", value: "{{ fips_udp_rmem }}" }
+    - { name: "net.core.wmem_max", value: "{{ fips_udp_wmem }}" }
+    - { name: "net.core.rmem_default", value: "{{ fips_udp_rmem }}" }
+    - { name: "net.core.wmem_default", value: "{{ fips_udp_wmem }}" }
+  become: true
+  when: fips_enabled | bool
+
+- name: Download the pinned FIPS release package
+  ansible.builtin.get_url:
+    url: "{{ fips_deb_url }}"
+    dest: "{{ fips_deb_path }}"
+    checksum: "sha256:{{ fips_deb_sha256 }}"
+    mode: "0644"
+  become: true
+  when: fips_enabled | bool
+
+- name: Install / upgrade the FIPS package
+  # dpkg, not the apt module: some nodes have a broken apt cache/DNS and apt
+  # refuses to proceed. The deb's deps are already present (FIPS is installed).
+  # --force-confold: without a TTY, dpkg's conffile prompt for /etc/fips/hosts
+  # (which this role renders, so it is always "modified") dies on EOF and leaves
+  # the package half-configured ("iU"/"iF") with the fips service DOWN — the
+  # exact failure mode the upstream 0.5.3 release notes warn about. Keeping our
+  # file is correct: the tasks below re-render hosts.j2 over it anyway.
+  ansible.builtin.command: >-
+    dpkg -i --force-confold --force-confdef {{ fips_deb_path }}
+  register: fips_dpkg
+  changed_when: "'Unpacking fips' in (fips_dpkg.stdout ~ fips_dpkg.stderr)"
+  become: true
+  when: fips_enabled | bool
+
+- name: Ensure /etc/fips exists
+  ansible.builtin.file:
+    path: "{{ fips_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  when: fips_enabled | bool
+
+- name: Back up the pre-role FIPS config (once)
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ item }}.bak-prerole"
+    remote_src: true
+    force: false
+    mode: "0600"
+  loop:
+    - "{{ fips_dir }}/fips.yaml"
+    - "{{ fips_dir }}/hosts"
+  failed_when: false
+  become: true
+  when: fips_enabled | bool
+
+- name: Render the private mesh config (no public Nostr discovery)
+  ansible.builtin.template:
+    src: fips.yaml.j2
+    dest: "{{ fips_dir }}/fips.yaml"
+    owner: root
+    group: root
+    mode: "0600"
+  notify: Restart fips
+  become: true
+  when: fips_enabled | bool
+
+- name: Render the private hosts map (no public test mesh)
+  ansible.builtin.template:
+    src: hosts.j2
+    dest: "{{ fips_dir }}/hosts"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart fips
+  become: true
+  when: fips_enabled | bool
+
+- name: Enforce the strict peer ACL (allowlist)
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ fips_dir }}/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { src: peers.allow.j2, dest: peers.allow }
+    - { src: peers.deny.j2, dest: peers.deny }
+  become: true
+  when: fips_enabled | bool
+
+- name: Ensure the firewall drop-in dir exists
+  ansible.builtin.file:
+    path: "{{ fips_dir }}/fips.d"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  when: fips_enabled | bool
+
+- name: Allow fleet management services inbound on fips0
+  ansible.builtin.template:
+    src: "{{ item }}.nft.j2"
+    dest: "{{ fips_dir }}/fips.d/{{ item }}.nft"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - ssh
+    - hermes
+  notify: Reload fips firewall
+  become: true
+  when:
+    - fips_enabled | bool
+    - fips_allow_mesh_ingress | bool
+
+# Non-fleet peers (the operator laptop T14) are EGRESS-ONLY: the fleet must never
+# reach them. T14 is the trusted operator machine; AI/fleet traffic goes T14->fleet,
+# never fleet->T14. With ingress disabled, the package fips.nft baseline
+# default-denies fips0 inbound, so no peer can SSH or hit management ports on it.
+- name: Remove fips0 inbound service allows when mesh ingress is disabled
+  ansible.builtin.file:
+    path: "{{ fips_dir }}/fips.d/{{ item }}.nft"
+    state: absent
+  loop:
+    - ssh
+    - hermes
+  notify: Reload fips firewall
+  become: true
+  when:
+    - fips_enabled | bool
+    - not (fips_allow_mesh_ingress | bool)
+
+# Egress-only peers also carry the keys-only + loopback SSH posture, so the whole
+# peer state is IaC (playbook-fips-peers.yml) rather than an ad-hoc script.
+- name: Enforce keys-only SSH on egress-only peers
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/00-hermes-keys-only.conf
+    mode: "0644"
+    content: |
+      # Managed by hermes-orchestration roles/03-fips-mesh (egress-only peer).
+      # MUST sort first in sshd_config.d: sshd uses the FIRST value it sees.
+      PasswordAuthentication no
+      PermitRootLogin no
+      PubkeyAuthentication yes
+      KbdInteractiveAuthentication no
+      ChallengeResponseAuthentication no
+      AuthenticationMethods publickey
+  become: true
+  register: fips_peer_sshd_keysonly
+  when:
+    - fips_enabled | bool
+    - not (fips_allow_mesh_ingress | bool)
+
+- name: Bind sshd to loopback on egress-only peers (no remote SSH in)
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/00-hermes-loopback.conf
+    mode: "0644"
+    content: |
+      # Managed by hermes-orchestration roles/03-fips-mesh (egress-only peer).
+      # Loopback only: the fleet/LAN must not open an SSH session into this peer.
+      ListenAddress 127.0.0.1
+      ListenAddress ::1
+  become: true
+  register: fips_peer_sshd_loopback
+  when:
+    - fips_enabled | bool
+    - not (fips_allow_mesh_ingress | bool)
+
+- name: Remove conflicting sshd drop-ins on egress-only peers
+  ansible.builtin.file:
+    path: "/etc/ssh/sshd_config.d/{{ item }}"
+    state: absent
+  loop:
+    - 50-cloud-init.conf
+    - 00-shc-root-login.conf
+    - 99-hermes-hardening.conf
+    - 00-hermes-t14-loopback.conf
+  become: true
+  register: fips_peer_sshd_rmconf
+  when:
+    - fips_enabled | bool
+    - not (fips_allow_mesh_ingress | bool)
+
+- name: Validate the peer sshd config before reloading
+  ansible.builtin.command: /usr/sbin/sshd -t
+  become: true
+  changed_when: false
+  when:
+    - fips_enabled | bool
+    - not (fips_allow_mesh_ingress | bool)
+
+- name: Reload sshd on egress-only peers
+  ansible.builtin.service: { name: ssh, state: reloaded }
+  become: true
+  when:
+    - fips_enabled | bool
+    - not (fips_allow_mesh_ingress | bool)
+    - >-
+      (fips_peer_sshd_keysonly.changed | default(false))
+      or (fips_peer_sshd_loopback.changed | default(false))
+      or (fips_peer_sshd_rmconf.changed | default(false))
+
+- name: Ensure nftables is present (fips-firewall uses nft)
+  # update_cache off: some nodes have a broken apt cache/DNS. A minimized Ubuntu
+  # install lacks nftables, which makes fips-firewall.service fail (203/EXEC).
+  ansible.builtin.apt:
+    name: nftables
+    state: present
+    update_cache: false
+  become: true
+  failed_when: false
+  when: fips_enabled | bool
+
+- name: Ensure systemd-resolved is present
+  # update_cache off: some nodes carry a broken/expired third-party apt repo
+  # (e.g. the retired Caddy repo returns 402), which makes an apt refresh fail.
+  ansible.builtin.apt:
+    name: systemd-resolved
+    state: present
+    update_cache: false
+  become: true
+  when: fips_enabled | bool
+
+- name: Ensure the resolved drop-in dir exists
+  ansible.builtin.file:
+    path: /etc/systemd/resolved.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  when: fips_enabled | bool
+
+- name: Neutralize the daemon's own DNS setup (Ansible owns the resolved drop-in)
+  # fips-dns-setup (systemd 255 -> global-drop-in / resolvectl backends) rewrites
+  # or removes /etc/systemd/resolved.conf.d/fips.conf, clobbering the Ansible
+  # drop-in so `.fips` resolution dies after a converge (node-f, 2026-10-12).
+  # IMPORTANT (node-f, 2026-10-20): do NOT use `state: stopped` here. The unit's
+  # ExecStop runs fips-dns-teardown, which DELETES the drop-in mid-play — and
+  # since inventory addresses nodes as <node>.fips, the very next task cannot
+  # resolve its SSH target and the play dies unreachable with `.fips` DNS down
+  # (observed twice on node-f during the 0.5.3 rollout). SIGKILL skips ExecStop.
+  ansible.builtin.shell: |
+    systemctl kill --signal=SIGKILL fips-dns 2>/dev/null || true
+    systemctl disable fips-dns 2>/dev/null || true
+  become: true
+  changed_when: false
+  when: fips_enabled | bool
+
+- name: Wire systemd-resolved to the fips-dns responder
+  ansible.builtin.template:
+    src: resolved-fips.conf.j2
+    dest: /etc/systemd/resolved.conf.d/fips.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart systemd-resolved
+  become: true
+  when: fips_enabled | bool
+
+- name: Enable and start the FIPS daemon and firewall
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: "{{ 'restarted' if (fips_dpkg.changed | default(false)) else 'started' }}"
+    daemon_reload: true
+  loop:
+    - fips
+    - fips-firewall
+  become: true
+  when: fips_enabled | bool
+
+- name: Add the invoking user to the fips group (fipsctl without sudo)
+  ansible.builtin.user:
+    name: "{{ hermes_operator_user }}"
+    groups: fips
+    append: true
+  become: true
+  when:
+    - fips_enabled | bool
+    - fips_add_user_to_group | bool
+
+- name: Ensure the user .ssh dir exists (for .fips aliases)
+  ansible.builtin.file:
+    path: "{{ home_dir }}/.ssh"
+    state: directory
+    mode: "0700"
+  become: false
+  when:
+    - fips_enabled | bool
+    - fips_ssh_aliases_enabled | bool
+
+- name: Remove any stale managed .fips SSH aliases block
+  ansible.builtin.blockinfile:
+    path: "{{ home_dir }}/.ssh/config"
+    create: true
+    mode: "0600"
+    marker: "# {mark} ANSIBLE MANAGED fips ssh aliases"
+    state: absent
+  become: false
+  when:
+    - fips_enabled | bool
+    - fips_ssh_aliases_enabled | bool
+
+- name: Install fleet .fips SSH aliases (Host <id> -> <id>.fips)
+  ansible.builtin.blockinfile:
+    path: "{{ home_dir }}/.ssh/config"
+    create: true
+    mode: "0600"
+    insertbefore: BOF
+    marker: "# {mark} ANSIBLE MANAGED fips ssh aliases"
+    block: "{{ lookup('template', 'ssh-fips-aliases.j2') }}"
+  become: false
+  when:
+    - fips_enabled | bool
+    - fips_ssh_aliases_enabled | bool
+
+- name: Validate peer convergence (when a static peer is configured)
+  when:
+    - fips_enabled | bool
+    - fips_validate | bool
+    - (fips_policy.external_peers | default([]) | length) > 0
+  block:
+    - name: Wait for at least one authenticated peer
+      ansible.builtin.command:
+        cmd: /usr/bin/fipsctl show peers
+      register: fips_peers_out
+      changed_when: false
+      # In --check mode the command never runs, so the until-condition can never
+      # match and the rescue would fail the whole preflight. Skip validation in
+      # check mode; it still runs for real on apply.
+      when: not ansible_check_mode
+      until: "'authenticated_at_ms' in fips_peers_out.stdout"
+      retries: "{{ fips_wait_peers_retries }}"
+      delay: "{{ fips_wait_peers_delay }}"
+  rescue:
+    - name: Collect fips diagnostics
+      ansible.builtin.command:
+        cmd: "journalctl -u fips -n 40 --no-pager"
+      register: fips_logs
+      changed_when: false
+      failed_when: false
+    - name: Fail on convergence timeout
+      ansible.builtin.fail:
+        msg: "FIPS did not converge to a peer. Logs:\n{{ fips_logs.stdout_lines | default([]) }}"

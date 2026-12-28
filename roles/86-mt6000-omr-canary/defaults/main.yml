@@ -1,0 +1,14 @@
+---
+# 86-mt6000-omr-canary — periodic read-only SS2022 auth check for the MT6000.
+#
+# Opt-in per host. The canary runs as the fleet user so it can use that user's
+# SSH key. Only a host that can reach the MT6000 private LAN may enable it
+# (node-f does; T14 on the phone hotspot does not).
+mt6000_omr_canary_enabled: false
+mt6000_omr_canary_host: "root@192.0.2.50.1"
+mt6000_omr_canary_key: "{{ hermes_home | dirname }}/.ssh/id_ed25519"
+mt6000_omr_canary_user: "{{ ansible_user | default('fleet') }}"
+mt6000_omr_canary_script_path: /usr/local/sbin/mt6000_omr_auth_canary.py
+mt6000_omr_canary_status_file: "{{ hermes_home }}/bot/mt6000_omr_auth_canary.json"
+mt6000_omr_canary_interval_s: 300
+mt6000_omr_canary_timeout_s: 90

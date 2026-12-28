@@ -1,0 +1,123 @@
+---
+# 92-adb-tunnel — durable driver -> emulator-host adb access. Idempotent.
+# Gated by adb_tunnel_enabled; a host that does not opt in is a strict no-op.
+# See defaults/main.yml for WHY two units are required.
+
+- name: Assert socat + ssh exist (both units exec them directly)
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ adb_tunnel_ssh_bin }}"
+    - "{{ adb_tunnel_socat_bin }}"
+  register: adb_tunnel_bins
+  when: adb_tunnel_enabled | bool
+
+- name: Fail loudly if a required binary is missing
+  ansible.builtin.fail:
+    msg: >-
+      {{ item.item }} not found on {{ inventory_hostname }}. Install it first
+      (socat is in most distros); the units exec it by absolute path.
+  loop: "{{ adb_tunnel_bins.results | default([]) }}"
+  when:
+    - adb_tunnel_enabled | bool
+    - not (item.stat.exists | default(false))
+
+- name: Ensure the user systemd unit directory exists
+  ansible.builtin.file:
+    path: "{{ hermes_operator_home }}/.config/systemd/user"
+    state: directory
+    mode: "0755"
+  when: adb_tunnel_enabled | bool
+
+# --- unit 1: the ssh forward (binds [::1] on an AddressFamily inet6 host) ----
+- name: Install adb-tunnel.service (ssh forward to the emulator host's adb server)
+  ansible.builtin.copy:
+    dest: "{{ hermes_operator_home }}/.config/systemd/user/adb-tunnel.service"
+    mode: "0644"
+    content: |
+      # Managed by role 92-adb-tunnel. Do not hand-edit.
+      [Unit]
+      Description=adb tunnel {{ adb_tunnel_v6_port }} -> {{ adb_tunnel_remote_host }}:{{ adb_tunnel_remote_port }} (emulator rail)
+      After=network-online.target
+
+      [Service]
+      Type=simple
+      ExecStart={{ adb_tunnel_ssh_bin }} -N -o ExitOnForwardFailure=yes \
+        -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+        -L {{ adb_tunnel_v6_port }}:127.0.0.1:{{ adb_tunnel_remote_port }} {{ adb_tunnel_remote_host }}
+      Restart=always
+      RestartSec=5
+
+      [Install]
+      WantedBy=default.target
+  register: adb_tunnel_unit
+  when: adb_tunnel_enabled | bool
+
+# --- unit 2: the IPv4 -> IPv6 bridge adb37 needs -----------------------------
+- name: Install adb-tunnel-v4.service (socat IPv4 bridge onto the ssh forward)
+  ansible.builtin.copy:
+    dest: "{{ hermes_operator_home }}/.config/systemd/user/adb-tunnel-v4.service"
+    mode: "0644"
+    content: |
+      # Managed by role 92-adb-tunnel. Do not hand-edit.
+      [Unit]
+      Description=socat IPv4 127.0.0.1:{{ adb_tunnel_v4_port }} -> IPv6 [::1]:{{ adb_tunnel_v6_port }} (adb37 reachability)
+      After=adb-tunnel.service
+      Requires=adb-tunnel.service
+
+      [Service]
+      Type=simple
+      ExecStart={{ adb_tunnel_socat_bin }} TCP4-LISTEN:{{ adb_tunnel_v4_port }},bind=127.0.0.1,reuseaddr,fork TCP6:[::1]:{{ adb_tunnel_v6_port }}
+      Restart=always
+      RestartSec=3
+
+      [Install]
+      WantedBy=default.target
+  register: adb_tunnel_v4_unit
+  when: adb_tunnel_enabled | bool
+
+# --- enable + (re)start so an edited unit takes effect -----------------------
+- name: Enable and start both units
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+    scope: user
+    daemon_reload: true
+  loop:
+    - adb-tunnel.service
+    - adb-tunnel-v4.service
+  when: adb_tunnel_enabled | bool
+
+- name: Restart both units when a unit file changed
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: restarted
+    scope: user
+  loop:
+    - adb-tunnel.service
+    - adb-tunnel-v4.service
+  when:
+    - adb_tunnel_enabled | bool
+    - (adb_tunnel_unit.changed | default(false)) or (adb_tunnel_v4_unit.changed | default(false))
+
+# --- post-condition read back FROM THE NODE (gate 6: never trust PLAY RECAP) --
+- name: Read the v4 listener state back from the node
+  ansible.builtin.shell: |
+    set -o pipefail
+    ss -ltn | grep -c "{{ adb_tunnel_v4_port }}" || true
+  args:
+    executable: /bin/bash
+  register: adb_tunnel_v4_listener
+  changed_when: false
+  failed_when: false
+  when: adb_tunnel_enabled | bool
+
+- name: Report the verified post-state
+  ansible.builtin.debug:
+    msg:
+      - "host={{ inventory_hostname }}"
+      - "adb-tunnel.service active={{ 'adb-tunnel.service' }}"
+      - "v4 listener count on :{{ adb_tunnel_v4_port }} = {{ adb_tunnel_v4_listener.stdout | default('0') | trim }}"
+      - "driver should use ADB_SERVER_SOCKET=tcp:127.0.0.1:{{ adb_tunnel_v4_port }}"
+  when: adb_tunnel_enabled | bool

@@ -1,0 +1,13 @@
+---
+# 47-nosigner — managed NIP-46 signer (ADR-020 Phase 6).
+#
+# Runs nosigner under a systemd --user unit that reads the identity key from a
+# 0600 file (--sec-file), never argv. The key + connection secret are fetched
+# from OpenBao (secret/fleet/nostr) via the node's AppRole; nothing is in git.
+nosigner_install_enabled: false        # opt-in per host (e.g. node-a)
+nosigner_python: "/opt/miniconda/bin/python3.13"
+nosigner_relays:
+  - wss://nos.lol
+  - wss://nostr.oxtr.dev
+  - wss://relay.primal.net
+nosigner_secret_name: "nostr"

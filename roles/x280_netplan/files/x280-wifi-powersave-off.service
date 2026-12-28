@@ -1,0 +1,13 @@
+[Unit]
+Description=Disable Wi-Fi power save on wlp59s0 (fleet stability)
+After=netplan-wpa-wlp59s0.service sys-subsystem-net-devices-wlp59s0.device
+Wants=netplan-wpa-wlp59s0.service
+
+[Service]
+Type=oneshot
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do [ -e /sys/class/net/wlp59s0 ] && exit 0; sleep 2; done; exit 1'
+ExecStart=/usr/sbin/iw dev wlp59s0 set power_save off
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

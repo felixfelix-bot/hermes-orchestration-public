@@ -1,0 +1,29 @@
+---
+- name: Read the OpenWrt release
+  ansible.builtin.raw: cat /etc/openwrt_release 2>/dev/null || cat /etc/os-release
+  register: _mt6000_release
+  changed_when: false
+
+- name: Read links and addresses (read-only)
+  ansible.builtin.raw: ip -br link; echo ---; ip -br -4 addr; echo ---; ip route
+  register: _mt6000_links
+  changed_when: false
+
+- name: Read wireless state (read-only)
+  ansible.builtin.raw: iw dev 2>/dev/null || true
+  register: _mt6000_wireless
+  changed_when: false
+
+- name: Show observed MT6000 state
+  ansible.builtin.debug:
+    msg:
+      - "Release: {{ _mt6000_release.stdout_lines | default([]) }}"
+      - "Links: {{ _mt6000_links.stdout_lines | default([]) }}"
+      - "Wireless: {{ _mt6000_wireless.stdout_lines | default([]) }}"
+
+- name: Refuse the apply path until it is implemented and validated
+  ansible.builtin.fail:
+    msg: >-
+      MT6000 apply mode is not implemented yet. Preflight is read-only.
+      Set mt6000_apply=false; complete the OMR image/radio validation first.
+  when: mt6000_apply | bool

@@ -1,0 +1,14 @@
+---
+# 24-disk-reaper handlers.
+- name: restart journald
+  ansible.builtin.systemd:
+    name: systemd-journald
+    state: restarted
+  become: true
+
+- name: restart litestream-hermes
+  ansible.builtin.shell: >-
+    timeout 60 systemctl --user daemon-reload &&
+    timeout 60 systemctl --user enable litestream-hermes.service &&
+    timeout 60 systemctl --user restart litestream-hermes.service
+  changed_when: true

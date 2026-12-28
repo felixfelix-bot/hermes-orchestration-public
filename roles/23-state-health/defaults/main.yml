@@ -1,0 +1,68 @@
+---
+# 23-state-health — Hermes component + state.db health and autonomous repair.
+#
+# Absorbs the Phase S component-health/self-heal stack (formerly role
+# 11-fleet-health) and adds state.db health: the per-node component sensors
+# (gateway / workers / kanban-sync / responder / fips / timers / state_db), the
+# repair guard that maps a broken component to a remediation verb, and the
+# state.db snapshot + loss-aware auto-repair jobs.
+# Kept OFF the load/storm/quarantine ladder (D-133). Auto-repair runs without
+# operator approval, guarded by strikes + cooldown + budget + a kill-switch.
+fleet_component_guard_interval_s: 120
+
+# state.db guard/snapshot cadence (seconds) and retention.
+state_db_guard_interval_s: 900          # integrity probe every 15 min
+state_db_snapshot_interval_s: 3600      # hourly rolling snapshot (t_7870ceb8:
+                                        # 15-min was ~115 GB/day on a 7 GB node;
+                                        # the guard's state file is the liveness
+                                        # signal, the snapshot's is not)
+
+# Rolling-snapshot DISK BUDGET (config-as-code). Single source:
+# state/fleet/disk_budget.json; override per node in inventory.ini or
+# host_vars/<node>.yml (same pattern as fleet_disk_reserve_gb). The role renders
+# these into
+# systemd/state-db-snapshot.service.j2; tests/test_disk_budget.py fails if they
+# drift from state/fleet/disk_budget.json. COUNTING snapshots is not a disk
+# budget: 4 x a 650 MB manager state.db is ~2.6 GB and grows with the DB, so the
+# byte cap + free-space guard are the real bound (2026-10-07 disk-full incident).
+state_db_snapshot_max_bytes: 1610612736   # 1.5 GiB kept per profile dir
+state_db_snapshot_min_free_gb: 12         # no new snapshot below this headroom
+state_db_snapshot_keep_recent: 4          # count also applies; newest always kept
+state_db_snapshot_daily_keep: 3
+state_db_snapshot_corpus_max_bytes: 16106127360  # all profiles, sanity bound
+# Do not re-copy a profile that has not been written since its newest snapshot.
+# A snapshot is a FULL copy, so re-copying an unwritten DB recreates bytes we
+# already hold; and because the fresh copy is always "newest", NO count/byte
+# setting can free it — the only reclaim path was deleting the profile's sole
+# restore point (2026-10-10: 6 idle worker profiles re-copied every hour, 1.9 GB
+# in one run 12.3 h after their last write). Idle profiles keep exactly ONE
+# restore point instead; the surplus duplicates are collapsed by the same run.
+state_db_snapshot_skip_idle: true
+
+# Compressed manager-DB backup (2026-11-03). The full-copy snapshot job above is
+# byte-capped at 1.5 GiB per file, which is SMALLER than the 3.3 GB manager DB,
+# so that profile silently had no restore point at all. This job is the
+# fallback: SQLite online backup -> optional FTS drop -> zstd -> verify ->
+# byte-capped retention, with a free-space gate. Keep the snapshot cap; do not
+# raise it just to fit the manager DB.
+state_db_backup_dest: >-
+  {{ ((fleet_external_store_path | default('/mnt/cw-store')) ~ '/hermes-backups/manager')
+     if (fleet_external_store | default(false) | bool)
+     else (hermes_home ~ '/backups/manager') }}
+state_db_backup_exclude_fts: true        # FTS/trigram tables are rebuildable and >1 GB
+state_db_backup_keep_daily: 7
+state_db_backup_keep_weekly: 4
+state_db_backup_max_bytes: 4294967296    # 4 GiB hard cap for the archive directory
+state_db_backup_min_free_gb: 15          # refuse to start below this headroom
+state_db_backup_schedule: "*-*-* 04:10:00"  # daily, after the snapshot cron
+
+state_db_autorepair_enabled: true       # local self-repair (loss-aware)
+state_db_peer_autorepair: false         # peers: detect+page; deadman may repair
+
+# Manager-profile state.db journal mode. The fleet default stays DELETE
+# (defence-in-depth against the SQLite WAL-reset bug on mixed/vulnerable
+# runtimes). Opt a node into WAL for the manager profile with
+# `state_db_journal_mode_manager: wal` — used by the 2026-10-06 canary on the
+# primary (fixed pysqlite3 3.53.4, local NVMe) to kill reader-blocks-writer lock
+# storms that surfaced as "session storage could not be written".
+state_db_journal_mode_manager: delete

@@ -1,0 +1,10 @@
+[Unit]
+Description=Run fleet-loop-guard every 1 minute
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

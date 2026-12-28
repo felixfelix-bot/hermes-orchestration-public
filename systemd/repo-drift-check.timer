@@ -1,0 +1,11 @@
+[Unit]
+Description=Run repo-drift-check every 30 minutes (Phase L / L2)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=30min
+AccuracySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

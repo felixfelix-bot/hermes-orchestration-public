@@ -1,0 +1,17 @@
+---
+# 80-synergy-prana — build internal repo map (alerts/posting BLOCKED on Signal+npub).
+- name: Install synergy_map script
+  copy: { src: "{{ repo_dir }}/scripts/engine/synergy_map.py", dest: "{{ bot_dir }}/synergy_map.py", mode: "0755" }
+
+- name: Build synergy map (internal; no tokens)
+  command: "{{ home_dir }}/.hermes/hermes-agent/venv/bin/python {{ bot_dir }}/synergy_map.py"
+  register: sym
+  changed_when: false
+  failed_when: false
+
+- name: Synergy map
+  debug: { var: sym.stdout_lines }
+
+- name: Blocked paths notice
+  debug:
+    msg: "External watch (npubs.env/Zread), Signal synergy alerts, and PRana NIP-34 issue posting are DEFERRED (need Signal + dedicated agent npub). Internal map is ready."

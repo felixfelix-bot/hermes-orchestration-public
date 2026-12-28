@@ -1,0 +1,101 @@
+---
+# 86-mt6000-omr-canary — see defaults/main.yml.
+
+- name: Explain the skip on hosts without the canary enabled
+  ansible.builtin.debug:
+    msg: >-
+      mt6000-omr-canary skipped: enabled={{ mt6000_omr_canary_enabled | bool }}
+  when: not (mt6000_omr_canary_enabled | bool)
+  tags: [always]
+
+- name: Install the MT6000 OMR auth canary
+  when: mt6000_omr_canary_enabled | bool
+  become: true
+  tags: [bootstrap]
+  block:
+    - name: Install the canary script
+      ansible.builtin.copy:
+        src: "{{ repo_dir }}/scripts/fleet/mt6000_omr_auth_canary.py"
+        dest: "{{ mt6000_omr_canary_script_path }}"
+        owner: root
+        group: root
+        mode: "0755"
+      notify: Reload MT6000 OMR canary
+
+    - name: Ensure the canary status directory exists
+      ansible.builtin.file:
+        path: "{{ mt6000_omr_canary_status_file | dirname }}"
+        state: directory
+        owner: "{{ mt6000_omr_canary_user }}"
+        group: "{{ mt6000_omr_canary_user }}"
+        mode: "0755"
+
+    - name: Install the canary service and timer
+      ansible.builtin.template:
+        src: "{{ item }}.j2"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - hermes-mt6000-omr-canary.service
+        - hermes-mt6000-omr-canary.timer
+      notify: Reload MT6000 OMR canary
+
+    - name: Enable and start the canary timer
+      ansible.builtin.systemd_service:
+        name: hermes-mt6000-omr-canary.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Run the canary now
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - "{{ mt6000_omr_canary_script_path }}"
+          - --json
+          - --host
+          - "{{ mt6000_omr_canary_host }}"
+          - --key
+          - "{{ mt6000_omr_canary_key }}"
+          - --status-file
+          - "{{ mt6000_omr_canary_status_file }}"
+      become_user: "{{ mt6000_omr_canary_user }}"
+      register: _omrc_now
+      changed_when: false
+      failed_when: false
+
+    - name: Report the canary read-back (not PLAY RECAP)
+      ansible.builtin.debug:
+        var: _omrc_now.stdout_lines
+
+- name: Retire the canary when disabled
+  when: not (mt6000_omr_canary_enabled | bool)
+  block:
+    - name: Stop and disable the legacy canary timer
+      ansible.builtin.systemd_service:
+        name: hermes-mt6000-omr-canary.timer
+        enabled: false
+        state: stopped
+      failed_when: false
+
+    - name: Stop and disable the legacy canary service
+      ansible.builtin.systemd_service:
+        name: hermes-mt6000-omr-canary.service
+        enabled: false
+        state: stopped
+      failed_when: false
+
+    - name: Remove the legacy canary service and timer
+      ansible.builtin.file:
+        path: "/etc/systemd/system/{{ item }}"
+        state: absent
+      loop:
+        - hermes-mt6000-omr-canary.service
+        - hermes-mt6000-omr-canary.timer
+
+    - name: Reload systemd after removing the canary
+      ansible.builtin.command: systemctl daemon-reload
+      changed_when: false
+      failed_when: false

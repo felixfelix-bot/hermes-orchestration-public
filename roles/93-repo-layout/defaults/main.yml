@@ -1,0 +1,21 @@
+---
+# 93-repo-layout defaults.
+#
+# `repo_layout_repos` is the DECLARATION: the loop repos this node is expected
+# to carry. Empty by default, so the uniform playbook (playbook-node.yml) is a
+# no-op on every node that does not opt in.
+#
+# Set per host in inventory.ini (or host_vars/<host>.yml) as a list of repo
+# NAMES, e.g.
+#   repo_layout_repos=["work-and-apartment","market","balloon-fresh"]
+#
+# `repo_layout_shared_dir` is the shared/canonical checkout root used on nodes
+# that keep repos off the home filesystem (node-f: /data/repos). A node that keeps
+# everything under $HOME/repos simply leaves it as the default and the linking
+# step finds nothing to do.
+repo_layout_repos: []
+repo_layout_shared_dir: /data/repos
+
+# Keep the declaration honest: a name that is not a plain repo directory name is
+# almost certainly a typo or a path, and would make the assert message useless.
+repo_layout_name_pattern: "^[A-Za-z0-9][A-Za-z0-9_.-]*$"

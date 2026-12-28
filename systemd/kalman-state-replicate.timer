@@ -1,0 +1,12 @@
+[Unit]
+Description=Snapshot Kalman history + filter state every 60s (WS2A)
+
+[Timer]
+OnBootSec=120
+OnUnitActiveSec=60
+AccuracySec=15
+RandomizedDelaySec=10
+Persistent=true
+
+[Install]
+WantedBy=timers.target

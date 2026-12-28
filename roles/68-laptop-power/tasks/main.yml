@@ -1,0 +1,100 @@
+---
+# 68-laptop-power — a closed lid must not suspend a fleet laptop.
+#
+# Two layers, because a live GNOME session's gsd-power holds the logind
+# lid-switch inhibitor and would override HandleLidSwitch:
+#   1. systemd-logind drop-in — boot / headless / pre-login.
+#   2. GNOME system-dconf DB  — the layer that actually wins on a logged-in
+#      desktop; a system-db applies to every GUI user (no DBus/session needed).
+#
+# Self-guarded on `laptop_power_enabled`; non-laptops run nothing.
+
+- name: Ensure the systemd-logind config directory exists
+  file:
+    path: /etc/systemd/logind.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  when: laptop_power_enabled | bool
+
+- name: Install logind drop-in (ignore lid close + idle)
+  template:
+    src: 99-hermes-lid.conf.j2
+    dest: /etc/systemd/logind.conf.d/99-hermes-lid.conf
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  when: laptop_power_enabled | bool
+
+- name: Ensure systemd-logind has loaded the current lid policy
+  # systemd-logind reads logind.conf only at start, so a drop-in written after the
+  # daemon started has NO effect until it restarts. Restart only when the daemon
+  # predates the drop-in (idempotent), detached so an SSH-session drop cannot
+  # abort the play. This is the node-f regression: the autoinstall wrote the drop-in
+  # before Ansible, so no change-handler fired and logind kept `suspend`.
+  ansible.builtin.shell: |
+    set -e
+    conf=/etc/systemd/logind.conf.d/99-hermes-lid.conf
+    [ -f "$conf" ] || { echo current; exit 0; }
+    conf_epoch=$(stat -c %Y "$conf")
+    start_epoch=$(date -d "$(systemctl show systemd-logind -p ActiveEnterTimestamp --value)" +%s 2>/dev/null || echo 0)
+    if [ "${start_epoch:-0}" -lt "$conf_epoch" ]; then
+      systemd-run --on-active=2 --collect --unit=hermes-logind-restart \
+        systemctl restart systemd-logind >/dev/null 2>&1 || systemctl restart systemd-logind
+      echo restarted
+    else
+      echo current
+    fi
+  args: { executable: /bin/bash }
+  register: lid_logind
+  changed_when: "'restarted' in lid_logind.stdout"
+  become: true
+  when: laptop_power_enabled | bool
+
+- name: Detect dconf binary
+  stat:
+    path: /usr/bin/dconf
+  register: laptop_dconf_bin
+  when: laptop_power_enabled | bool
+
+- name: Configure GNOME lid/idle dconf defaults (desktop laptops only)
+  block:
+    - name: Ensure dconf system DB + profile directories exist
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - /etc/dconf/db/local.d
+        - /etc/dconf/profile
+
+    - name: Present GNOME lid/idle dconf defaults
+      template:
+        src: dconf-hermes-lid.j2
+        dest: /etc/dconf/db/local.d/00-hermes-lid
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Refresh dconf system database
+
+    - name: Ensure the user dconf profile reads user + system DBs
+      lineinfile:
+        path: /etc/dconf/profile/user
+        line: "{{ item }}"
+        create: true
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - "user-db:user"
+        - "system-db:local"
+      notify: Refresh dconf system database
+  become: true
+  when:
+    - laptop_power_enabled | bool
+    - laptop_dconf_bin.stat.exists | default(false)

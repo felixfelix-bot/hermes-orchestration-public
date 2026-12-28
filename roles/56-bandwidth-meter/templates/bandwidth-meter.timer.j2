@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the bandwidth meter every {{ bandwidth_meter_interval }}
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec={{ bandwidth_meter_interval }}
+AccuracySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

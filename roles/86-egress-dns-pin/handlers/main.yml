@@ -1,0 +1,16 @@
+---
+- name: Reload egress DNS pin
+  become: true
+  ansible.builtin.systemd_service:
+    name: hermes-egress-dns.timer
+    state: restarted
+    daemon_reload: true
+  listen: Reload egress DNS pin
+
+- name: Reload egress DNS canary
+  become: true
+  ansible.builtin.systemd_service:
+    name: hermes-egress-dns-canary.timer
+    state: restarted
+    daemon_reload: true
+  listen: Reload egress DNS canary

@@ -1,0 +1,61 @@
+---
+# 91-tollgate-gateway — controller-side converge of a pinned TollGate MPTCP
+# gateway over SSH. Self-gating on tollgate_gateway_enabled.
+- name: TollGate gateway | converge pinned artifact + schema config + UCI
+  when: tollgate_gateway_enabled | bool
+  block:
+    - name: TollGate gateway | create temporary directory for desired spec
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: tollgate-gateway
+      register: tollgate_gateway_tmp
+      check_mode: false
+      changed_when: false
+
+    - name: TollGate gateway | render desired spec (no secret values)
+      ansible.builtin.template:
+        src: desired.yml.j2
+        dest: "{{ tollgate_gateway_tmp.path }}/desired.yml"
+        mode: "0600"
+      check_mode: false
+      changed_when: false
+
+    - name: TollGate gateway | run converge script
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ tollgate_gateway_apply_script }}"
+          - --desired-file
+          - "{{ tollgate_gateway_tmp.path }}/desired.yml"
+      register: tollgate_gateway_result
+      changed_when: "'\"changed\": true' in (tollgate_gateway_result.stdout | default(''))"
+      when: not ansible_check_mode
+
+    - name: TollGate gateway | check mode dry-run
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ tollgate_gateway_apply_script }}"
+          - --desired-file
+          - "{{ tollgate_gateway_tmp.path }}/desired.yml"
+          - --dry-run
+      register: tollgate_gateway_check
+      changed_when: false
+      check_mode: false
+      when: ansible_check_mode
+
+    - name: TollGate gateway | report converge summary
+      ansible.builtin.debug:
+        msg: "{{ (tollgate_gateway_result.stdout if not ansible_check_mode else tollgate_gateway_check.stdout) | default('') }}"
+  rescue:
+    - name: TollGate gateway | fail with original error
+      ansible.builtin.fail:
+        msg: "tollgate gateway converge failed: {{ ansible_failed_result.stderr | default(ansible_failed_result.msg | default('see task output')) }}"
+  always:
+    - name: TollGate gateway | remove temporary directory
+      ansible.builtin.file:
+        path: "{{ tollgate_gateway_tmp.path | default('') }}"
+        state: absent
+      check_mode: false
+      changed_when: false
+      when: tollgate_gateway_tmp.path is defined

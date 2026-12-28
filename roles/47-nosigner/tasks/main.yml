@@ -1,0 +1,64 @@
+---
+# 47-nosigner, managed mode. Idempotent; requires role 72 (OpenBao node access).
+- name: Managed NIP-46 signer
+  when: nosigner_install_enabled | bool
+  block:
+    - name: Ensure the nosigner home
+      ansible.builtin.file:
+        path: "{{ home_dir }}/.nosigner"
+        state: directory
+        mode: "0700"
+
+    - name: Install the nosigner script
+      ansible.builtin.copy:
+        src: nosigner.py
+        dest: "{{ hermes_home }}/scripts/nosigner.py"
+        mode: "0755"
+
+    - name: Fetch the signer key from OpenBao
+      ansible.builtin.command: "{{ hermes_home }}/scripts/fleet_secret.py get {{ nosigner_secret_name }} --field signer_nsec"
+      register: _nos_key
+      changed_when: false
+      check_mode: false
+      no_log: true
+
+    - name: Fetch the signer connection secret from OpenBao
+      ansible.builtin.command: "{{ hermes_home }}/scripts/fleet_secret.py get {{ nosigner_secret_name }} --field signer_secret"
+      register: _nos_sec
+      changed_when: false
+      check_mode: false
+      no_log: true
+
+    - name: Write the signer key file (0600, --sec-file)
+      ansible.builtin.copy:
+        content: "{{ _nos_key.stdout }}\n"
+        dest: "{{ home_dir }}/.nosigner/nosigner.nsec"
+        mode: "0600"
+      when: (_nos_key.stdout | default('') | length) > 0
+      no_log: true
+
+    - name: Write the signer connection-secret env file
+      ansible.builtin.copy:
+        content: "NOSIGNER_SECRET={{ _nos_sec.stdout }}\n"
+        dest: "{{ home_dir }}/.nosigner/nosigner.env"
+        mode: "0600"
+      when: (_nos_sec.stdout | default('') | length) > 0
+      no_log: true
+
+    - name: Install the nosigner unit
+      ansible.builtin.template:
+        src: nosigner.service.j2
+        dest: "{{ home_dir }}/.config/systemd/user/nosigner.service"
+        mode: "0644"
+      notify: nosigner-reload
+
+    - name: Reload user systemd
+      ansible.builtin.command: systemctl --user daemon-reload
+      changed_when: false
+      failed_when: false
+
+    - name: Enable + start nosigner
+      ansible.builtin.command: systemctl --user enable --now nosigner.service
+      changed_when: false
+      failed_when: false
+      when: not ansible_check_mode

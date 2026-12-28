@@ -1,0 +1,19 @@
+[Unit]
+Description=Explicit bounded drain of local Kev async decisions
+Requires=kev-local.service
+After=kev-local.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=300
+ExecStart=%h/.hermes/scripts/kev_local_async.py --drain --json
+Environment=HOME=%h
+Environment=PATH=%h/.hermes/hermes-agent/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Nice=19
+CPUWeight=10
+IOWeight=10
+MemoryMax=256M
+CPUQuota=25%
+NoNewPrivileges=yes
+PrivateTmp=yes
+# Deliberately not installable and no timer: start this unit explicitly.

@@ -1,0 +1,27 @@
+---
+# 53-opencode-keys — deploy ~/.config/opencode/secrets/*.key from the CONTROLLER.
+#
+# opencode's config uses `{file:...}` refs (routstr.key, ppq.key); a missing file
+# makes opencode refuse to start at all. Secrets are NEVER committed — they are
+# read from the controller's own ~/.config/opencode/secrets/ at deploy time
+# (same pattern as role 75 for the z.ai keys). Gated to the [opencode_nodes] group.
+#
+# The source is controller-scoped (opencode_secrets_src, default: $HOME on the
+# controller), NOT the target's home_dir, so nodes whose home differs from the
+# controller user (e.g. node-f -> /home/fleet) still receive the secrets.
+- name: Ensure opencode secrets dir on target
+  file:
+    path: "{{ home_dir }}/.config/opencode/secrets"
+    state: directory
+    mode: "0700"
+  when: inventory_hostname in (groups.get('opencode_nodes') or [])
+
+- name: Deploy opencode secret files from controller
+  copy:
+    content: "{{ lookup('file', item, errors='ignore') }}"
+    dest: "{{ home_dir }}/.config/opencode/secrets/{{ item | basename }}"
+    mode: "0600"
+    backup: true
+  loop: "{{ query('fileglob', (opencode_secrets_src ~ '/*.key')) }}"
+  no_log: true
+  when: inventory_hostname in (groups.get('opencode_nodes') or [])

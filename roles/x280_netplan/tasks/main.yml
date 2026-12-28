@@ -1,0 +1,68 @@
+---
+# node-f fleet netplan + wired management plane.
+#
+# 2026-11-04: the USB Ethernet (6c:6e:07:50:c3:3b, 192.0.2.2.201) is the
+# out-of-band management path and must win the shared 192.0.2.2.0/24. The
+# FIPS-only peer 192.0.2.2.4 lives on the Wi-Fi L2; node-f-route.service pins
+# that /32 to wlp59s0 and node-f-net-watchdog re-heals it after a roam.
+- name: Install node-f fleet USB-Ethernet netplan fragment
+  ansible.builtin.copy:
+    src: 60-usb-eth.yaml
+    dest: /etc/netplan/60-usb-eth.yaml
+    owner: root
+    group: root
+    mode: '0600'
+  become: true
+  notify:
+    - netplan apply
+    - restart node-f peer pin
+
+- name: Install node-f management units and watchdog
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - src: node-f-route.service
+      dest: /etc/systemd/system/node-f-route.service
+      mode: '0644'
+    - src: node-f-wifi-powersave-off.service
+      dest: /etc/systemd/system/node-f-wifi-powersave-off.service
+      mode: '0644'
+    - src: node-f-net-watchdog.sh
+      dest: /usr/local/sbin/node-f-net-watchdog.sh
+      mode: '0755'
+    - src: node-f-net-watchdog.service
+      dest: /etc/systemd/system/node-f-net-watchdog.service
+      mode: '0644'
+    - src: node-f-net-watchdog.timer
+      dest: /etc/systemd/system/node-f-net-watchdog.timer
+      mode: '0644'
+    # Multi-gateway egress supervisor: keeps a metric-40 default on the
+    # highest-priority path with real egress (2026-12-11, captured from live).
+    - src: node-f-egress-supervisor.sh
+      dest: /usr/local/sbin/node-f-egress-supervisor.sh
+      mode: '0755'
+    - src: node-f-egress-supervisor.service
+      dest: /etc/systemd/system/node-f-egress-supervisor.service
+      mode: '0644'
+    - src: node-f-egress-supervisor.timer
+      dest: /etc/systemd/system/node-f-egress-supervisor.timer
+      mode: '0644'
+  become: true
+  notify: node-f daemon-reload
+
+- name: Enable the node-f management units
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+  loop:
+    - node-f-route.service
+    - node-f-wifi-powersave-off.service
+    - node-f-net-watchdog.timer
+    - node-f-egress-supervisor.timer
+  become: true

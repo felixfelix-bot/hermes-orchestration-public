@@ -1,0 +1,24 @@
+[Unit]
+Description=Local Kev decision model service (/v1/systemone, async kanban router)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=HOME=%h
+# Kev-4B needs 4GB+ GPU or 32GB RAM; on CPU-only nodes use Kev-0.8B and expect
+# seconds per decision (async queue only). Override KEV_RUN/KEV_DEVICE in the
+# drop-in or EnvironmentFile.
+Environment=KEV_RUN=jaredpalmer/kev-0.8b
+Environment=KEV_DEVICE=cpu
+ExecStart=%h/.local/bin/kev-serve
+Restart=always
+RestartSec=10
+# Hard caps: never starve the kanban/gateway.
+MemoryMax=5G
+CPUQuota=200%
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

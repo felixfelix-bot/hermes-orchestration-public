@@ -1,0 +1,31 @@
+# session-lifecycle-profiles.txt — profiles swept by session-lifecycle-sweep.sh
+#
+# Consumed as:  while read -r profile; ... HERMES_PROFILE="$profile" "$HERMES" sessions prune ...
+# One bare profile name per line.  Lines starting with '#' and blank lines are
+# skipped by the sweep (grep -v '^[[:space:]]*#').
+#
+# Policy (see plans/tiered-session-lifecycle-2026-09-07.md):
+#   hot window = 30 days.  Anything older is exported to
+#   ~/.hermes/profiles/<profile>/archive/<date>-<profile>.jsonl.zst then pruned.
+#   Per-profile `sessions.auto_prune` (90d) is a NEVER-FIRES backstop only.
+#   The manager archives on its own scheduler (weekly, Sun 04:00) and is
+#   therefore deliberately EXCLUDED here — its session history is the one
+#   dataset we cannot afford to lose.
+#   Release K (tiered-session-lifecycle-tollgate): 6 profiles flipped ON:
+#   treasurer, worker-pae, worker-data, worker-tollgate, worker-verifier,
+#   worker-verifier-glm.  (Node node-b, 2026-10-01): profile set reconciled to
+#   the profiles that actually exist on this host; manager excluded.
+
+# --- swept (30d hot window) ---
+urgency-triage
+worker-admin
+worker-base
+worker-node-b
+worker-heavy
+worker-reviewer-glm
+worker-reviewer-kimi
+worker-reviewer-qwen
+worker-tollgate
+
+# --- excluded ---
+# manager  — independent weekly scheduler; digest quality review pending (Phase 2)

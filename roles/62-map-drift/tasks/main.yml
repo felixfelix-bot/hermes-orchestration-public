@@ -1,0 +1,40 @@
+---
+# 62-map-drift tasks (idempotent).
+- name: Install map-drift + classifier scripts
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ scripts_dir }}/{{ item }}"
+    mode: "0755"
+  loop:
+    - map_drift.py
+    - classify_public_boards.py
+    - map_publish.py
+  when: map_drift_enabled | bool
+
+- name: Ensure user systemd dir
+  ansible.builtin.file:
+    path: "{{ home_dir }}/.config/systemd/user"
+    state: directory
+    mode: "0755"
+  when: map_drift_enabled | bool
+
+- name: Install map-drift units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - map-drift.service
+    - map-drift.timer
+  register: mapdrift_units
+  when: map_drift_enabled | bool
+
+- name: Enable + start the map-drift timer
+  ansible.builtin.systemd:
+    name: map-drift.timer
+    enabled: "{{ map_drift_enabled | bool }}"
+    state: "{{ 'started' if map_drift_enabled | bool else 'stopped' }}"
+    scope: user
+    daemon_reload: true
+  failed_when: false
+  when: map_drift_enabled | bool

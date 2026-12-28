@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly local branch reaper (report only)
+
+[Timer]
+OnCalendar=Sun *-*-* 06:30:00
+RandomizedDelaySec=900
+Persistent=true
+
+[Install]
+WantedBy=timers.target

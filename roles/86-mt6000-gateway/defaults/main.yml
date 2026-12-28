@@ -1,0 +1,12 @@
+---
+mt6000_apply: false
+mt6000_lan_ip: 192.0.2.50.1
+mt6000_lan_prefix: 24
+mt6000_lan_dhcp_start: 100
+mt6000_lan_dhcp_limit: 150
+mt6000_wan_wired_interface: wan
+mt6000_wifi_uplinks: []
+mt6000_2g_ap_enabled: true
+mt6000_5g_ap_enabled: false
+mt6000_omr_server_host: mptcp-hel1
+mt6000_omr_server_port: 0

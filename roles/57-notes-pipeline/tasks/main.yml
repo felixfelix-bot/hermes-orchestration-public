@@ -1,0 +1,27 @@
+---
+# 57-notes-pipeline — install the repo's canonical notes scripts into the
+# manager profile (authority=repo) and regenerate the pointer index. Idempotent.
+- name: Ensure the manager profile scripts dir exists
+  ansible.builtin.file:
+    path: "{{ hermes_home }}/profiles/{{ notes_pipeline_profile }}/scripts"
+    state: directory
+    mode: "0755"
+
+- name: Install the canonical notes scripts (authority=repo)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/manager/{{ item }}"
+    dest: "{{ hermes_home }}/profiles/{{ notes_pipeline_profile }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: "{{ notes_pipeline_scripts }}"
+
+- name: Regenerate the session-notes pointer index
+  ansible.builtin.command: >-
+    {{ hermes_bin | regex_replace('/hermes$', '/python3') }}
+    {{ hermes_home }}/profiles/{{ notes_pipeline_profile }}/scripts/append_note.py --reindex
+  register: notes_reindex
+  changed_when: false
+  failed_when: false
+
+- name: Report index regeneration
+  ansible.builtin.debug:
+    msg: "notes index regenerated (rc={{ notes_reindex.rc }})"

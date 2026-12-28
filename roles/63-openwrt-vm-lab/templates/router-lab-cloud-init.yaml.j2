@@ -1,0 +1,37 @@
+#cloud-config
+# Baked base for the OpenWrt VM CI lab. Runs once on first boot; CI then restores
+# the `base` snapshot per run (immutable). All versions are pinned by the role.
+package_update: true
+package_upgrade: false
+packages:
+  - qemu-system-x86
+  - qemu-utils
+  - sshpass
+  - curl
+  - git
+  - jq
+  - python3-venv
+  - python3-pip
+  - build-essential
+  # Lab deps (2026-10-06): the framework builds the Debian client's NoCloud seed
+  # with genisoimage/mkisofs. The guest template omitted it, so the client could
+  # only be provisioned via serial — which fails in the nested LXD guest — while
+  # the bare node-f host (which has genisoimage) passed. Add it (and the serial/
+  # bridge helpers the framework also shells out to).
+  - genisoimage
+  - socat
+  - bridge-utils
+write_files:
+  - path: /opt/openwrt-lab/lab.env
+    content: |
+      OPENWRT_LAB_WORKDIR={{ openwrt_lab_workdir }}
+      OPENWRT_VERSION={{ openwrt_lab_openwrt_version }}
+      FRAMEWORK_REPO={{ openwrt_lab_framework_repo }}
+      FRAMEWORK_REF={{ openwrt_lab_framework_ref }}
+runcmd:
+  - [ bash, -lc, "mkdir -p {{ openwrt_lab_workdir }} /opt/cdk-mintd" ]
+  - [ bash, -lc, "git clone '{{ openwrt_lab_framework_repo }}' /opt/prta && git -C /opt/prta fetch --all --tags && git -C /opt/prta checkout '{{ openwrt_lab_framework_ref }}'" ]
+  - [ bash, -lc, "cd /opt/prta && (./scripts/setup-python.sh || true)" ]
+  - [ bash, -lc, "test -n '{{ openwrt_lab_cdk_mintd_url }}' && { curl -fL -o /tmp/mintd.tgz '{{ openwrt_lab_cdk_mintd_url }}' && tar -xzf /tmp/mintd.tgz -C /opt/cdk-mintd --strip-components=1; } || true" ]
+  - [ bash, -lc, "cd /opt/prta && OPENWRT_VERSION='{{ openwrt_lab_openwrt_version }}' python3 scripts/virtual-lab.py prepare-image --host localhost || true" ]
+  - [ bash, -lc, "touch /opt/openwrt-lab/READY" ]

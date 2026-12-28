@@ -1,0 +1,47 @@
+=== t_69a82434 run 506 reap ===
+2026-09-20T21:22:54+0200
+=== df -B1 / BEFORE ===
+/dev/nvme0n1p2 249792131072 206494670848 30534144000  88% /
+/dev/nvme0n1p2  233G  193G   29G  88% /
+
+guard: no go/uv build in flight
+
+-- target /home/fleet/.cache/uv
+   bytes 263480870 ; lsof clean
+   removed ok
+
+-- target /home/fleet/go/pkg/mod
+   bytes 224241667 ; lsof clean
+   removed ok
+
+-- target /home/fleet/.gocache-091905
+   bytes 98708789 ; lsof clean
+   removed ok
+
+-- target /home/fleet/.gocache-gate
+   bytes 193210292 ; lsof clean
+   removed ok
+
+-- target /home/fleet/.gotmp-091905
+   removed ok
+-- target /home/fleet/.gotmp-gate
+   removed ok
+
+=== post-delete existence check ===
+gone /home/fleet/.cache/uv
+gone /home/fleet/go/pkg/mod
+gone /home/fleet/.gocache-091905
+gone /home/fleet/.gocache-gate
+
+=== df -B1 / AFTER ===
+/dev/nvme0n1p2 249792131072 205628153856 31400660992  87% /
+/dev/nvme0n1p2  233G  192G   30G  87% /
+
+=== collateral check ===
+omniroute	Up 4 days (healthy)
+mt00-postgres	Up 4 days (healthy)
+mt00-redis	Up 4 days (healthy)
+buildx_buildkit_local0	Up 4 days
+active
+=== docker dangling volumes (must stay 0) ===
+REAP-DONE

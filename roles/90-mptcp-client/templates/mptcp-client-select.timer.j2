@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically select Hermes MPTCP uplinks
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec={{ mptcp_client_interval_s | int }}s
+AccuracySec=10s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,5 @@
+---
+mptcp_deploy_user: hermes-deploy
+mptcp_deploy_authorized_keys_file: "{{ playbook_dir }}/ssh_keys/fleet_authorized_keys"
+mptcp_deploy_manage_sudo: true
+mptcp_deploy_ssh_key_types: "^(ssh-|ecdsa-|sk-)"

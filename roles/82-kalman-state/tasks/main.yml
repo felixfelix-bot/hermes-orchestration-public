@@ -1,0 +1,46 @@
+---
+# 82-kalman-state — durable Kalman state/history snapshots (WS2A).
+#
+# The snapshot is small and local; WS2B points `remote` at the warm standby.
+# A cold/broken snapshot must never block the router: the script is fail-soft
+# and the timer is independent of the proxy.
+- name: Install Kalman state/history replicator
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/state_replicate.py"
+    dest: "{{ hermes_home }}/scripts/state_replicate.py"
+    mode: "0755"
+
+- name: Install Kalman state replication policy
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/kalman_state.yaml"
+    dest: "{{ bot_dir }}/kalman_state.yaml"
+    mode: "0644"
+  register: ks_policy
+
+- name: Install Kalman state replication units
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - kalman-state-replicate.service
+    - kalman-state-replicate.timer
+  register: ks_units
+
+- name: Reload user systemd (Kalman state units)
+  ansible.builtin.systemd: { daemon_reload: true, scope: user }
+  when: ks_units.changed or ks_policy.changed
+
+- name: Take an initial Kalman snapshot
+  ansible.builtin.command: "timeout 60 {{ hermes_home }}/scripts/state_replicate.py --once"
+  changed_when: false
+  failed_when: false
+  when: kalman_state_replicate_enabled | default(true) | bool
+
+- name: Enable + start the Kalman state replication timer
+  ansible.builtin.systemd:
+    name: kalman-state-replicate.timer
+    enabled: true
+    state: started
+    scope: user
+  when: kalman_state_replicate_enabled | default(true) | bool

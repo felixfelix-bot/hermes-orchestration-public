@@ -1,0 +1,12 @@
+[Unit]
+Description=Fleet coordinator heartbeat every 30s
+
+[Timer]
+OnBootSec=20
+OnUnitActiveSec=30
+AccuracySec=5
+RandomizedDelaySec=5
+Persistent=false
+
+[Install]
+WantedBy=timers.target

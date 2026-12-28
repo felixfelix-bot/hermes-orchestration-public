@@ -1,0 +1,18 @@
+---
+galaxy_info:
+  role_name: 87_zram
+  description: >-
+    Memory and temp-space hygiene for fleet nodes: zram compressed swap, an
+    optional swap-file backstop, optional /tmp placement (disk-backed or
+    capped), optional TMPDIR redirection for build scratch, tmpfiles ageing and
+    a usage guard. Every layer beyond zram is opt-in per host.
+  license: MIT
+  min_ansible_version: "2.14"
+  platforms:
+    - name: Ubuntu
+      versions: [noble, plucky]
+    - name: Debian
+      versions: [bookworm, trixie]
+  galaxy_tags: [system, memory, tmpfs, zram]
+
+dependencies: []

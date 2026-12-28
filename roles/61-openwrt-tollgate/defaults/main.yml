@@ -1,0 +1,10 @@
+---
+# 61-openwrt-tollgate defaults — the lab router (tollgate-7TJZ / GL-MT3000).
+# Override per deploy; the artifact is pinned by sha256 when set.
+tollgate_router_host: "192.0.2.1.1"
+tollgate_router_user: "root"
+tollgate_action: install            # install | remove
+tollgate_apk_url: "https://github.com/FreedomTechFeed/packages/releases/download/v0.6.0-alpha4-pre17/tollgate-wrt_0.6.0_alpha4_pre17_aarch64_cortex-a53.apk"
+tollgate_apk_sha256: ""
+tollgate_apk_offline: false
+tollgate_pkg: tollgate-wrt

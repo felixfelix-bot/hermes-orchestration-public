@@ -1,0 +1,9 @@
+---
+labgrid_user: "{{ home_dir | basename }}"
+labgrid_venv: "{{ home_dir }}/.hermes/hermes-agent/venv"
+labgrid_version: "26.0.1"
+labgrid_coordinator_host: node-f.fips
+labgrid_coordinator_port: 20408
+labgrid_state_dir: /var/lib/labgrid
+labgrid_config_dir: /etc/labgrid
+labgrid_registry: "{{ lookup('file', playbook_dir + '/state/fleet/labgrid-places.json') | from_json }}"

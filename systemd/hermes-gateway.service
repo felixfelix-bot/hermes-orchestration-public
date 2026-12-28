@@ -1,0 +1,30 @@
+[Unit]
+Description=Hermes Agent Gateway - Messaging Platform Integration
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# Use the `hermes` entry point (the venv console script, or the bundled-runtime
+# wrapper on installs whose venv is a stub with no `bin/python`). Calling
+# `venv/bin/python -m hermes_cli.main` fails with 203/EXEC on such installs
+# (2026-10-08: node-e gateway crash-loop). `venv/bin/hermes gateway run` works on
+# both.
+ExecStart=%h/.hermes/hermes-agent/venv/bin/hermes gateway run
+WorkingDirectory=%h/.hermes
+Environment="PATH=%h/.hermes/hermes-agent/venv/bin:/usr/bin:%h/.local/bin:%h/.cargo/bin:%h/go/bin:%h/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="VIRTUAL_ENV=%h/.hermes/hermes-agent/venv"
+Environment="HERMES_HOME=%h/.hermes"
+Restart=always
+RestartSec=5
+RestartForceExitStatus=75
+KillMode=mixed
+KillSignal=SIGTERM
+ExecReload=/bin/kill -USR1 $MAINPID
+TimeoutStopSec=210
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

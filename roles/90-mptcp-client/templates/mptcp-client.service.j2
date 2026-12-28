@@ -1,0 +1,14 @@
+[Unit]
+Description=Hermes MPTCP SOCKS client to the OMR bonding server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ss-local -c {{ mptcp_client_config_dir }}/ss-local.json --mptcp
+Restart=on-failure
+RestartSec=5
+User=root
+
+[Install]
+WantedBy=multi-user.target

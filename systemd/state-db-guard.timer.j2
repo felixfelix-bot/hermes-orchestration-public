@@ -1,0 +1,12 @@
+[Unit]
+Description=Probe + auto-repair Hermes profile state.db every {{ (state_db_guard_interval_s // 60) if state_db_guard_interval_s >= 60 else 1 }} min
+Documentation=file://%h/hermes-orchestration/docs/PLAN-state-health-role-2026-09-28.md
+
+[Timer]
+OnBootSec=180
+OnUnitActiveSec={{ state_db_guard_interval_s }}
+AccuracySec=30
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

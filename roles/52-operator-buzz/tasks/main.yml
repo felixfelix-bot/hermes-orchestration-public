@@ -1,0 +1,83 @@
+---
+# 52-operator-buzz — Buzz primary operator channel + reliability gate (ADR-015).
+# Buzz-native services only (buzz-responder, buzz-relay-bridge). The Signal edge
+# bridge remains in role 41 until the gate in buzz_reliability.py passes.
+
+- name: Ensure bot + scripts dirs
+  file: { path: "{{ item }}", state: directory, mode: "0755" }
+  loop: ["{{ bot_dir }}", "{{ hermes_home }}/scripts"]
+
+- name: Install the relay-set config (canonical)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/relays.json"
+    dest: "{{ bot_dir }}/relays.json"
+    mode: "0644"
+  failed_when: false
+
+- name: Install the reliability gate tool
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/buzz_reliability.py"
+    dest: "{{ hermes_home }}/scripts/buzz_reliability.py"
+    mode: "0755"
+
+- name: Install Buzz units (responder + relay bridge)
+  copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ hermes_operator_home | default('/home/' + hermes_operator_user) }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - buzz-responder.service
+    - buzz-relay-bridge.service
+    - buzz-reliability-check.service
+    - buzz-reliability-check.timer
+  register: buzz_units
+
+- name: Reload user systemd
+  systemd: { daemon_reload: true, scope: user }
+  when: buzz_units.changed
+
+- name: Enable + start Buzz responder (per-node npub)
+  systemd:
+    name: buzz-responder.service
+    enabled: "{{ buzz_responder_enabled }}"
+    state: "{{ 'started' if buzz_responder_enabled else 'stopped' }}"
+    scope: user
+  failed_when: false
+
+- name: Enable + start Buzz relay bridge
+  systemd:
+    name: buzz-relay-bridge.service
+    enabled: "{{ buzz_relay_bridge_enabled }}"
+    state: "{{ 'started' if buzz_relay_bridge_enabled else 'stopped' }}"
+    scope: user
+  failed_when: false
+
+- name: Track the reliability window (start if absent)
+  command: "{{ hermes_home }}/scripts/buzz_reliability.py status"
+  register: buzz_gate
+  changed_when: false
+  failed_when: false
+
+- name: Start the reliability window on first deploy
+  command: "{{ hermes_home }}/scripts/buzz_reliability.py start"
+  when: "'window not started' in (buzz_gate.stdout | default(''))"
+  changed_when: true
+  failed_when: false
+
+- name: Enable the reliability-check timer
+  systemd:
+    name: buzz-reliability-check.timer
+    enabled: true
+    state: started
+    scope: user
+  failed_when: false
+
+- name: Buzz status
+  command: "{{ hermes_home }}/scripts/buzz_reliability.py status"
+  register: buzz_status
+  changed_when: false
+  failed_when: false
+
+- name: Report
+  debug:
+    msg: "{{ buzz_status.stdout | default('buzz gate unavailable') }}"

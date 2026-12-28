@@ -1,0 +1,14 @@
+[Unit]
+Description=Buzz responder (operator channel) — Klaus
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u %h/.hermes/scripts/buzz_responder.py
+Environment=HOME=%h
+Restart=on-failure
+RestartSec=20
+
+[Install]
+WantedBy=default.target

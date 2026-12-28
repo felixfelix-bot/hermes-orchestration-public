@@ -1,0 +1,23 @@
+# Managed by role 98-solix-c1000. Do not hand-edit.
+[Unit]
+Description=Anker SOLIX C1000 BLE collector + Prometheus exporter
+After=bluetooth.target network-online.target
+Wants=bluetooth.target
+
+[Service]
+Type=simple
+WorkingDirectory={{ solix_c1000_services_dir }}
+Environment=PYTHONUNBUFFERED=1
+Environment=SOLIX_MAC={{ solix_c1000_mac }}
+Environment=SOLIX_METRICS_BIND={{ solix_c1000_metrics_bind }}
+Environment=SOLIX_METRICS_PORT={{ solix_c1000_metrics_port }}
+Environment=SOLIX_CONTROL_BIND={{ solix_c1000_control_bind }}
+Environment=SOLIX_CONTROL_PORT={{ solix_c1000_control_port }}
+Environment=SOLIX_POLL_SECONDS={{ solix_c1000_poll_seconds }}
+Environment=SOLIX_STATE_FILE={{ solix_c1000_state_file }}
+ExecStart={{ solix_c1000_venv }}/bin/python {{ solix_c1000_services_dir }}/solix_collector.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

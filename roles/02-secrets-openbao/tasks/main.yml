@@ -1,0 +1,310 @@
+---
+# 02-secrets-openbao — install/configure OpenBao + sops-backed init (ADR-014).
+#
+# Runs on the OpenBao node(s) only (a `secrets_host` var). Node auth + delivery
+# is done by every node via scripts/fleet/fleet_secret.py.
+#
+# The listener is plain HTTP on the mesh (NetBird encrypts the transport), so
+# every `bao` CLI call sets BAO_ADDR=http://... explicitly.
+
+- name: Assert a Debian-family host
+  assert:
+    that: ansible_os_family == "Debian"
+  when: ansible_os_family is defined
+
+- name: Install OpenBao prerequisites
+  apt:
+    name: [unzip, curl, jq, python3-yaml]
+    state: present
+    update_cache: true
+  become: true
+
+- name: Stat the sops binary
+  stat: { path: /usr/local/bin/sops }
+  register: _openbao_sops_bin
+  become: true
+  when: openbao_enabled | bool
+
+- name: Install sops (static binary) for the unseal unit
+  get_url:
+    url: "https://github.com/getsops/sops/releases/download/v{{ openbao_sops_version }}/sops-v{{ openbao_sops_version }}.linux.amd64"
+    dest: /usr/local/bin/sops
+    mode: "0755"
+  become: true
+  when:
+    - openbao_enabled | bool
+    - not _openbao_sops_bin.stat.exists
+
+- name: Stat the OpenBao binary
+  stat: { path: /usr/local/bin/bao }
+  register: _openbao_bin
+  become: true
+  when: openbao_enabled | bool
+
+- name: Download OpenBao
+  when:
+    - openbao_enabled | bool
+    - not _openbao_bin.stat.exists
+  get_url:
+    url: "https://github.com/openbao/openbao/releases/download/v{{ openbao_version }}/openbao_{{ openbao_version }}_linux_amd64.tar.gz"
+    dest: "/tmp/openbao_{{ openbao_version }}.tar.gz"
+    mode: "0644"
+  become: true
+  register: bao_zip
+
+- name: Unpack OpenBao
+  unarchive:
+    src: "/tmp/openbao_{{ openbao_version }}.tar.gz"
+    dest: /usr/local/bin
+    remote_src: true
+    mode: "0755"
+  become: true
+  when: bao_zip.changed
+
+- name: Create the OpenBao system user
+  user:
+    name: "{{ openbao_user }}"
+    system: true
+    shell: /usr/sbin/nologin
+    home: "{{ openbao_home }}"
+    create_home: false
+  become: true
+
+- name: Create OpenBao dirs
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ openbao_user }}"
+    group: "{{ openbao_group }}"
+    mode: "0750"
+  loop:
+    - "{{ openbao_config_dir }}"
+    - "{{ openbao_data_dir }}"
+    - "{{ openbao_home }}"
+  become: true
+
+- name: Write OpenBao config
+  template:
+    src: openbao.hcl.j2
+    dest: "{{ openbao_config_dir }}/openbao.hcl"
+    mode: "0640"
+    owner: "{{ openbao_user }}"
+    group: "{{ openbao_group }}"
+  become: true
+  notify: restart openbao
+
+- name: Install OpenBao unit
+  template:
+    src: openbao.service.j2
+    dest: /etc/systemd/system/openbao.service
+    mode: "0644"
+  become: true
+  notify: restart openbao
+
+- name: Enable + start OpenBao
+  systemd: { name: openbao, enabled: true, state: started, daemon_reload: true }
+  become: true
+  when: openbao_enabled | bool
+
+- name: Wait for the OpenBao API
+  uri:
+    url: "{{ openbao_addr }}/v1/sys/health"
+    status_code: [200, 429, 472, 473, 501, 503]
+  register: bao_health
+  retries: 10
+  delay: 2
+  until: bao_health.status is defined
+  when: openbao_enabled | bool
+
+# ── Init / unseal ────────────────────────────────────────────────────────────
+# Never log init keys. `bao operator init` writes them to a root-only file which
+# the operator MUST sops-encrypt into state/sops/ (then delete the plaintext).
+- name: Check OpenBao initialization status
+  command: bao operator init -status
+  environment: { BAO_ADDR: "{{ openbao_addr }}" }
+  register: bao_init_status
+  changed_when: false
+  failed_when: false
+  become: true
+  when: openbao_enabled | bool
+
+- name: Initialize OpenBao (keys to a root-only file; operator sops-encrypts next)
+  shell: >-
+    bao operator init -key-shares=5 -key-threshold=3 -format=json
+    > /root/openbao-init.json && chmod 600 /root/openbao-init.json
+  args:
+    creates: /root/openbao-init.json
+  environment: { BAO_ADDR: "{{ openbao_addr }}" }
+  become: true
+  when:
+    - openbao_enabled | bool
+    - bao_init_status.rc | default(1) != 0
+
+- name: Unseal OpenBao from the init material (idempotent)
+  shell: "bao operator unseal $(jq -r '.unseal_keys_b64[{{ item }}]' /root/openbao-init.json)"
+  loop: [0, 1, 2]
+  environment: { BAO_ADDR: "{{ openbao_addr }}" }
+  become: true
+  changed_when: false
+  failed_when: false
+  no_log: true
+  when: openbao_enabled | bool
+
+- name: Check seal status
+  command: bao status -format=json
+  environment: { BAO_ADDR: "{{ openbao_addr }}" }
+  register: bao_seal
+  changed_when: false
+  failed_when: false
+  become: true
+  when: openbao_enabled | bool
+
+- name: Ensure the KV v2 mount exists
+  shell: >-
+    bao secrets list -format=json | jq -e '."{{ openbao_kv_mount }}/" >/dev/null'
+    || bao secrets enable -path={{ openbao_kv_mount }} kv-v2
+  environment: { BAO_ADDR: "{{ openbao_addr }}" }
+  become: true
+  changed_when: false
+  failed_when: false
+  when: openbao_enabled | bool
+
+- name: Install the fleet-node read policy (least privilege)
+  copy:
+    dest: "{{ openbao_config_dir }}/fleet-node-policy.hcl"
+    mode: "0640"
+    content: |
+      path "{{ openbao_kv_mount }}/data/nodes/{{ fleet_node }}/*" { capabilities = ["read"] }
+      {% for p in openbao_node_fleet_paths %}
+      path "{{ openbao_kv_mount }}/data/fleet/{{ p }}" { capabilities = ["read"] }
+      {% endfor %}
+  become: true
+  when: openbao_enabled | bool
+
+- name: Apply the fleet-node policy
+  shell: "bao policy write {{ openbao_node_policy }} {{ openbao_config_dir }}/fleet-node-policy.hcl"
+  environment: { BAO_ADDR: "{{ openbao_addr }}" }
+  become: true
+  changed_when: false
+  failed_when: false
+  when: openbao_enabled | bool
+
+- name: OpenBao summary
+  debug:
+    msg: >-
+      02-secrets-openbao: init_status={{ (bao_init_status.stdout | default('')) | trim }}
+      | seal={{ (bao_seal.stdout | default('{}')) | trim }}.
+      TODO(operator): sops-encrypt /root/openbao-init.json into {{ sops_secrets_rel }}
+      then shred the plaintext.
+
+# ── Unseal-from-sops (ADR-020 §2) ────────────────────────────────────────────
+- name: Install the OpenBao unseal script
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/openbao_unseal_from_sops.py"
+    dest: "{{ hermes_home }}/scripts/openbao_unseal_from_sops.py"
+    mode: "0755"
+  become: true
+  when: openbao_unseal_enabled | bool
+
+- name: Copy the sops backing set to the OpenBao host (ciphertext)
+  copy:
+    src: "{{ repo_dir }}/state/sops/{{ sops_secrets_rel | basename }}"
+    dest: "{{ openbao_sops_file_path }}"
+    mode: "0600"
+  become: true
+  when: openbao_unseal_enabled | bool
+
+# Custody is operator-only: the age key must never sit on a fleet node. Remove
+# any durable key copy and the mesh-fetch helper on converge.
+- name: Remove any durable age key + mesh-fetch helper (custody is operator-only)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ openbao_age_key_path }}"
+    - "{{ scripts_dir }}/fetch_age_key_from_mesh.py"
+  become: true
+  when: openbao_age_key_removal_enabled | bool
+
+- name: Guard — an OpenBao node must be able to unseal (cmd or fallback)
+  ansible.builtin.assert:
+    that:
+      - >-
+        (openbao_age_key_cmd | default('') | length) > 0
+        or (openbao_age_key_fallback_enabled | bool)
+    fail_msg: >-
+      OpenBao has neither openbao_age_key_cmd nor openbao_age_key_fallback_enabled;
+      it could not auto-unseal after a reboot.
+  when: openbao_unseal_enabled | bool
+
+- name: Remove the durable age key fallback when the transient fetch is active
+  ansible.builtin.file:
+    path: "{{ openbao_age_key_path }}"
+    state: absent
+  become: true
+  when:
+    - openbao_unseal_enabled | bool
+    - not (openbao_age_key_fallback_enabled | bool)
+
+- name: Install the OpenBao unseal unit + timer
+  template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    mode: "0644"
+  loop: [openbao-unseal.service, openbao-unseal.timer]
+  become: true
+  when: openbao_unseal_enabled | bool
+
+- name: Enable + start the OpenBao unseal timer
+  systemd:
+    name: openbao-unseal.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+  become: true
+  when:
+    - openbao_unseal_enabled | bool
+    # In --check the unit file is not written, so systemd cannot find it.
+    - not ansible_check_mode
+
+- name: Evaluate unseal now (idempotent)
+  command: >-
+    python3 {{ hermes_home }}/scripts/openbao_unseal_from_sops.py
+    --sops-file {{ openbao_sops_file_path }}
+    {% if openbao_age_key_cmd | default('') %}--age-key-cmd {{ openbao_age_key_cmd | quote }}
+    {% else %}--age-key-file {{ openbao_age_key_path }}{% endif %}
+  become: true
+  changed_when: false
+  failed_when: false
+  when: openbao_unseal_enabled | bool
+
+- name: OpenBao unseal status
+  command: "python3 {{ hermes_home }}/scripts/openbao_unseal_from_sops.py --check"
+  register: openbao_unseal_status
+  become: true
+  changed_when: false
+  failed_when: false
+  when: openbao_unseal_enabled | bool
+
+# ── AppRole node auth (ADR-020 §4) ───────────────────────────────────────────
+- name: Install the AppRole bootstrap helper
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/openbao_approle_bootstrap.py"
+    dest: "{{ hermes_home }}/scripts/openbao_approle_bootstrap.py"
+    mode: "0755"
+  become: true
+  when: openbao_enabled | bool
+
+- name: Ensure the AppRole auth method is enabled
+  shell: >-
+    bao auth list -format=json | jq -e '."approle/"' >/dev/null
+    || bao auth enable approle
+  environment: { BAO_ADDR: "{{ openbao_addr }}" }
+  become: true
+  changed_when: false
+  failed_when: false
+  when: openbao_enabled | bool
+
+# NOTE: the mesh inbound port is opened by the `fips.d` nft drop-in
+# (roles/03-fips-mesh -> hermes.nft: `tcp dport 8200 accept`), NOT by ufw — ufw
+# does not police fips0. See hermes-trust-root docs/PLAN-trust-root.md §3b.

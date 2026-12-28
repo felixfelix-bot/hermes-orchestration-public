@@ -1,0 +1,19 @@
+[Unit]
+Description=Hermes converge queue debounce (fires the single-owner drain)
+
+[Timer]
+# Debounce: requests queued within a window are coalesced into one drain.
+# 2026-12-14: was 15s; a drain every 15s was pure churn on an idle fleet.
+OnBootSec=45s
+# The drain is a oneshot that can run for minutes. Rearm after it finishes,
+# not from the timer's original activation: some user managers leave
+# OnUnitActiveSec at `infinity` after a long/failed drain (node-f, 2026-12-27),
+# silently stranding new requests.
+OnUnitInactiveSec=60s
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=false
+Unit=converge-queue.service
+
+[Install]
+WantedBy=timers.target

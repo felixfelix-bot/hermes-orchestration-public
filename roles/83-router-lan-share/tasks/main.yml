@@ -1,0 +1,158 @@
+---
+# 83-router-lan-share — expose the CW market router over LAN/NetBird with token
+# auth (fleet P1, t_d219612e). Server side only (node-a). No-op elsewhere.
+#
+# CRITICAL DESIGN RULE: this role NEVER notifies router-reload and NEVER
+# restarts zai-proxy. The proxy is the single quota authority and sessions on
+# this very host route through it — bouncing it mid-deploy kills the deploying
+# session (self-deadlock, references/self-deadlock-and-focused-deploys.md).
+# The sidecar is a separate user unit; the proxy keeps its loopback bind.
+- name: Ensure bot/src directory exists
+  ansible.builtin.file:
+    path: "{{ bot_dir }}/src"
+    state: directory
+    mode: "0755"
+  when: router_lan_share_enabled | bool
+
+- name: Install lan-share sidecar script
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/lan-share-sidecar.py"
+    dest: "{{ router_lan_share_script_dst }}"
+    mode: "0755"
+  when: router_lan_share_enabled | bool
+  register: _lan_share_script
+
+- name: Deploy the share token from inventory (when provided)
+  ansible.builtin.copy:
+    content: "{{ router_lan_share_token }}\n"
+    dest: "{{ router_lan_share_token_file }}"
+    mode: "0600"
+  when: >-
+    router_lan_share_enabled | bool
+    and router_lan_share_token | default('') | length > 0
+  no_log: true
+  register: _lan_share_token_copy
+
+# Default secret flow (t_d219612e): NO token in git or ansible variables —
+# generate server-side on first deploy; clients pull it over SSH (role 84).
+# Rotation: rm the file + redeploy, then re-run the client playbook.
+- name: Generate the share token server-side when absent
+  # NOTE: single line on purpose — a deeper-indented continuation in a folded
+  # (>-) scalar keeps its newline and turns the subshell into a syntax error.
+  ansible.builtin.shell: >-
+    umask 077;
+    if [ ! -s {{ router_lan_share_token_file }} ]; then openssl rand -hex 24 > {{ router_lan_share_token_file }}; fi;
+    chmod 600 {{ router_lan_share_token_file }}
+  when: >-
+    router_lan_share_enabled | bool
+    and not ansible_check_mode
+  changed_when: false
+  no_log: true
+
+- name: Read the token file on the TARGET (evidence for the fail-closed assert)
+  # `lookup('pipe', ...)` runs on the CONTROLLER, so it tested the controller's
+  # copy of a path that only exists on the target. Whenever control and target
+  # home dirs differ (node-f=/home/fleet, node-a=/home/fleet) that lookup
+  # returned 1 and this role failed closed even though the token was present.
+  # A stat on the target is the only correct read.
+  ansible.builtin.stat:
+    path: "{{ router_lan_share_token_file }}"
+  register: _lan_share_token_stat
+  when: >-
+    router_lan_share_enabled | bool
+    and not ansible_check_mode
+
+- name: Fail closed when no token could be established
+  when: >-
+    router_lan_share_enabled | bool
+    and not ansible_check_mode
+  ansible.builtin.assert:
+    that: _lan_share_token_stat.stat.exists and _lan_share_token_stat.stat.size > 0
+    fail_msg: >-
+      router_lan_share_enabled=true but no token exists at
+      {{ router_lan_share_token_file }} — refusing an unauthenticated
+      LAN-facing proxy front.
+
+- name: Allow the share port inbound on fips0 (the mesh path to this sidecar)
+  # The mesh policy in /etc/fips/fips.nft DROPs everything inbound on fips0 except
+  # ICMPv6 and port-specific drop-ins. 40-router.nft opens the raw follower port
+  # (9099) but not the token-authed share (9098), so over the mesh the sidecar was
+  # unreachable while ping and sshd still worked — measured 2026-11-27 from node-b:
+  # 6 SYNs left node-b's fips0 and none arrived on node-a's. Without this drop-in
+  # the dual-stack listener is correct and still unusable, which is precisely why
+  # the fallback had to be expressed as a NetBird overlay.
+  ansible.builtin.copy:
+    dest: /etc/fips/fips.d/50-lan-share.nft
+    mode: "0644"
+    content: "tcp dport {{ router_lan_share_port }} accept\n"
+  become: true
+  when: router_lan_share_enabled | bool
+  notify: reload fips firewall
+
+- name: Install lan-share-sidecar systemd unit
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/lan-share-sidecar.service"
+    dest: "{{ proxy_user_systemd_dir }}/lan-share-sidecar.service"
+    mode: "0644"
+  when: router_lan_share_enabled | bool
+  register: _lan_share_unit
+
+- name: Reload user systemd
+  ansible.builtin.command: systemctl --user daemon-reload
+  when: router_lan_share_enabled | bool and (_lan_share_unit.changed | default(false))
+  changed_when: false
+  failed_when: false
+
+- name: Enable + start the sidecar
+  ansible.builtin.command: systemctl --user enable --now lan-share-sidecar.service
+  when: router_lan_share_enabled | bool
+  changed_when: false
+
+- name: Restart the sidecar when its SCRIPT or unit changed (not only the unit)
+  # This used to fire on the unit file alone. A script-only deploy — the common
+  # case, e.g. moving the listener to dual-stack — copied new bytes to disk and
+  # left the OLD process running, so the md5 matched while the live socket still
+  # bound the previous family. `changed=0` and a green health check then hid it,
+  # because the old process answers /health just as well as the new one.
+  ansible.builtin.systemd:
+    name: lan-share-sidecar.service
+    state: restarted
+    scope: user
+  when: >-
+    router_lan_share_enabled | bool
+    and ((_lan_share_unit.changed | default(false))
+         or (_lan_share_script.changed | default(false)))
+  failed_when: false
+
+- name: Sidecar health (must answer 200 without a token)
+  ansible.builtin.command: >-
+    curl -sf -m 5 -o /dev/null -w %{http_code}
+    http://127.0.0.1:{{ router_lan_share_port }}/health
+  register: _lan_share_health
+  changed_when: false
+  retries: 3
+  delay: 2
+  until: _lan_share_health.stdout == '200'
+  when: >-
+    router_lan_share_enabled | bool
+    and not ansible_check_mode
+
+- name: Unauthorized request must be rejected (401)
+  ansible.builtin.command: >-
+    curl -s -m 5 -o /dev/null -w %{http_code}
+    -X POST http://127.0.0.1:{{ router_lan_share_port }}/v1/chat/completions
+    -H 'Content-Type: application/json' -d '{}'
+  register: _lan_share_authz
+  changed_when: false
+  when: >-
+    router_lan_share_enabled | bool
+    and not ansible_check_mode
+  failed_when: _lan_share_authz.stdout != '401'
+
+- name: LAN share sidecar active
+  ansible.builtin.debug:
+    msg: >-
+      lan-share-sidecar on :{{ router_lan_share_port }} -> 127.0.0.1:9099,
+      health={{ _lan_share_health.stdout | default('n/a') }},
+      unauth={{ _lan_share_authz.stdout | default('n/a') }} (expect 401)
+  when: router_lan_share_enabled | bool

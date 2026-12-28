@@ -1,0 +1,19 @@
+---
+- name: Reload systemd for mptcp client
+  become: true
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Restart mptcp client
+  become: true
+  ansible.builtin.systemd:
+    name: mptcp-client
+    state: restarted
+    daemon_reload: true
+
+- name: Run mptcp selector
+  become: true
+  ansible.builtin.systemd:
+    name: mptcp-client-select.service
+    state: started
+    daemon_reload: true

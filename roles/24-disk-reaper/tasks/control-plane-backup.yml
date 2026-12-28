@@ -1,0 +1,51 @@
+---
+# Control-plane bundle (HA plan H-06/H-07): consistent SQLite snapshots, a git
+# bundle of the kanban bare origin, the control-plane identity/config dirs,
+# restic backup + replica copy. Runs on node-f (bare metal today, control-plane
+# VM host later). Configuration lives in
+# ~/.config/hermes/control-plane-backup.env (PRIMARY_REPO, REPLICA_REPOS, ...).
+- name: Ensure control-plane backup config dir exists
+  ansible.builtin.file:
+    path: "{{ home_dir }}/.config/hermes"
+    state: directory
+    mode: "0700"
+  when: fleet_node == 'node-f'
+
+- name: Install control-plane-backup script
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/control_plane_backup.py"
+    dest: "{{ hermes_home }}/scripts/control-plane-backup.py"
+    mode: "0755"
+  when: hermes_home == cron_hermes_home or fleet_node == 'node-a'
+
+- name: Install control-plane restore drill script
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/control_plane_restore_drill.py"
+    dest: "{{ hermes_home }}/scripts/control-plane-restore-drill.py"
+    mode: "0755"
+  when: hermes_home == cron_hermes_home or fleet_node == 'node-a'
+
+- name: Render control-plane-backup env file
+  ansible.builtin.template:
+    src: control-plane-backup.env.j2
+    dest: "{{ home_dir }}/.config/hermes/control-plane-backup.env"
+    mode: "0600"
+  when: fleet_node == 'node-f'
+
+- name: Install control-plane-backup units
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - control-plane-backup.service
+    - control-plane-backup.timer
+  when: fleet_node == 'node-f'
+
+- name: Reload systemd user units and restart control-plane-backup timer
+  ansible.builtin.shell: >-
+    timeout 60 systemctl --user daemon-reload &&
+    timeout 60 systemctl --user enable control-plane-backup.timer &&
+    timeout 60 systemctl --user restart control-plane-backup.timer
+  when: fleet_node == 'node-f'
+  changed_when: false

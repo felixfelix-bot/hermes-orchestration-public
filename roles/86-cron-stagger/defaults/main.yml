@@ -1,0 +1,20 @@
+---
+# 86-cron-stagger — reconcile scheduled-job START TIMES (cron has no jitter).
+
+# Master switch. Set false in host_vars for a node whose crontab must not be
+# projected (e.g. a lab box with hand-tuned entries).
+cron_stagger_enabled: true
+
+# Worst-case added latency any staggered job can take. The applier uses
+# min(period // 2, max_jitter) per job, so a */5 job waits <= 150 s and keeps a
+# stable phase; a 6-hourly one is not touched at all (see STAGGER_MAX_PERIOD).
+cron_stagger_max_jitter: 300
+
+# Pristine rollback point, written ONCE and never overwritten.
+cron_stagger_snapshot: "{{ hermes_home }}/state/crontab.pre-stagger.txt"
+
+# Optional per-fire audit trail. `stagger.sh` appends one line per fire only
+# when STAGGER_LOG is exported into its environment; crontab entries do not set
+# it by default (the projection adds no env), so this stays empty unless an
+# operator exports it for a rollout investigation.
+cron_stagger_fire_log: "{{ hermes_home }}/logs/cron-stagger.log"

@@ -1,0 +1,8 @@
+[Unit]
+Description=Fleet map drift scan (advisory -> Buzz operator-decisions)
+
+[Service]
+Type=oneshot
+Environment=HERMES_HOME={{ hermes_home }}
+Environment=MAP_DRIFT_SIGNAL_TARGET={{ map_drift_signal_target }}
+ExecStart=/bin/bash -lc '{{ scripts_dir }}/classify_public_boards.py --map-dir {{ map_drift_evidence_dir }} >/dev/null 2>&1 || true; {{ scripts_dir }}/map_drift.py --evidence-dir {{ map_drift_evidence_dir }} --notify'

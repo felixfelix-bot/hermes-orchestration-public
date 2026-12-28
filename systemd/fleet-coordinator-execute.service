@@ -1,0 +1,17 @@
+[Unit]
+Description=Fleet coordinator executor (run leased remote work)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Detached workers live in a new session; stopping the timer must not kill them.
+KillMode=process
+TimeoutStartSec=120
+ExecStart=%h/.hermes/scripts/coordinator_execute.py --once
+Environment=HOME=%h
+Environment=PATH=%h/.hermes/hermes-agent/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Nice=10
+CPUWeight=20
+MemoryMax=512M
+CPUQuota=40%

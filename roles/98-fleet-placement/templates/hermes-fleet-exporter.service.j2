@@ -1,0 +1,19 @@
+[Unit]
+Description=Hermes fleet health exporter (Prometheus text on loopback)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ hermes_operator_user | default(home_dir | basename) }}
+Environment=HOME={{ home_dir | default(hermes_operator_home) }}
+Environment=HERMES_BOT_DIR={{ bot_dir }}
+ExecStart=/usr/bin/python3 {{ scripts_dir }}/hermes_fleet_exporter.py \
+  --serve --bind {{ fleet_exporter_bind }} --port {{ fleet_exporter_port }} \
+  --bot-dir {{ bot_dir }} --placement {{ fleet_placement_file }} \
+  --coordinator-url {{ fleet_exporter_coordinator_url }} {{ fleet_exporter_extra_args }}
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,12 @@
+---
+# The mesh policy is only reread on a reload, so a new fips.d drop-in does
+# nothing until fips-firewall is reloaded. Copied from roles/16-router-mesh and
+# roles/17-root-active, which each already carry their own (a `notify` naming a
+# handler that does not exist in the role resolves to nothing and the drop-in is
+# silently inert).
+- name: reload fips firewall
+  ansible.builtin.systemd:
+    name: fips-firewall
+    state: reloaded
+  become: true
+  failed_when: false

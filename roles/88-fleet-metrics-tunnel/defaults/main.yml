@@ -1,0 +1,67 @@
+---
+# 88-fleet-metrics-tunnel — make every fleet node's node_exporter reachable by
+# the observability stack, over FIPS, without opening a port.
+#
+# WHY THIS ROLE EXISTS (2026-11-30)
+#
+# The fleet already runs a VictoriaMetrics + Grafana stack on node-c
+# (bond.orangesync.tech), provisioned by the generic tollgate-ingress
+# `observability` role. It scrapes FOUR targets: the MT6000 bond router, one
+# VPS, its own node_exporter, and the ingress exporter.
+#
+# Measured on 2026-11-30, NO Hermes node was scraped:
+#
+#     ssh node-c -> node-f.fips:9100      closed
+#                       node-b.fips:9100       closed
+#                       node-e.fips:9100       closed
+#                       node-a.fips:9100   closed
+#
+# Not because the exporters are absent — node-f, node-b and node-e all have KVM-grade
+# hosts with `node_exporter`-capable kernels — but because nothing exposes one
+# on a reachable address:
+#   * node-b's :9100 is `resource-monitor.service`, bound to 127.0.0.1 (a JSON
+#     API, not a Prometheus exporter);
+#   * the rest publish nothing.
+#
+# So a "fleet dashboard" pointed at VictoriaMetrics would show 2 machines and
+# look perfectly healthy. That is the vacuous-green class this fleet keeps
+# paying for. This role closes the gap.
+#
+# DESIGN — a forward tunnel per node, not a listening port
+#
+# The stack's existing precedent is `mt6000-exporter-tunnel.service`: a
+# persistent `ssh -L` from the metrics host to the node's exporter, bound to
+# loopback on both ends. That is reused verbatim here because it:
+#   * needs no new firewall opening on any node (the fleet's :9100 stays shut);
+#   * keeps the exporter loopback-only, so the trust boundary is unchanged;
+#   * rides FIPS, which is already up between these hosts.
+#
+# The metric `instance` label will read `127.0.0.1:<local_port>`, so the scrape
+# config MUST attach a `node:` label per target or every tunnel is anonymous.
+# That is why each tunnel gets its own local port and a documented mapping.
+
+# ── Where the stack lives (must match the scrapers) ──────────────────────────
+fleet_metrics_host: "{{ fleet_metrics_host_default | default('node-c') }}"
+
+# ── The nodes to tunnel ──────────────────────────────────────────────────────
+# Each entry: name (used as the node label), fips address, remote exporter port,
+# and the local port the tunnel binds on the metrics host. Local ports are
+# allocated contiguously from 19200 to keep them clear of 19100/19101 (existing
+# tunnels) and 9100-9102 (fleet-local exporters).
+fleet_metrics_targets: >-
+  {{ fleet_metrics_targets_default | default([]) }}
+
+# Where the tunnel units live on the metrics host (system scope: the observability
+# stack runs as root-owned docker, and these tunnels must survive a non-logged-in
+# boot).
+fleet_metrics_unit_dir: /etc/systemd/system
+fleet_metrics_tunnel_user: "{{ fleet_metrics_tunnel_user_default | default('debian') }}"
+fleet_metrics_tunnel_key: "{{ fleet_metrics_tunnel_key_default | default('/home/debian/.ssh/id_fleet') }}"
+fleet_metrics_ssh_port: 22
+
+# Loopback only. A tunnel bound to 0.0.0.0 would publish every node's metrics to
+# the LAN for no gain.
+fleet_metrics_bind: 127.0.0.1
+
+# The exporter the tunnel points at, on the node side.
+fleet_metrics_remote_port: 9100

@@ -1,0 +1,14 @@
+[Unit]
+Description=Repo consolidation: archive every ahead branch tip
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=REPO_CONSOLIDATION_MODE=archive
+Environment=REPO_CONSOLIDATION_CONFIG=%h/hermes-orchestration/state/fleet/repo_consolidation.yaml
+ExecStart=%h/.hermes/scripts/repo-consolidation.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStartSec=3600

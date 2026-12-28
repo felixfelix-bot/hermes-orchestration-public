@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# hermes-build-run — run one build/test under a serialized, low-priority lock on a
+# dedicated build runner. Installed to /usr/local/bin/hermes-build-run by role
+# 79-build-runner; called by scripts/fleet/build-offload.sh.
+#
+# Usage: hermes-build-run <workdir> <command...>
+#
+# Why a lock: the runner is shared by several repos (coco, plebeian, net4sats,
+# hermes-orchestration). Two concurrent heavy trees on a small box make both flaky,
+# and a flaky test reads as a code failure. Serialize, and stay out of the way.
+set -euo pipefail
+d="${1:?usage: hermes-build-run <workdir> <command...>}"
+shift
+cd "$d"
+exec flock -w "${BUILD_LOCK_WAIT:-1800}" /srv/hermes-build/.lock \
+    nice -n "${BUILD_NICE:-15}" ionice -c3 "$@"

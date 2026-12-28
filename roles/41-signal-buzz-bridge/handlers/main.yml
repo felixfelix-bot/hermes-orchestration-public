@@ -1,0 +1,18 @@
+---
+- name: Reload user systemd
+  command: systemctl --user daemon-reload
+  listen: signal-buzz-reload
+  changed_when: false
+  failed_when: false
+
+- name: Restart Signal<->Buzz bridge
+  command: systemctl --user restart buzz-signal-bridge.service
+  listen: signal-buzz-reload
+  changed_when: false
+  failed_when: false
+
+- name: Restart signal-cli/gateway watchdog timer
+  command: systemctl --user restart signal-cli-watchdog.timer
+  listen: signal-buzz-reload
+  changed_when: false
+  failed_when: false

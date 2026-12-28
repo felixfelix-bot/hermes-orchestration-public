@@ -1,0 +1,158 @@
+---
+# Worktrees on the data disk.
+#
+# The canonical path stays ~/worktrees. That is deliberate: git stores absolute
+# paths in <repo>/.git/worktrees/*/gitdir, and worktree_sync.py resolves
+# Path.home()/"worktrees". A bind mount at the same path keeps both working and
+# moves the cold, high-churn build state (target/, node_modules/, ...) off /.
+#
+# Migration is opt-in (hermes_worktrees_migrate=true) and runs only while
+# ~/worktrees is not yet a mountpoint. Order is seed -> verify -> delete source
+# -> mount, so a failed copy aborts before anything is removed.
+
+- name: Worktrees data disk | check whether the canonical path is already mounted
+  ansible.builtin.command:
+    cmd: findmnt -n -o TARGET --mountpoint "{{ home_dir }}/worktrees"
+  register: wt_mountpoint
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  when: hermes_worktrees_data_dir | length > 0
+
+- name: Worktrees data disk | ensure the data directory exists
+  ansible.builtin.file:
+    path: "{{ hermes_worktrees_data_dir }}"
+    state: directory
+    owner: "{{ home_dir | basename }}"
+    group: "{{ home_dir | basename }}"
+    mode: "0755"
+  become: true
+  when: hermes_worktrees_data_dir | length > 0
+
+- name: Worktrees data disk | ensure the canonical mountpoint directory exists
+  ansible.builtin.file:
+    path: "{{ home_dir }}/worktrees"
+    state: directory
+    mode: "0755"
+  when: hermes_worktrees_data_dir | length > 0
+
+- name: Worktrees data disk | count legacy files
+  ansible.builtin.shell:
+    cmd: "find {{ home_dir }}/worktrees -type f | wc -l"
+  register: wt_legacy_files
+  changed_when: false
+  when:
+    - hermes_worktrees_data_dir | length > 0
+    - hermes_worktrees_migrate | bool
+    - wt_mountpoint.rc != 0
+
+- name: Worktrees data disk | total legacy regular-file bytes
+  ansible.builtin.shell:
+    cmd: "find {{ home_dir }}/worktrees -type f -printf '%s\n' | awk '{s+=$1} END {print s+0}'"
+  register: wt_legacy_bytes
+  changed_when: false
+  when:
+    - hermes_worktrees_data_dir | length > 0
+    - hermes_worktrees_migrate | bool
+    - wt_mountpoint.rc != 0
+
+- name: Worktrees data disk | seed the data disk (rsync, sparse-safe, hardlinks kept)
+  ansible.builtin.command:
+    argv:
+      - rsync
+      - -aHAX
+      - --sparse
+      - --info=stats2
+      - "{{ home_dir }}/worktrees/"
+      - "{{ hermes_worktrees_data_dir }}/"
+  register: wt_seed
+  # 1.6M files / tens of GB can exceed the command module's default 600s.
+  async: 7200
+  poll: 30
+  when:
+    - hermes_worktrees_data_dir | length > 0
+    - hermes_worktrees_migrate | bool
+    - wt_mountpoint.rc != 0
+    - wt_legacy_files.stdout | int > 0
+
+- name: Worktrees data disk | count seeded files
+  ansible.builtin.shell:
+    cmd: "find {{ hermes_worktrees_data_dir }} -type f | wc -l"
+  register: wt_data_files
+  changed_when: false
+  when: wt_seed is changed
+
+- name: Worktrees data disk | total seeded regular-file bytes
+  ansible.builtin.shell:
+    cmd: "find {{ hermes_worktrees_data_dir }} -type f -printf '%s\n' | awk '{s+=$1} END {print s+0}'"
+  register: wt_data_bytes
+  changed_when: false
+  when: wt_seed is changed
+
+- name: Worktrees data disk | verify the seed before removing the legacy copy
+  ansible.builtin.assert:
+    that:
+      - wt_data_files.stdout | int == wt_legacy_files.stdout | int
+      - wt_data_bytes.stdout | int == wt_legacy_bytes.stdout | int
+    fail_msg: >-
+      Worktree seed verification failed (files {{ wt_legacy_files.stdout }} ->
+      {{ wt_data_files.stdout }}, bytes {{ wt_legacy_bytes.stdout }} ->
+      {{ wt_data_bytes.stdout }}). Legacy ~/worktrees left intact.
+  when: wt_seed is changed
+
+- name: Worktrees data disk | remove legacy source after verified copy
+  ansible.builtin.shell:
+    cmd: "find {{ home_dir }}/worktrees -mindepth 1 -delete"
+  async: 7200
+  poll: 30
+  when: wt_seed is changed
+
+- name: Worktrees data disk | declare the bind mount in fstab
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    regexp: '^{{ hermes_worktrees_data_dir }} {{ home_dir }}/worktrees '
+    line: "{{ hermes_worktrees_data_dir }} {{ home_dir }}/worktrees none bind,nofail 0 0"
+    state: present
+  become: true
+  register: wt_fstab
+  when: hermes_worktrees_data_dir | length > 0
+
+- name: Worktrees data disk | mount the bind
+  ansible.builtin.command:
+    cmd: "mount {{ home_dir }}/worktrees"
+  become: true
+  when:
+    - hermes_worktrees_data_dir | length > 0
+    - wt_mountpoint.rc != 0
+  changed_when: true
+
+- name: Worktrees data disk | assert the path is a mountpoint
+  ansible.builtin.command:
+    cmd: findmnt -n -o TARGET --mountpoint "{{ home_dir }}/worktrees"
+  register: wt_mounted
+  changed_when: false
+  failed_when: wt_mounted.rc != 0
+  when: hermes_worktrees_data_dir | length > 0
+
+- name: Worktrees data disk | compare the canonical path device with the data device
+  ansible.builtin.command:
+    cmd: "stat -c %d {{ home_dir }}/worktrees"
+  register: wt_device
+  changed_when: false
+  when: hermes_worktrees_data_dir | length > 0
+
+- name: Worktrees data disk | read the data device
+  ansible.builtin.command:
+    cmd: "stat -c %d {{ hermes_worktrees_data_dir }}"
+  register: wt_data_device
+  changed_when: false
+  when: hermes_worktrees_data_dir | length > 0
+
+- name: Worktrees data disk | assert both paths live on the same filesystem
+  ansible.builtin.assert:
+    that:
+      - wt_device.stdout == wt_data_device.stdout
+    fail_msg: >-
+      ~/worktrees is not on the data filesystem (device {{ wt_device.stdout }}
+      vs {{ wt_data_device.stdout }}). Check the bind mount.
+  when: hermes_worktrees_data_dir | length > 0

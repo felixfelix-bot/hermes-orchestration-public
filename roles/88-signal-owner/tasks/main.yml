@@ -1,0 +1,130 @@
+---
+# 88-signal-owner — enforce one gateway + one signal-cli owner (D-129).
+#
+# Inventory truth:
+#   gateway_enabled      — true only on the manager-gateway host (node-f)
+#   fleet_signal_enabled — true only on the Signal owner (node-f)
+#
+# This role is deliberately idempotent and runs on every fleet converge. It
+# also replaces the legacy gateway unit, which on some hosts still had
+# `Wants=signal-cli.service` and pulled a second signal-cli into the account.
+- name: Ensure user systemd dir
+  ansible.builtin.file:
+    path: "{{ home_dir }}/.config/systemd/user"
+    state: directory
+    mode: "0755"
+
+- name: Ensure owner marker + drop-in directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/bot"
+    - "{{ home_dir }}/.config/systemd/user/hermes-gateway.service.d"
+    - "{{ home_dir }}/.config/systemd/user/signal-cli.service.d"
+
+- name: Mark this host as the gateway owner
+  ansible.builtin.file:
+    path: "{{ hermes_home }}/bot/gateway_enabled"
+    state: touch
+    mode: "0644"
+    modification_time: preserve
+    access_time: preserve
+  when: gateway_enabled | default(true) | bool
+
+- name: Remove the gateway-owner marker on non-gateway nodes
+  ansible.builtin.file:
+    path: "{{ hermes_home }}/bot/gateway_enabled"
+    state: absent
+  when: not (gateway_enabled | default(true) | bool)
+
+- name: Mark this host as the Signal owner
+  ansible.builtin.file:
+    path: "{{ hermes_home }}/bot/signal_cli_enabled"
+    state: touch
+    mode: "0644"
+    modification_time: preserve
+    access_time: preserve
+  when: fleet_signal_enabled | default(false) | bool
+
+- name: Remove the Signal-owner marker on non-owner nodes
+  ansible.builtin.file:
+    path: "{{ hermes_home }}/bot/signal_cli_enabled"
+    state: absent
+  when: not (fleet_signal_enabled | default(false) | bool)
+
+- name: Install systemd owner-condition drop-ins
+  ansible.builtin.copy:
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item.unit }}.d/owner-gate.conf"
+    content: |
+      [Unit]
+      ConditionPathExists={{ hermes_home }}/bot/{{ item.marker }}
+    mode: "0644"
+  loop:
+    - { unit: "hermes-gateway.service", marker: "gateway_enabled" }
+    - { unit: "signal-cli.service", marker: "signal_cli_enabled" }
+  register: so_gate_dropins
+
+- name: Install canonical gateway unit (no signal-cli dependency)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/hermes-gateway.service"
+    dest: "{{ home_dir }}/.config/systemd/user/hermes-gateway.service"
+    mode: "0644"
+  register: so_gw_unit
+
+- name: Install canonical signal-cli unit
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/signal-cli.service"
+    dest: "{{ home_dir }}/.config/systemd/user/signal-cli.service"
+    mode: "0644"
+  register: so_signal_unit
+
+- name: Reload user systemd (canonical gateway + signal units)
+  ansible.builtin.systemd: { daemon_reload: true, scope: user }
+  when: so_gw_unit.changed or so_signal_unit.changed or so_gate_dropins.changed
+
+- name: Stand down the gateway on non-gateway nodes
+  ansible.builtin.systemd:
+    name: hermes-gateway.service
+    enabled: false
+    state: stopped
+    scope: user
+  when: not (gateway_enabled | default(true) | bool)
+  failed_when: false
+
+- name: Disable the gateway idle-restart timer on non-gateway nodes
+  ansible.builtin.systemd:
+    name: hermes-gateway-idle-restart.timer
+    enabled: false
+    state: stopped
+    scope: user
+  when: not (gateway_enabled | default(true) | bool)
+  failed_when: false
+
+- name: Start signal-cli only on the single Signal owner
+  ansible.builtin.systemd:
+    name: signal-cli.service
+    enabled: true
+    state: started
+    scope: user
+  when: fleet_signal_enabled | default(false) | bool
+  failed_when: false
+
+- name: Stand down signal-cli on every non-owner node
+  ansible.builtin.systemd:
+    name: signal-cli.service
+    enabled: false
+    state: stopped
+    scope: user
+  when: not (fleet_signal_enabled | default(false) | bool)
+  failed_when: false
+
+- name: Disable the signal-cli watchdog on non-owner nodes
+  ansible.builtin.systemd:
+    name: signal-cli-watchdog.timer
+    enabled: false
+    state: stopped
+    scope: user
+  when: not (fleet_signal_enabled | default(false) | bool)
+  failed_when: false

@@ -1,0 +1,115 @@
+---
+# 73-hermes-fork-runtime — pin the gateway to the fork runtime + apply the
+# placement gate. Idempotent; self-guarded by hermes_fork_runtime_enabled.
+
+- name: Skip nodes excluded from the fork-runtime role
+  ansible.builtin.meta: end_host
+  when: not (hermes_fork_runtime_enabled | bool)
+
+- name: Stat the fork runtime + venv
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ hermes_agent_dir }}"
+    - "{{ hermes_fork_venv }}/bin/hermes"
+  register: hfr_stat
+  changed_when: false
+
+- name: Skip when the fork runtime is not installed
+  ansible.builtin.meta: end_host
+  when: not (hfr_stat.results[1].stat.exists | default(false))
+
+# The Kalman resource predictor imports numpy; a venv rebuilt without it degrades
+# dispatch ("resource Kalman unavailable"). The venv is uv-managed and has no
+# pip, so install via the managed uv (fall back to ensurepip).
+- name: Ensure fork-runtime numpy (Kalman resource predictor)
+  ansible.builtin.shell: |
+    set -e
+    UV=$(ls {{ hermes_home }}/tools/uv-*/uv 2>/dev/null | head -1)
+    if [ -n "$UV" ]; then
+      "$UV" pip install --python {{ hermes_fork_venv }}/bin/python numpy
+    else
+      {{ hermes_fork_venv }}/bin/python -m ensurepip --upgrade >/dev/null 2>&1 || true
+      {{ hermes_fork_venv }}/bin/python -m pip install --quiet numpy
+    fi
+  register: hfr_numpy
+  changed_when: "'Installed' in hfr_numpy.stdout"
+  failed_when: false
+
+# ── 1. Pin the gateway ExecStart to the fork runtime (survives self-update) ──
+- name: Ensure the gateway drop-in directory exists
+  ansible.builtin.file:
+    path: "{{ home_dir }}/.config/systemd/user/hermes-gateway.service.d"
+    state: directory
+    mode: "0755"
+
+- name: Pin the gateway ExecStart to the fork runtime (config-as-code drop-in)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/hermes-gateway.service.d/00-exec-fork-runtime.conf"
+    dest: "{{ home_dir }}/.config/systemd/user/hermes-gateway.service.d/00-exec-fork-runtime.conf"
+    mode: "0644"
+  register: hfr_exec_dropin
+
+# Reload UNCONDITIONALLY: the gateway self-updater rewrites the base unit
+# ExecStart (to the bundled stub) WITHOUT a daemon-reload, so a stale loaded
+# config can keep the crash-looping stub active even though our drop-in is
+# correct on disk. A reload always re-applies the drop-in's ExecStart.
+- name: Reload user systemd (gateway exec drop-in)
+  ansible.builtin.systemd: { daemon_reload: true, scope: user }
+
+- name: Read the effective gateway ExecStart
+  ansible.builtin.shell: systemctl --user show hermes-gateway.service -p ExecStart --value 2>/dev/null | head -1
+  register: hfr_exec_now
+  changed_when: false
+  failed_when: false
+
+- name: Check whether the gateway is active
+  ansible.builtin.shell: systemctl --user is-active hermes-gateway.service 2>/dev/null || true
+  register: hfr_gw
+  changed_when: false
+
+# Restart when the pinned fork runtime is NOT in effect (drift from a
+# self-update) or the drop-in changed. Gated on gateway_enabled so a
+# proxy-only node (node-a) is never started by this role.
+- name: Restart the gateway to apply the pinned runtime (opt-out)
+  ansible.builtin.systemd:
+    name: hermes-gateway.service
+    state: restarted
+    scope: user
+  when:
+    - hermes_fork_restart_gateway | bool
+    - gateway_enabled | default(true) | bool
+    - (hfr_exec_dropin.changed) or ('hermes-agent/venv' not in (hfr_exec_now.stdout | default('')))
+  failed_when: false
+
+# ── 2. Repoint the user launcher at the fork venv ───────────────────────────
+- name: Ensure the launcher directory exists
+  ansible.builtin.file:
+    path: "{{ hermes_fork_launcher | dirname }}"
+    state: directory
+    mode: "0755"
+
+- name: Repoint ~/.local/bin/hermes at the fork venv
+  ansible.builtin.file:
+    src: "{{ hermes_fork_venv }}/bin/hermes"
+    dest: "{{ hermes_fork_launcher }}"
+    state: link
+    force: true
+  failed_when: false
+
+# ── 3. Apply the gateway placement gate (idempotent) ────────────────────────
+- name: Apply the max-headroom placement gate to the runtime (idempotent)
+  ansible.builtin.command: >-
+    python3 {{ repo_dir }}/scripts/fleet/placement_gate_patch.py
+    --dir {{ hermes_agent_dir }} --patch {{ hermes_fork_placement_patch }}
+  register: hfr_patch
+  changed_when: "'applied' == (hfr_patch.stdout | trim)"
+  failed_when: false
+  when: hermes_fork_apply_placement_patch | bool
+
+- name: Fork-runtime status
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: pinned ExecStart={{ hermes_fork_gateway_exec }};
+      launcher={{ hermes_fork_launcher }} ->
+      placement_patch={{ hfr_patch.stdout | default('skipped') | trim }}

@@ -1,0 +1,4 @@
+# Managed by Ansible — role 03-fips-mesh. Route .fips to the fips-dns responder.
+[Resolve]
+Domains=~fips
+DNS={% if ':' in fips_dns_addr %}[{{ fips_dns_addr }}]{% else %}{{ fips_dns_addr }}{% endif %}:{{ fips_dns_port }}

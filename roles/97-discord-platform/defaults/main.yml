@@ -1,0 +1,10 @@
+---
+# 97-discord-platform — single-owner Hermes gateway Discord adapter (voice-capable).
+fleet_discord_enabled: false
+discord_install_deps: false
+discord_platform_config: "{{ repo_dir }}/state/fleet/discord_platform.json"
+discord_token_src: "{{ lookup('env', 'HOME') }}/.config/hermes-secrets/discord_bot_token"
+discord_venv_python: "{{ hermes_home }}/hermes-agent/venv/bin/python"
+discord_pip_package: "discord.py[voice]==2.7.1"
+discord_env_file: "{{ home_dir }}/.config/hermes-discord.env"
+discord_dropin: "{{ home_dir }}/.config/systemd/user/hermes-gateway.service.d/20-discord.conf"

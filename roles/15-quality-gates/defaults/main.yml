@@ -1,0 +1,17 @@
+---
+# 15-quality-gates — gate defaults.
+#
+# playbook_check_deliver (D-143): the nightly pre-merge playbook check is a
+# MONITOR, so it delivers to the OPERATOR (never `local`, which stays invisible).
+# `monitor_operator_deliver_fleet` is defined once in inventory [all:vars] (the
+# Signal group); `origin` is the fallback, exactly like roles 52-monitor-integrity
+# and 43-provider-probe.
+playbook_check_deliver: "{{ monitor_operator_deliver_fleet | default('origin') }}"
+
+# Nightly schedule (06:00 host-local, off the top-of-hour herd).
+playbook_check_schedule: "0 6 * * *"
+
+# Wall-clock budget for the nightly FULL governance check. The full check is
+# measured unbounded for merge time but completes overnight (see
+# scripts/ci/check_playbooks.sh header).
+playbook_check_max_seconds: 1800

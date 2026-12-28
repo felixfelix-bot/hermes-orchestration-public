@@ -1,0 +1,60 @@
+---
+- name: Check for the fleet public-key file
+  ansible.builtin.stat:
+    path: "{{ mptcp_deploy_authorized_keys_file }}"
+  register: _mptcp_keys_file
+  delegate_to: localhost
+  become: false
+
+- name: Fail if no fleet public keys were collected
+  ansible.builtin.assert:
+    that:
+      - _mptcp_keys_file.stat.exists
+      - _mptcp_keys_file.stat.size > 0
+    fail_msg: "No fleet public keys at {{ mptcp_deploy_authorized_keys_file }}"
+
+- name: Load fleet public keys
+  ansible.builtin.set_fact:
+    _mptcp_public_keys: >-
+      {{ lookup('file', mptcp_deploy_authorized_keys_file).splitlines()
+         | select('match', mptcp_deploy_ssh_key_types) | list }}
+
+- name: Ensure the deploy user exists
+  ansible.builtin.user:
+    name: "{{ mptcp_deploy_user }}"
+    shell: /bin/bash
+    create_home: true
+    groups: "{{ 'sudo' if mptcp_deploy_manage_sudo else omit }}"
+    append: true
+    state: present
+
+- name: Ensure the deploy user's SSH directory exists
+  ansible.builtin.file:
+    path: "/home/{{ mptcp_deploy_user }}/.ssh"
+    state: directory
+    owner: "{{ mptcp_deploy_user }}"
+    group: "{{ mptcp_deploy_user }}"
+    mode: "0700"
+
+- name: Authorize all collected fleet public keys
+  ansible.builtin.authorized_key:
+    user: "{{ mptcp_deploy_user }}"
+    key: "{{ item }}"
+    exclusive: false
+    state: present
+  loop: "{{ _mptcp_public_keys }}"
+  no_log: false
+
+- name: Allow the deploy user passwordless sudo
+  ansible.builtin.copy:
+    dest: "/etc/sudoers.d/90-{{ mptcp_deploy_user }}"
+    owner: root
+    group: root
+    mode: "0440"
+    content: "{{ mptcp_deploy_user }} ALL=(ALL) NOPASSWD:ALL\n"
+    validate: "visudo -cf %s"
+  when: mptcp_deploy_manage_sudo | bool
+
+- name: Report key count without printing private material
+  ansible.builtin.debug:
+    msg: "Authorized {{ _mptcp_public_keys | length }} fleet public keys for {{ mptcp_deploy_user }}"

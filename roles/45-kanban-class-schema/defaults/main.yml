@@ -1,0 +1,4 @@
+---
+# 45-kanban-class-schema (ADR-001/002): ticket classes = dependency chains and
+# the mandatory card pressure/urgency fields. Installs the shared logic so the
+# scheduler/dispatcher can import it on every node.

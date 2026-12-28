@@ -1,0 +1,3 @@
+---
+# 82-kalman-state defaults
+kalman_state_replicate_enabled: true

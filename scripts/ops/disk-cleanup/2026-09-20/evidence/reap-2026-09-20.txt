@@ -1,0 +1,40 @@
+# reap-2026-09-20.log (distilled: the 9.3 MB original was ~99% 'rm: cannot remove ... Permission denied'
+# spam from the Go module cache's 0444 files. All script-level lines are kept verbatim, plus a
+# 3-line sample of the permission errors and the error count. See evidence note in the report.
+
+=== rm permission-denied count ===
+67567
+
+=== first 3 permission errors (sample) ===
+rm: cannot remove '/home/fleet/go/pkg/mod/fiatjaf.com/lib@v0.3.7/channelmutex/README': Permission denied
+rm: cannot remove '/home/fleet/go/pkg/mod/fiatjaf.com/lib@v0.3.7/channelmutex/channelmutex_test.go': Permission denied
+rm: cannot remove '/home/fleet/go/pkg/mod/fiatjaf.com/lib@v0.3.7/channelmutex/channelmutex.go': Permission denied
+
+=== all script lines (verbatim) ===
+2026-09-20 20:26:32 === docker dangling check pre-flight ===
+759e9a62df9f729d29aed869b0f36381a3f3abbba6e8c85baeea35fb8b9513dc
+a8f959dea0f54dbc756779a20a698595d6122b4673c1187707f069f3f5fe72a6
+aa15e0dcb284202b386d8f6fd6ec8b80081b486f820ec80ce9644dda19d11cdb
+ac723a151aea5c69369b3e20cf206d46022cd82f822057addb049a9733e15c4a
+ce42b27cbd95ee405238b82d7bff7e98e28afa87e568a4355a3f6e46116efc89
+ff5d3d204d306455a8f5bb0b59326a6a3a8efe4470be093157bcb0a4287d2967
+2026-09-20 20:26:32 === start; before: /dev/nvme0n1p2 249792131072 219413360640 17615454208  93% / ===
+2026-09-20 20:26:33 DELETED volume 759e9a62df9f729d29aed869b0f36381a3f3abbba6e8c85baeea35fb8b9513dc
+2026-09-20 20:26:35 DELETED volume a8f959dea0f54dbc756779a20a698595d6122b4673c1187707f069f3f5fe72a6
+2026-09-20 20:26:36 DELETED volume aa15e0dcb284202b386d8f6fd6ec8b80081b486f820ec80ce9644dda19d11cdb
+2026-09-20 20:26:37 DELETED volume ac723a151aea5c69369b3e20cf206d46022cd82f822057addb049a9733e15c4a
+2026-09-20 20:26:39 DELETED volume ce42b27cbd95ee405238b82d7bff7e98e28afa87e568a4355a3f6e46116efc89
+2026-09-20 20:26:40 DELETED volume ff5d3d204d306455a8f5bb0b59326a6a3a8efe4470be093157bcb0a4287d2967
+2026-09-20 20:26:40 === after volumes: /dev/nvme0n1p2 249792131072 209680404480 27348410368  89% / ===
+2026-09-20 20:26:44 FAILED /home/fleet/go/pkg/mod
+2026-09-20 20:26:46 DELETED /home/fleet/.rustup/tmp
+2026-09-20 20:26:48 DELETED /home/fleet/.bun/install/cache
+2026-09-20 20:26:48 DELETED /home/fleet/.cache/uv
+2026-09-20 20:26:48 DELETED /home/fleet/.cache/pip
+2026-09-20 20:26:49 DELETED /home/fleet/.cargo/registry/cache
+2026-09-20 20:26:49 DELETED /home/fleet/.cache/pre-commit
+2026-09-20 20:26:49 DELETED /home/fleet/.cache/virtualenv
+2026-09-20 20:26:50 DELETED /home/fleet/.npm/_cacache
+2026-09-20 20:26:51 DELETED /home/fleet/.local/share/signal-cli/attachments/WtHYJEI4B8GFzVKNKj5Z.aac
+2026-09-20 20:26:51 DELETED /home/fleet/.local/share/signal-cli/attachments/csKBy3nZaLs_wgYBu4ZT.txt
+2026-09-20 20:26:51 === done; after: /dev/nvme0n1p2 249792131072 207387373568 29641441280  88% / ===

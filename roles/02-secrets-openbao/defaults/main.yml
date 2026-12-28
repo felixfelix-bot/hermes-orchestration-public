@@ -1,0 +1,52 @@
+---
+# 02-secrets-openbao (ADR-014): OpenBao as the fleet secret service + sops as the
+# encrypted backing store. Secrets are delivered to services in-memory; nothing
+# long-lived is written to node disk or committed in plaintext.
+#
+# Placement: the authoritative OpenBao runtime now lives on the OPERATOR trust
+# root (T14 + Pi anchor), NOT on a fleet VPS — see hermes-trust-root
+# docs/PLAN-trust-root.md. This role is retained for the legacy in-place model;
+# `secrets_host` is false on the former VPS (node-c), which is
+# decommissioned. Nodes authenticate via AppRole and fetch only what they need.
+
+# OpenBao
+openbao_version: "2.6.2"
+openbao_user: openbao
+openbao_group: openbao
+openbao_home: /opt/openbao
+openbao_config_dir: /etc/openbao
+openbao_data_dir: /opt/openbao/data
+openbao_addr: "http://127.0.0.1:8200"
+openbao_api_addr: "127.0.0.1:8200"
+# Bind to the mesh loopback by default; the role can switch to the NetBird IP.
+openbao_listen_addr: "127.0.0.1"
+openbao_enabled: true
+
+# Secrets layout
+openbao_kv_mount: "secret"
+openbao_node_policy: "fleet-node"
+# Least privilege (Phase 0 containment): the EXACT fleet secret names this host
+# may read — never a `fleet/*` wildcard. Empty means "no fleet-wide read";
+# set per host, e.g. openbao_node_fleet_paths: ["providers"].
+openbao_node_fleet_paths: []
+
+# sops (encrypted backing store at a private path in this repo)
+sops_recipient: ""            # age public key; set per environment (never the key)
+sops_secrets_rel: "state/sops/secrets.enc.yaml"
+
+# ── Unseal-from-sops (ADR-020 §2, card t_e7c5d5534f00) ───────────────────────
+# After a reboot OpenBao comes up sealed. CUSTODY IS OPERATOR-ONLY: the age
+# private key must NEVER reside on a fleet node — it lives on the operator's
+# trust root (see hermes-trust-root docs/PLAN-trust-root.md §3c). So this role
+# no longer installs or fetches a key here: unseal is disabled by default and any
+# durable key copy / mesh-fetch helper is REMOVED on converge. A still-running
+# VPS store must be unsealed manually by the operator from the trust root.
+openbao_unseal_enabled: false
+openbao_sops_file_path: "{{ openbao_config_dir }}/secrets.enc.yaml"
+openbao_age_key_path: "{{ openbao_config_dir }}/age.key"
+openbao_age_key_src: ""
+openbao_age_key_cmd: ""
+openbao_age_key_fallback_enabled: false
+openbao_age_key_removal_enabled: true
+openbao_unseal_interval_s: 300
+openbao_sops_version: "3.13.3"   # static binary for the unseal unit

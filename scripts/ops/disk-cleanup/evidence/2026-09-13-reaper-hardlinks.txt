@@ -1,0 +1,10 @@
+hardlink census (files with st_nlink>1), sampled 2026-09-13 05:30
+     0 of   3355 (cap 20000) /home/fleet/repos/configurationwizzard/node_modules
+     2 of  10705 (cap 20000) /home/fleet/repos/cvm-kalman-server/node_modules
+ 20000 of  20000 (cap 20000) /home/fleet/repos/felixfelix-market/node_modules
+ 20000 of  20000 (cap 20000) /home/fleet/repos/market-fe1232fix/node_modules
+ 20000 of  20000 (cap 20000) /home/fleet/repos/market/node_modules
+ 20000 of  20000 (cap 20000) /home/fleet/repos/market-pr-trust/node_modules
+ 20000 of  20000 (cap 20000) /home/fleet/repos/market-wr/node_modules
+     0 of   5630 (cap 20000) /home/fleet/repos/ngit-ci-dashboard/node_modules
+     2 of   4956 (cap 20000) /home/fleet/repos/tollgate-captive-portal-site/node_modules

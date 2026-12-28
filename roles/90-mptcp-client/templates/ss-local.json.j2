@@ -1,0 +1,11 @@
+{
+  "server": {{ mptcp_client_server | to_json }},
+  "server_port": {{ mptcp_client_port | int }},
+  "local_address": "127.0.0.1",
+  "local_port": {{ mptcp_client_socks_port | int }},
+  "key": {{ mptcp_client_key | to_json }},
+  "method": {{ mptcp_client_method | to_json }},
+  "timeout": 600,
+  "mode": "tcp_only",
+  "fast_open": false
+}

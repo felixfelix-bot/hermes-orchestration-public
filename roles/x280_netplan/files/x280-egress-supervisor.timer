@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the node-f egress supervisor every 30 seconds
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=30s
+Unit=node-f-egress-supervisor.service
+
+[Install]
+WantedBy=timers.target

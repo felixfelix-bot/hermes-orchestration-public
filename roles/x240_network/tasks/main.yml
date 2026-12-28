@@ -1,0 +1,31 @@
+---
+# node-g built-in Ethernet: DHCP via systemd-networkd. Reconfigure ONLY enp0s25;
+# never run a blanket netplan apply over the Wi-Fi interface.
+- name: Install the node-g Ethernet netplan
+  ansible.builtin.copy:
+    src: 10-enp0s25.yaml
+    dest: "{{ node-g_netplan_file }}"
+    owner: root
+    group: root
+    mode: "0600"
+  become: true
+  register: node-g_netplan_file
+
+- name: Validate the netplan (generate only)
+  ansible.builtin.command: netplan generate
+  become: true
+  when: node-g_netplan_file.changed
+
+- name: Reconfigure only enp0s25
+  ansible.builtin.command: networkctl reconfigure enp0s25
+  become: true
+  when: node-g_netplan_file.changed
+
+- name: Enable the fleet heartbeat timer
+  ansible.builtin.raw: |
+    uid=$(id -u {{ ansible_user }})
+    sudo -u {{ ansible_user }} XDG_RUNTIME_DIR=/run/user/$uid systemctl --user enable --now fleet-heartbeat.timer
+    sudo -u {{ ansible_user }} XDG_RUNTIME_DIR=/run/user/$uid systemctl --user is-active fleet-heartbeat.timer
+  become: true
+  when: node-g_enable_fleet_heartbeat | bool
+  changed_when: false

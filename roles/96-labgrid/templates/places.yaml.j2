@@ -1,0 +1,16 @@
+# This coordinator is dedicated to this registry; sync removes unlisted places.
+places:
+{% for router in labgrid_registry.routers %}
+  {{ router.name }}:
+    matches:
+{% if router.serial %}
+      - "{{ router.exporter }}/{{ router.name }}/NetworkSerialPort/*"
+{% endif %}
+      - "{{ router.exporter }}/{{ router.name }}/NetworkService/*"
+    tags:
+      host: "{{ router.hostname }}"
+{% if router.serial %}
+      serial: "{{ router.serial }}"
+{% endif %}
+      lan_ip: "{{ router.lan_ip }}"
+{% endfor %}

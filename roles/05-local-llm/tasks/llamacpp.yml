@@ -1,0 +1,242 @@
+---
+# llama.cpp backend for the local-LLM lane (2026-11-23).
+#
+# Ollama v0.40.17 ships the pinned model as MLX-only (Apple silicon) and refuses
+# on x86 with "requires MLX support". llama.cpp b12600+ runs the GGUF.
+#
+# Tags:
+#   local-llm-install    build deps, clone at the pinned tag, build, unit file
+#   local-llm-fetch      model download (resumable, sha256-verified)
+#   local-llm-residency  enable/start + health + tok/s (+ GPU-offload assert)
+#
+# `llm-fetch` runs install+fetch and skips residency, so it never loads the
+# 16.6 GB of weights. The service starts only under the residency tag.
+
+- name: llama.cpp build and unit
+  tags: [local-llm-install]
+  block:
+    - name: Install llama.cpp build dependencies
+      ansible.builtin.apt:
+        name:
+          - build-essential
+          - cmake
+          - git
+          - libssl-dev
+          - libvulkan-dev
+          - glslc
+          - spirv-headers
+          - glslang-tools
+          - pkg-config
+        state: present
+        update_cache: true
+      become: true
+
+    - name: Ensure the llama.cpp service user exists
+      ansible.builtin.user:
+        name: "{{ local_llm_llamacpp_user }}"
+        system: true
+        create_home: true
+        shell: /usr/sbin/nologin
+        groups: "{{ local_llm_llamacpp_groups }}"
+        append: true
+      become: true
+
+    - name: Fetch llama.cpp at {{ local_llm_llamacpp_tag }}
+      ansible.builtin.git:
+        repo: "{{ local_llm_llamacpp_repo }}"
+        dest: "{{ local_llm_llamacpp_dir }}"
+        version: "{{ local_llm_llamacpp_tag }}"
+        depth: 1
+      become: true
+      register: _llm_git
+
+    - name: Check the built server binary
+      ansible.builtin.stat:
+        path: "{{ local_llm_llamacpp_dir }}/build/bin/llama-server"
+      register: _llm_server_bin
+
+    - name: Clear a failed/partial build tree
+      ansible.builtin.file:
+        path: "{{ local_llm_llamacpp_dir }}/build"
+        state: absent
+      become: true
+      when: not _llm_server_bin.stat.exists
+
+    - name: Configure llama.cpp ({{ 'CUDA' if (local_llm_llamacpp_cuda | bool) else 'Vulkan' }} backend)
+      ansible.builtin.command: >-
+        cmake -B build {{ local_llm_llamacpp_cmake_flags }}
+      args:
+        chdir: "{{ local_llm_llamacpp_dir }}"
+      become: true
+      when: _llm_git.changed or not _llm_server_bin.stat.exists
+
+    - name: Build llama-server
+      ansible.builtin.command: >-
+        cmake --build build --config Release -j {{ local_llm_llamacpp_jobs }}
+      args:
+        chdir: "{{ local_llm_llamacpp_dir }}"
+      become: true
+      timeout: 3600
+      when: _llm_git.changed or not _llm_server_bin.stat.exists
+
+    - name: Render the llama-server unit (not started here)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/llama-server.service
+        mode: "0644"
+        content: |
+          # Managed by role 05-local-llm (llama.cpp backend). Do not hand-edit.
+          [Unit]
+          Description=llama.cpp server (Inkling 2 Mini)
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          User={{ local_llm_llamacpp_user }}
+          Group={{ local_llm_llamacpp_user }}
+          SupplementaryGroups={{ local_llm_llamacpp_groups | join(' ') }}
+          ExecStart={{ local_llm_llamacpp_dir }}/build/bin/llama-server -m {{ local_llm_llamacpp_model_dir }}/{{ local_llm_llamacpp_gguf_file }} {{ local_llm_llamacpp_mmproj_arg }} --host {{ local_llm_llamacpp_host }} --port {{ local_llm_llamacpp_port }} -ngl {{ local_llm_llamacpp_ngl }} -c {{ local_llm_llamacpp_ctx }} --threads {{ local_llm_llamacpp_threads }} --parallel {{ local_llm_llamacpp_parallel }} {{ local_llm_llamacpp_load_mode_arg }} {{ local_llm_llamacpp_extra_arg }}
+          Restart=on-failure
+          RestartSec=5
+          # mlock needs an unbounded RLIMIT_MEMLOCK (systemd defaults to 8 MiB,
+          # which makes --load-mode mmap+mlock fail silently).
+          LimitMEMLOCK=infinity
+          # 16.6 GB of weights: keep the OOM killer away from the server
+          OOMScoreAdjust=-500
+
+          [Install]
+          WantedBy=multi-user.target
+      become: true
+      register: _llm_unit
+
+    - name: Render the CPU-governor unit
+      when: (local_llm_cpu_governor | default('') | length) > 0
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/cpu-governor-local-llm.service
+        mode: "0644"
+        content: |
+          # Managed by role 05-local-llm. Do not hand-edit.
+          [Unit]
+          Description=Set CPU governor for local LLM inference
+          After=multi-user.target
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/bin/sh -c 'for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do [ -w "$f" ] && echo {{ local_llm_cpu_governor }} > "$f"; done{{ local_llm_platform_profile_cmd }}'
+
+          [Install]
+          WantedBy=multi-user.target
+      become: true
+
+    - name: Enable the CPU-governor unit
+      when: (local_llm_cpu_governor | default('') | length) > 0
+      ansible.builtin.systemd:
+        name: cpu-governor-local-llm.service
+        enabled: true
+        state: started
+        daemon_reload: true
+      become: true
+
+- name: llama.cpp model fetch (resumable)
+  tags: [local-llm-fetch]
+  block:
+    - name: Ensure the model directory exists
+      ansible.builtin.file:
+        path: "{{ local_llm_llamacpp_model_dir }}"
+        state: directory
+        owner: "{{ local_llm_llamacpp_user }}"
+        group: "{{ local_llm_llamacpp_user }}"
+        mode: "0755"
+      become: true
+
+    - name: Read the GGUF repository tree from Hugging Face
+      ansible.builtin.uri:
+        url: "https://huggingface.co/api/models/{{ local_llm_llamacpp_gguf_repo }}/tree/main"
+        return_content: true
+      register: _llm_hf
+      changed_when: false
+      check_mode: false
+
+    - name: Select the files to fetch
+      ansible.builtin.set_fact:
+        _llm_gguf_files: >-
+          {{ [local_llm_llamacpp_gguf_file]
+             + ([local_llm_llamacpp_mmproj_file]
+                if (local_llm_llamacpp_mmproj | bool) else []) }}
+
+    - name: Fetch each GGUF
+      ansible.builtin.include_tasks: llamacpp_fetch_file.yml
+      loop: "{{ _llm_gguf_files }}"
+      loop_control:
+        loop_var: llm_file
+
+- name: llama.cpp serve and verify
+  tags: [local-llm-residency]
+  when: not (ansible_check_mode | bool)
+  block:
+    - name: Enable and start llama-server
+      ansible.builtin.systemd:
+        name: llama-server
+        enabled: true
+        state: started
+        daemon_reload: true
+      become: true
+
+    # A fetch run must never load the model, so the unit render no longer
+    # notifies a restart. Apply a unit change only here, inside residency.
+    - name: Restart llama-server to apply a unit change
+      ansible.builtin.systemd:
+        name: llama-server
+        state: restarted
+        daemon_reload: true
+      become: true
+      when: _llm_unit is defined and _llm_unit is changed
+
+    - name: Wait for the health endpoint
+      ansible.builtin.uri:
+        url: "http://{{ local_llm_llamacpp_host }}:{{ local_llm_llamacpp_port }}/health"
+        return_content: true
+      register: _llm_health
+      retries: 120
+      delay: 5
+      until: (_llm_health.status | default(0)) == 200
+      changed_when: false
+
+    - name: Warm the model and measure the decode rate
+      ansible.builtin.uri:
+        url: "http://{{ local_llm_llamacpp_host }}:{{ local_llm_llamacpp_port }}/completion"
+        method: POST
+        body_format: json
+        body:
+          prompt: "Reply with the single word: ready"
+          n_predict: 16
+          stream: false
+        return_content: true
+        timeout: 900
+      register: _llm_cmp
+      changed_when: false
+
+    - name: Report throughput
+      ansible.builtin.debug:
+        msg:
+          - "predicted_per_second: {{ _llm_cmp.json.timings.predicted_per_second | default('n/a') }}"
+          - "prompt_per_second: {{ _llm_cmp.json.timings.prompt_per_second | default('n/a') }}"
+
+    - name: Assert the Vulkan backend engaged
+      when: local_llm_requires_gpu | bool
+      block:
+        - name: Read the recent server log
+          ansible.builtin.command: journalctl -u llama-server --no-pager -n 400
+          register: _llm_journal
+          changed_when: false
+
+        - name: Assert Vulkan device and layer offload
+          ansible.builtin.assert:
+            that:
+              - "'Vulkan' in _llm_journal.stdout"
+              - "'offloaded' in _llm_journal.stdout"
+            fail_msg: >-
+              llama-server did not report a Vulkan device / layer offload.
+              It is running on CPU; check the unit log before trusting tok/s.
+            success_msg: "Vulkan backend engaged"

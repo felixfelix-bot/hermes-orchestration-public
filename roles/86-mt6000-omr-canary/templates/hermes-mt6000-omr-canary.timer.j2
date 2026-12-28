@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the MT6000 OMR auth canary
+
+[Timer]
+OnBootSec=120
+OnUnitActiveSec={{ mt6000_omr_canary_interval_s }}
+AccuracySec=30
+Persistent=true
+
+[Install]
+WantedBy=timers.target

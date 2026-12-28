@@ -1,0 +1,10 @@
+[Unit]
+Description=Build (+ deploy) the Hermes fleet dashboard nsite (Phase S)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=%h
+Environment=PATH=%h/.deno/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.hermes/scripts/deploy_fleet_dashboard.sh

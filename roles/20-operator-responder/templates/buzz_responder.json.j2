@@ -1,0 +1,25 @@
+{
+ "relay": "wss://relay.orangesync.tech",
+ "group": "{{ buzz_operator_group }}",
+ "all_groups": {{ (buzz_all_groups | bool) | to_json }},
+ "operator_pubkey": "{{ buzz_operator_pubkey }}",
+ "nsec_path": "{{ buzz_nsec_path }}",
+ "profile": "{{ buzz_profile }}",
+ "agent_name": "{{ buzz_agent_name }}",
+ "poll_s": {{ buzz_poll_s | int }},
+ "reply_timeout_s": {{ buzz_reply_timeout_s | int }},
+ "max_reply_chars": {{ buzz_max_reply_chars | int }},
+ "dms": true,
+ "enabled": true,
+ "extra_keys": [],
+ "election": {
+  "enabled": {{ (buzz_election_enabled | bool) | to_json }},
+  "coord_group": "{{ buzz_coord_group }}",
+  "claim_window_s": {{ buzz_claim_window_s | float }},
+  "stale_after_s": {{ buzz_stale_after_s | int }},
+  "min_headroom": {{ buzz_min_headroom | float }},
+  "hysteresis": {{ buzz_hysteresis | float }},
+  "tag_grace_s": {{ buzz_tag_grace_s | int }},
+  "claim_ttl_s": {{ buzz_claim_ttl_s | int }}
+ }
+}

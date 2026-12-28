@@ -1,0 +1,15 @@
+[Unit]
+Description=Watch the OpenBao-materialized provider env file for changes (ADR-020)
+Documentation=file://%h/hermes-orchestration/docs/PLAN-secret-consolidation.md
+# deadlock-2026-10-08 follow-up: reload zai-proxy when (and only when) the
+# materialized provider keys change, WITHOUT restarting a unit that depends on
+# openbao-env.service from inside its own transaction. openbao_env_file.py is
+# idempotent (it skips the atomic write when the payload is byte-identical), so
+# this fires on a real OpenBao rotation rather than on every 5-minute timer tick.
+
+[Path]
+PathChanged=%t/hermes-openbao/providers.env
+Unit=openbao-providers-reload.service
+
+[Install]
+WantedBy=paths.target

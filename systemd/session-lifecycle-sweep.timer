@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the tiered session-lifecycle sweep at 03:30 local (off-peak)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+AccuracySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

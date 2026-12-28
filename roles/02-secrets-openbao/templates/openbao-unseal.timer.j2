@@ -1,0 +1,11 @@
+[Unit]
+Description=Unseal OpenBao if it comes up sealed (ADR-020)
+
+[Timer]
+OnBootSec=30
+OnUnitActiveSec={{ openbao_unseal_interval_s }}
+AccuracySec=15
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,8 @@
+---
+- name: Reload MT6000 OMR canary
+  become: true
+  ansible.builtin.systemd_service:
+    name: hermes-mt6000-omr-canary.timer
+    state: restarted
+    daemon_reload: true
+  listen: Reload MT6000 OMR canary

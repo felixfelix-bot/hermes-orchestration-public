@@ -1,0 +1,15 @@
+[Unit]
+Description=Tick the Hermes egress fallback watchdog
+Documentation=file:///usr/local/sbin/fleet_egress_fallback.py
+
+[Timer]
+# OnActiveSec is relative to timer activation, so a deferred first run always
+# gives the bootstrap play time to finish before a WiFi-managed node switches.
+OnActiveSec={{ fleet_egress_fallback_start_delay_s }}s
+OnUnitActiveSec={{ fleet_egress_fallback_interval_s }}s
+AccuracySec=15
+RandomizedDelaySec=10
+Unit=hermes-egress-fallback.service
+
+[Install]
+WantedBy=timers.target

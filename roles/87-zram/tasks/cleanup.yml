@@ -1,0 +1,83 @@
+---
+# tmpfiles ageing, so scratch cannot grow without bound. Gated: /tmp ageing by
+# memory_tmp_mode, /var/tmp ageing by memory_var_tmp_age_days (0 = leave it).
+#
+# WHY THIS USES ONE FILE WITH BOTH RULES. systemd-tmpfiles silently DROPS the
+# later of two rules that name the same path ("Duplicate line for path"), and
+# the vendor file /usr/lib/tmpfiles.d/tmp.conf already claims /tmp. A same-NAME
+# file in /etc/tmpfiles.d/ replaces the vendor one wholesale — a differently
+# named file does not. So this template owns /etc/tmpfiles.d/tmp.conf and emits
+# both paths in one place, with the /var/tmp line commented out unless asked for.
+#
+# NOTE the vendor file ships `#q /var/tmp ... 30d` COMMENTED OUT: Ubuntu does not
+# age /var/tmp by default because the FHS says it persists between reboots.
+# Un-commenting it here is a real behaviour change, so it needs its own variable.
+
+- name: Manage the /tmp tmpfiles rule
+  when: memory_tmp_mode != 'none'
+  become: true
+  block:
+    - name: Install the tmpfiles ageing override
+      ansible.builtin.template:
+        src: tmp.conf.j2
+        dest: /etc/tmpfiles.d/tmp.conf
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Show the effective tmpfiles rules
+      ansible.builtin.command: systemd-tmpfiles --cat-config
+      register: _tmpfiles_effective
+      changed_when: false
+      failed_when: false
+
+    # systemd keeps only ONE rule per path and drops the rest silently, so a
+    # second definition is invisible breakage. Count the non-comment lines that
+    # actually name /tmp and fail if there is more than one. (Verified on
+    # systemd 255: the /etc file wins and the vendor rule disappears entirely.)
+    - name: Count the effective /tmp rules
+      ansible.builtin.shell: |
+        set -eu
+        systemd-tmpfiles --cat-config | awk '$1 !~ /^#/ && ($2 == "/tmp" || $2 == "/tmp/")' | wc -l
+      register: _tmp_rule_count
+      changed_when: false
+
+    - name: Refuse to leave a duplicate-path rule behind
+      ansible.builtin.assert:
+        that: _tmp_rule_count.stdout | trim | int == 1
+        fail_msg: >-
+          {{ _tmp_rule_count.stdout | trim }} tmpfiles rules claim /tmp.
+          systemd keeps one and silently drops the rest — check
+          /etc/tmpfiles.d vs /usr/lib/tmpfiles.d.
+
+- name: Remove the tmpfiles override
+  ansible.builtin.file:
+    path: /etc/tmpfiles.d/tmp.conf
+    state: absent
+  become: true
+  when: memory_tmp_mode == 'none'
+
+- name: Age out the build scratch root ({{ memory_build_age_days }}d)
+  ansible.builtin.template:
+    src: build-cleanup.conf.j2
+    dest: /etc/tmpfiles.d/build-cleanup.conf
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  when: memory_tmpdir_enabled | bool
+
+- name: Remove the build scratch ageing rule
+  ansible.builtin.file:
+    path: /etc/tmpfiles.d/build-cleanup.conf
+    state: absent
+  become: true
+  when: not (memory_tmpdir_enabled | bool)
+
+- name: Ensure the tmpfiles cleanup timer is running
+  ansible.builtin.systemd:
+    name: systemd-tmpfiles-clean.timer
+    state: started
+    enabled: true
+  become: true
+  when: (memory_tmp_mode != 'none') or (memory_tmpdir_enabled | bool)

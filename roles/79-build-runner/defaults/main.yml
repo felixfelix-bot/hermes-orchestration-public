@@ -1,0 +1,74 @@
+---
+# 79-build-runner — dedicated off-box build hosts.
+#
+# Why: a `go build -race` / `bun test` / `act` job on the Hermes host competes with
+# the gateway and the workers (PLAN-load-and-dispatch-2026-09-30, "move builds
+# off-box"). scripts/fleet/build-offload.sh ships a tree to a runner and runs the
+# command there. The runners had Go but NOT bun/node, so every TS/Node repo still
+# built on the loaded box — the gap this role closes.
+#
+# Reproducibility: exact versions + per-arch checksums. Never a floating "latest":
+# a runner that silently changes runtime between two runs makes a green build
+# unreproducible.
+#
+# STATUS: this role has not converged on either runner yet. Round-1 review
+# (PR #284, comment 5926777985) found the arch maps keyed amd64/arm64 while the
+# fail-closed assert compares ansible_facts['architecture'] = `uname -m`
+# (x86_64/aarch64), so every converge aborted before the first download. The
+# keying below is the fix; the runners still carry the hand-installed toolchain
+# (D-172) until this branch lands and is converged.
+
+# ── pinned toolchain ────────────────────────────────────────────────────────
+build_runner_node_version: "22.23.3"
+build_runner_bun_version: "1.4.2"
+
+# One canonical keying convention for every arch map: the value Ansible reports
+# for `ansible_facts['architecture']` on Debian/Ubuntu, which is `uname -m` —
+# x86_64 / aarch64 — NOT the dpkg names amd64 / arm64. The fail-closed assert,
+# the set_fact that resolves the download facts, and both download URLs all
+# consume these maps, so a key the fact can never take aborts every converge.
+#
+# The vendor asset vocabulary differs per vendor and from the fact itself:
+#   nodejs.org  node-v<ver>-linux-x64.tar.xz   / node-v<ver>-linux-arm64.tar.xz
+#   oven-sh     bun-linux-x64.zip              / bun-linux-aarch64.zip
+build_runner_node_arch:
+  x86_64: x64
+  aarch64: arm64
+build_runner_bun_arch:
+  x86_64: x64
+  aarch64: aarch64
+
+# sha256 of the upstream release assets (verified against the published
+# SHASUMS256.txt of each version, 2026-09-30; bun re-verified by download+hash
+# 2026-10-01). Keyed by uname -m, same as the arch maps above.
+build_runner_node_sha256:
+  x86_64: df450af89261115ef9f9e3830c3eeb2cc9213b63c720b1af623cb5dcbe2e02de
+  aarch64: a44aeb94849a299b22df10b9e622ec2f605c2183501bc40590705131de7c740f
+build_runner_bun_sha256:
+  x86_64: 36368faef7527875d5ffa52e53cd48021741f2a83eb6208a8dd64068d422a913
+  aarch64: 54328bbc2d9c8e0c9f892c544d66c57a83b84139e34909e5ee81758f1ac8fda7
+
+build_runner_os: linux
+
+# ── layout ──────────────────────────────────────────────────────────────────
+# Everything the dispatcher needs must be reachable through one prefix, because
+# build-offload.sh sets the runner PATH itself and assumes no shell init.
+build_runner_prefix: /usr/local
+build_runner_lib: /usr/local/lib
+build_runner_root: /srv/hermes-build
+
+# The install prefix is VERSIONED: a pin bump installs into a new tree and
+# re-points the symlink. A shared, unversioned tree plus `creates:` pinned to any
+# existing binary meant a bump was silently skipped (the symlink kept resolving
+# the old tree) and only the read-back probe failed — with no self-heal.
+build_runner_node_root: "{{ build_runner_lib }}/nodejs-{{ build_runner_node_version }}"
+build_runner_bun_root: "{{ build_runner_lib }}/bun-{{ build_runner_bun_version }}"
+
+# Lock wait for a queued build (seconds) and the niceness of the build itself.
+build_runner_lock_wait: 1800
+build_runner_nice: 15
+
+# Abandoned /srv/hermes-build/<label> stages (a killed controller leaves the whole
+# rsynced tree, node_modules included) older than this are removed by the reaper,
+# which only runs while no build holds the lock.
+build_runner_reap_age_minutes: 720

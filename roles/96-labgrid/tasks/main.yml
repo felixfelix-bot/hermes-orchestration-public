@@ -1,0 +1,172 @@
+---
+- name: Restrict this singleton role to node-f
+  ansible.builtin.assert:
+    that:
+      - inventory_hostname == 'node-f'
+      - labgrid_coordinator_host == 'node-f.fips'
+      - labgrid_registry.coordinator == labgrid_coordinator_host
+
+- name: Verify existing labgrid runtime without modifying the Hermes venv
+  ansible.builtin.command:
+    argv:
+      - "{{ labgrid_venv }}/bin/python"
+      - -c
+      - "import importlib.metadata; print(importlib.metadata.version('labgrid'))"
+  register: labgrid_runtime
+  changed_when: false
+  check_mode: false
+
+- name: Require tested labgrid version
+  ansible.builtin.assert:
+    that: labgrid_runtime.stdout | trim == labgrid_version
+
+- name: Verify runtime entrypoints exist
+  ansible.builtin.stat:
+    path: "{{ labgrid_venv }}/bin/{{ item }}"
+  loop: [labgrid-coordinator, labgrid-exporter, labgrid-client]
+  register: labgrid_binaries
+
+- name: Require all labgrid entrypoints
+  ansible.builtin.assert:
+    that: item.stat.exists and item.stat.executable
+  loop: "{{ labgrid_binaries.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Verify FIPS DNS resolves exclusively to the intended mesh address
+  ansible.builtin.command:
+    argv:
+      - "{{ labgrid_venv }}/bin/python"
+      - -c
+      - "import socket; addresses={x[4][0] for x in socket.getaddrinfo('node-f.fips', None, type=socket.SOCK_STREAM)}; assert addresses == {'fd00:db8::1'}, addresses"
+  changed_when: false
+  check_mode: false
+
+- name: Inspect installed dependencies before provisioning
+  ansible.builtin.package_facts:
+    manager: auto
+
+- name: Install missing ser2net binary used by exporter subprocesses
+  ansible.builtin.apt:
+    name: ser2net
+    state: present
+    update_cache: true
+    policy_rc_d: 101
+  when: "'ser2net' not in ansible_facts.packages"
+
+- name: Install the telnet client that labgrid-client shells out to for consoles
+  # `labgrid-client console` does not speak RFC2217 itself — it execs `telnet`
+  # against a local forwarded port. Without the binary the console fails with
+  # "failed to execute remote console command: [Errno 2] ... 'telnet'", which
+  # reads like a labgrid bug rather than a missing package. Places still
+  # enumerate and acquire fine without it, so this only shows up when someone
+  # first tries to actually reach a board.
+  ansible.builtin.apt:
+    name: telnet
+    state: present
+    update_cache: true
+  when: "'telnet' not in ansible_facts.packages"
+
+- name: Disable standalone ser2net daemon (exporter owns subprocesses)
+  ansible.builtin.systemd:
+    name: ser2net
+    enabled: false
+    state: stopped
+  when: not ansible_check_mode or 'ser2net' in ansible_facts.packages
+
+- name: Create persistent coordinator workdir
+  ansible.builtin.file:
+    path: "{{ labgrid_state_dir }}"
+    state: directory
+    owner: "{{ labgrid_user }}"
+    mode: '0700'
+
+- name: Create configuration directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - "{{ labgrid_config_dir }}"
+    - /etc/fips/fips.d
+
+- name: Render exporter resources
+  ansible.builtin.template:
+    src: exporter.yaml.j2
+    dest: "{{ labgrid_config_dir }}/exporter.yaml"
+    mode: '0644'
+  notify: Restart labgrid exporter
+
+- name: Render desired places separately from runtime places.yaml
+  ansible.builtin.template:
+    src: places.yaml.j2
+    dest: "{{ labgrid_config_dir }}/places.yaml"
+    mode: '0644'
+
+- name: Install pinned upstream labgrid-sync-places helper
+  ansible.builtin.copy:
+    src: labgrid-sync-places
+    dest: "{{ labgrid_config_dir }}/labgrid-sync-places"
+    mode: '0755'
+
+- name: Render coordinator unit
+  ansible.builtin.template:
+    src: labgrid-coordinator.service.j2
+    dest: /etc/systemd/system/labgrid-coordinator.service
+    mode: '0644'
+  notify:
+    - Reload labgrid systemd
+    - Restart labgrid coordinator
+
+- name: Render exporter unit
+  ansible.builtin.template:
+    src: labgrid-exporter.service.j2
+    dest: /etc/systemd/system/labgrid-exporter.service
+    mode: '0644'
+  notify:
+    - Reload labgrid systemd
+    - Restart labgrid exporter
+
+- name: Add only labgrid FIPS ingress drop-in
+  ansible.builtin.template:
+    src: labgrid.nft.j2
+    dest: /etc/fips/fips.d/labgrid.nft
+    mode: '0644'
+  notify: Reload labgrid fips firewall
+
+- name: Apply config handlers before endpoint checks
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start labgrid services
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop: [labgrid-coordinator, labgrid-exporter]
+  # Same reason as the restart handlers: `ansible --check` writes no unit file,
+  # so systemd cannot find the service and the check run fails with
+  # "Could not find the requested service". A check run cannot start what it
+  # did not install; the real run below does.
+  when: not ansible_check_mode
+
+- name: Wait for coordinator listener
+  ansible.builtin.wait_for:
+    host: "{{ labgrid_coordinator_host }}"
+    port: "{{ labgrid_coordinator_port }}"
+    timeout: 30
+  when: not ansible_check_mode
+
+- name: Converge places and matches through coordinator API
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/timeout
+      - '45'
+      - "{{ labgrid_venv }}/bin/python"
+      - "{{ labgrid_config_dir }}/labgrid-sync-places"
+      - --coordinator
+      - "{{ labgrid_coordinator_host }}:{{ labgrid_coordinator_port }}"
+      - sync
+      - "{{ labgrid_config_dir }}/places.yaml"
+  register: labgrid_sync
+  changed_when: labgrid_sync.stdout | trim | length > 0
+  when: not ansible_check_mode

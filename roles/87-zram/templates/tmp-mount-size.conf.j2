@@ -1,0 +1,9 @@
+# Managed by Ansible (roles/87-zram) — do not edit by hand.
+#
+# Bound the RAM-backed /tmp so an overrun fails with ENOSPC instead of silently
+# consuming RAM until the machine thrashes.
+#
+# NOTE: a mount drop-in REPLACES the whole Options= list, so every option from
+# the vendor tmp.mount is repeated below.
+[Mount]
+Options=mode=1777,strictatime,nosuid,nodev,size={{ memory_tmp_cap_size }},nr_inodes=1m,x-systemd.graceful-option=usrquota

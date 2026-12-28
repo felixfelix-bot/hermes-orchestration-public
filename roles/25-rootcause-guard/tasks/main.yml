@@ -1,0 +1,39 @@
+---
+# 25-rootcause-guard — break the recurring-cleanup treadmill (D-128 §14.9-14.11).
+#
+# While a root-cause card is open, repeated "disk cleanup" duplicates are just
+# symptoms: the guard archives the stale blocked duplicates (keeping the
+# newest) and surfaces the root-cause card to Buzz operator-alerts with a
+# one-tap `promote <D-id>` (handled by decisions_responder.py).
+- name: Install fleet_rootcause_guard (manager scripts dir for cron + fleet scripts)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/fleet_rootcause_guard.py"
+    dest: "{{ item }}"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/profiles/manager/scripts/fleet_rootcause_guard.py"
+    - "{{ hermes_home }}/scripts/fleet_rootcause_guard.py"
+
+- name: Check whether the rootcause-guard cron is registered
+  shell: "{{ hermes_bin }} cron list 2>/dev/null | grep -q 'rootcause-guard' && echo present || echo absent"
+  register: rc_cron
+  changed_when: false
+  failed_when: false
+
+- name: Register rootcause-guard cron (every 10m)
+  command: >-
+    {{ hermes_bin }} cron create --no-agent --script fleet_rootcause_guard.py
+    --name rootcause-guard --deliver local "*/10 * * * *"
+  when: "'present' not in (rc_cron.stdout | default(''))"
+  changed_when: true
+  failed_when: false
+
+- name: Rootcause-guard dry-run (report only)
+  command: "python3 {{ hermes_home }}/scripts/fleet_rootcause_guard.py --dry-run"
+  register: rc_dry
+  changed_when: false
+  failed_when: false
+
+- name: Rootcause-guard status
+  debug:
+    msg: "cron={{ rc_cron.stdout | default('?') }} dry-run: {{ rc_dry.stdout | default('') }}"

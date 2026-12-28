@@ -1,0 +1,9 @@
+[Unit]
+Description=Hermes fleet health + efficiency publish
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/fleet_health.py --push
+Environment=HOME=%h

@@ -1,0 +1,87 @@
+---
+# A5 continuous SQLite replication (Litestream) for the node-f control plane.
+# Pilot hand-installed 2026-12-27; these tasks converge it to IaC. The replica
+# is a local directory on /data; the restic control-plane backup and the SSD
+# second copy cover the staged DBs separately. Never point at the live DBs.
+- name: Ensure Litestream dirs exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ home_dir }}/.local/bin"
+    - "{{ home_dir }}/.config/litestream"
+    - "{{ home_dir }}/.config/systemd/user"
+    - "{{ home_dir }}/.cache/hermes/tmp"
+    - "{{ home_dir }}/.cache/hermes/tmp/litestream-{{ litestream_version }}"
+    - "{{ litestream_replica_root }}"
+
+- name: Download Litestream {{ litestream_version }} (pinned sha256)
+  ansible.builtin.get_url:
+    url: "{{ litestream_download_url }}"
+    dest: "{{ home_dir }}/.cache/hermes/tmp/litestream-{{ litestream_version }}-linux-x86_64.tar.gz"
+    checksum: "sha256:{{ litestream_sha256 }}"
+    mode: "0644"
+  register: litestream_tarball
+
+- name: Extract Litestream {{ litestream_version }}
+  ansible.builtin.unarchive:
+    src: "{{ litestream_tarball.dest }}"
+    dest: "{{ home_dir }}/.cache/hermes/tmp/litestream-{{ litestream_version }}"
+    remote_src: true
+    creates: "{{ home_dir }}/.cache/hermes/tmp/litestream-{{ litestream_version }}/litestream"
+
+- name: Install Litestream binary
+  ansible.builtin.copy:
+    src: "{{ home_dir }}/.cache/hermes/tmp/litestream-{{ litestream_version }}/litestream"
+    dest: "{{ home_dir }}/.local/bin/litestream"
+    mode: "0755"
+    remote_src: true
+  notify: restart litestream-hermes
+
+- name: Render Litestream config
+  ansible.builtin.template:
+    src: litestream-hermes.yml.j2
+    dest: "{{ home_dir }}/.config/litestream/hermes.yml"
+    mode: "0600"
+  notify: restart litestream-hermes
+
+- name: Install litestream-hermes user unit
+  ansible.builtin.template:
+    src: litestream-hermes.service.j2
+    dest: "{{ home_dir }}/.config/systemd/user/litestream-hermes.service"
+    mode: "0644"
+  notify: restart litestream-hermes
+
+- name: Flush handlers so Litestream restarts before verification
+  ansible.builtin.meta: flush_handlers
+
+- name: Query litestream-hermes user unit state
+  ansible.builtin.shell: >-
+    systemctl --user is-active litestream-hermes.service 2>/dev/null || true
+  register: litestream_active
+  changed_when: false
+  check_mode: false
+
+- name: Enable and start litestream-hermes.service
+  ansible.builtin.shell: >-
+    timeout 60 systemctl --user daemon-reload &&
+    timeout 60 systemctl --user enable --now litestream-hermes.service
+  when: litestream_active.stdout | trim != 'active'
+  changed_when: true
+
+- name: Wait for litestream-hermes to report active
+  ansible.builtin.command: systemctl --user is-active litestream-hermes.service
+  register: litestream_verified
+  changed_when: false
+  until: litestream_verified.stdout | trim == 'active'
+  retries: 10
+  delay: 2
+  when: not ansible_check_mode
+
+- name: Assert litestream-hermes is active
+  ansible.builtin.assert:
+    that:
+      - litestream_verified.stdout | trim == 'active'
+    fail_msg: "litestream-hermes.service did not reach active state on {{ inventory_hostname }}"
+  when: not ansible_check_mode

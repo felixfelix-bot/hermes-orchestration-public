@@ -1,0 +1,143 @@
+---
+- name: Ensure the exporter SSH key exists
+  ansible.builtin.stat:
+    path: "{{ mt6000_exporter_key }}"
+  register: _mt6000_exporter_key
+  when: mt6000_exporter_enabled | bool
+
+- name: Require the exporter SSH key
+  ansible.builtin.assert:
+    that:
+      - _mt6000_exporter_key.stat.exists
+    fail_msg: >-
+      {{ mt6000_exporter_key }} is missing; the exporter must run as a user
+      that can SSH to root@192.0.2.50.1.
+  when: mt6000_exporter_enabled | bool
+
+- name: Ensure the exporter scripts directory exists
+  ansible.builtin.file:
+    path: "{{ mt6000_exporter_scripts_dir }}"
+    state: directory
+    owner: "{{ mt6000_exporter_user }}"
+    group: "{{ mt6000_exporter_group }}"
+    mode: "0755"
+  when: mt6000_exporter_enabled | bool
+
+- name: Install the MT6000 exporter
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/scripts/fleet/mt6000_exporter.py"
+    dest: "{{ mt6000_exporter_scripts_dir }}/mt6000_exporter.py"
+    owner: "{{ mt6000_exporter_user }}"
+    group: "{{ mt6000_exporter_group }}"
+    mode: "0755"
+  register: mt6000_exporter_script
+  when: mt6000_exporter_enabled | bool
+
+- name: Install the exporter unit
+  ansible.builtin.template:
+    src: mt6000-exporter.service.j2
+    dest: /etc/systemd/system/mt6000-exporter.service
+    owner: root
+    group: root
+    mode: "0644"
+  register: mt6000_exporter_unit
+  when: mt6000_exporter_enabled | bool
+
+- name: Enable the exporter
+  ansible.builtin.systemd:
+    name: mt6000-exporter
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: mt6000_exporter_enabled | bool
+
+- name: Restart the exporter after an update
+  ansible.builtin.systemd:
+    name: mt6000-exporter
+    state: restarted
+  when:
+    - mt6000_exporter_enabled | bool
+    - mt6000_exporter_script.changed or mt6000_exporter_unit.changed
+
+- name: Install the FIPS ingress allow rule for the exporter
+  ansible.builtin.template:
+    src: 50-mt6000-exporter.nft.j2
+    dest: /etc/fips/fips.d/50-mt6000-exporter.nft
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - mt6000_exporter_enabled | bool
+    - mt6000_exporter_manage_fips | bool
+
+- name: Read the live FIPS ingress chain
+  ansible.builtin.command: nft list chain inet fips inbound
+  register: fips_inbound
+  changed_when: false
+  failed_when: false
+  when:
+    - mt6000_exporter_enabled | bool
+    - mt6000_exporter_manage_fips | bool
+
+- name: Allow the exporter through the live FIPS ingress chain
+  ansible.builtin.command: >-
+    nft insert rule inet fips inbound
+    ip6 saddr {{ mt6000_exporter_scrape_source }}/128
+    tcp dport {{ mt6000_exporter_port }} ct state new accept
+  when:
+    - mt6000_exporter_enabled | bool
+    - mt6000_exporter_manage_fips | bool
+    - fips_inbound.rc | default(1) == 0
+    - ("dport " ~ mt6000_exporter_port) not in fips_inbound.stdout
+
+- name: Wait for the exporter listener
+  ansible.builtin.shell: |
+    set -e
+    for i in $(seq 1 30); do
+      ss -lntp 2>/dev/null | grep -q ':{{ mt6000_exporter_port }}' && exit 0
+      sleep 2
+    done
+    exit 1
+  changed_when: false
+  when: mt6000_exporter_enabled | bool
+
+- name: Report the exporter state
+  ansible.builtin.command: systemctl is-active mt6000-exporter
+  register: mt6000_exporter_state
+  changed_when: false
+  when: mt6000_exporter_enabled | bool
+
+- name: Show the exporter state
+  ansible.builtin.debug:
+    msg: "mt6000-exporter: {{ mt6000_exporter_state.stdout }} on port {{ mt6000_exporter_port }}"
+  when: mt6000_exporter_enabled | bool
+
+- name: Retire the exporter when disabled
+  when: not (mt6000_exporter_enabled | bool)
+  block:
+    - name: Stop and disable the legacy exporter
+      ansible.builtin.systemd:
+        name: mt6000-exporter
+        enabled: false
+        state: stopped
+      failed_when: false
+
+    - name: Remove the legacy exporter unit
+      ansible.builtin.file:
+        path: /etc/systemd/system/mt6000-exporter.service
+        state: absent
+
+    - name: Remove the legacy exporter script
+      ansible.builtin.file:
+        path: "{{ mt6000_exporter_scripts_dir }}/mt6000_exporter.py"
+        state: absent
+
+    - name: Remove the legacy FIPS exporter allow file
+      ansible.builtin.file:
+        path: /etc/fips/fips.d/50-mt6000-exporter.nft
+        state: absent
+
+    - name: Reload systemd after removing the exporter
+      ansible.builtin.command: systemctl daemon-reload
+      changed_when: false
+      failed_when: false

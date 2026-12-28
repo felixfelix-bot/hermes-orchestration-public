@@ -1,0 +1,6 @@
+{{ {
+  "dns": fleet_egress_dns_servers,
+  "include_gateway": fleet_egress_dns_include_gateway,
+  "probe_host": fleet_egress_dns_probe_host,
+  "state_file": fleet_egress_dns_state_file,
+} | to_nice_json }}

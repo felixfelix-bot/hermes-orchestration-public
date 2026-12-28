@@ -1,0 +1,83 @@
+---
+# Download + verify ONE GGUF (loop var: llm_file). Resumable via curl -C -;
+# completed bytes are kept, so re-running continues after an interruption.
+- name: Resolve {{ llm_file }} metadata
+  ansible.builtin.set_fact:
+    _llm_meta: >-
+      {{ (_llm_hf.json | selectattr('path', 'equalto', llm_file) | list | first)
+         | default({}) }}
+
+- name: Fail when {{ llm_file }} is not published
+  ansible.builtin.assert:
+    that:
+      - _llm_meta | length > 0
+    fail_msg: "{{ llm_file }} not found in {{ local_llm_llamacpp_gguf_repo }}"
+
+- name: Discard {{ llm_file }} for a forced refetch
+  ansible.builtin.file:
+    path: "{{ local_llm_llamacpp_model_dir }}/{{ llm_file }}"
+    state: absent
+  become: true
+  when: local_llm_llamacpp_force_refetch | bool
+
+- name: Discard the verification marker for {{ llm_file }} (forced refetch)
+  ansible.builtin.file:
+    path: "{{ local_llm_llamacpp_model_dir }}/.{{ llm_file }}.sha256"
+    state: absent
+  become: true
+  when: local_llm_llamacpp_force_refetch | bool
+
+- name: Stat {{ llm_file }}
+  ansible.builtin.stat:
+    path: "{{ local_llm_llamacpp_model_dir }}/{{ llm_file }}"
+  register: _llm_file_stat
+
+- name: Download {{ llm_file }} (resumable)
+  ansible.builtin.command: >-
+    curl -fL --retry 5 --retry-delay 3 -C -
+    -o {{ local_llm_llamacpp_model_dir }}/{{ llm_file }}
+    https://huggingface.co/{{ local_llm_llamacpp_gguf_repo }}/resolve/main/{{ llm_file }}
+  become: true
+  timeout: 21600
+  when: >-
+    not _llm_file_stat.stat.exists
+    or (_llm_file_stat.stat.size | int) <
+       ((_llm_meta.lfs.size | default(_llm_meta.size)) | int)
+
+- name: Check the verification marker for {{ llm_file }}
+  ansible.builtin.stat:
+    path: "{{ local_llm_llamacpp_model_dir }}/.{{ llm_file }}.sha256"
+  register: _llm_marker
+
+- name: Hash {{ llm_file }}
+  ansible.builtin.stat:
+    path: "{{ local_llm_llamacpp_model_dir }}/{{ llm_file }}"
+    checksum_algorithm: sha256
+  register: _llm_hash
+  when: not _llm_marker.stat.exists
+
+- name: Verify {{ llm_file }} size and sha256
+  ansible.builtin.assert:
+    that:
+      - _llm_hash.stat.size | int == ((_llm_meta.lfs.size | default(_llm_meta.size)) | int)
+      - (_llm_hash.stat.checksum | regex_replace('^sha256:', '')) == _llm_meta.lfs.oid
+    fail_msg: "{{ llm_file }} failed size/sha256 verification"
+  when: not _llm_marker.stat.exists
+
+- name: Set ownership on {{ llm_file }}
+  ansible.builtin.file:
+    path: "{{ local_llm_llamacpp_model_dir }}/{{ llm_file }}"
+    owner: "{{ local_llm_llamacpp_user }}"
+    group: "{{ local_llm_llamacpp_user }}"
+    mode: "0644"
+  become: true
+
+- name: Record the verification marker for {{ llm_file }}
+  ansible.builtin.copy:
+    content: "{{ _llm_meta.lfs.oid }}\n"
+    dest: "{{ local_llm_llamacpp_model_dir }}/.{{ llm_file }}.sha256"
+    owner: "{{ local_llm_llamacpp_user }}"
+    group: "{{ local_llm_llamacpp_user }}"
+    mode: "0644"
+  become: true
+  when: not _llm_marker.stat.exists

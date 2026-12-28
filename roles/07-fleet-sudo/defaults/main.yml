@@ -1,0 +1,49 @@
+---
+# 07-fleet-sudo — separate automation identity (Plan Part C).
+#
+# Goal: a stolen OPERATOR key cannot become root. A dedicated `fleet-admin`
+# account owns the NOPASSWD used by Ansible `become`; operator accounts then
+# require a PASSWORD for sudo.
+#
+# INERT BY DEFAULT. Enable `fleet_sudo_enabled` ONLY in a maintenance window,
+# after fleet-admin's public key is committed and after switching the inventory
+# `ansible_user` to fleet-admin. See docs/RUNBOOK-fleet-sudo-separation.md.
+#
+# Migration order (two steps; do NOT switch inventory before step 2 passes):
+#   1. converge with fleet_sudo_enabled=true while Ansible still connects as the
+#      operator user (this creates fleet-admin + its key + the scoped NOPASSWD).
+#   2. switch inventory ansible_user -> fleet-admin, then verify deploy.sh and a
+#      hermes root action.
+fleet_sudo_enabled: false
+
+# The automation account and its authorized key (public key committed as code).
+fleet_sudo_admin_user: fleet-admin
+fleet_sudo_admin_home: "/home/{{ fleet_sudo_admin_user }}"
+fleet_sudo_admin_repo_root: "{{ role_path | dirname | dirname }}"
+fleet_sudo_admin_pubkey_file: "{{ fleet_sudo_admin_repo_root }}/state/fleet/fleet_admin.pub"
+
+# Operator accounts that must REQUIRE a password for sudo once migrated.
+# Evaluated at apply time (step 1), before the ansible_user switch to
+# fleet-admin, so it resolves to the real operator login user per class
+# (fleet on node-a/node-b, debian on the VPS, fleet on the laptops).
+fleet_sudo_operator_users: ["{{ hermes_operator_user }}"]
+
+# Old blanket-NOPASSWD drop-ins to delete (site/cloud-init generated).
+fleet_sudo_remove_dropins:
+  - 90-cloud-init-users
+  - 90-fleet
+  - 90-fleet-hermes
+  - debian-nopasswd
+  - fleet-temp
+
+# Narrow NOPASSWD allowlist for the hermes agent (full sudoers lines). Kept
+# minimal on purpose — only the exact recovery/diagnostic commands the agent
+# runs as root. home_dir is the operator home (per-host); ansible_user is the
+# operator login user. Enumerate nothing beyond what hermes actually calls.
+fleet_sudo_hermes_allow:
+  - "{{ hermes_operator_user }} ALL=(root) NOPASSWD: /usr/bin/bash {{ home_dir }}/.hermes/scripts/disk-cleanup-sudo.sh"
+  - "{{ hermes_operator_user }} ALL=(root) NOPASSWD: /usr/bin/journalctl --vacuum-size=1G"
+  - "{{ hermes_operator_user }} ALL=(root) NOPASSWD: /usr/bin/apt-get autoclean"
+  - "{{ hermes_operator_user }} ALL=(root) NOPASSWD: /usr/bin/apt-get autoremove"
+  - "{{ hermes_operator_user }} ALL=(root) NOPASSWD: /usr/bin/dmesg"
+  - "{{ hermes_operator_user }} ALL=(root) NOPASSWD: /usr/bin/python3 {{ home_dir }}/.hermes/scripts/wifi_profiles_export.py"

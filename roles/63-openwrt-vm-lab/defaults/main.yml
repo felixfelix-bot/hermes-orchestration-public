@@ -1,0 +1,71 @@
+---
+# 63-openwrt-vm-lab — reproducible OpenWrt VM CI lab on a dedicated lab host.
+#
+# Provisions: LVM (root/data), LXD thin pool + NAT bridge, an LXD VM that runs
+# the framework's ephemeral QEMU lab (nested virt), host guards, and the runtime
+# policy. All values are overridable per host (see inventory [lab] vars).
+openwrt_lab_enabled: true
+
+# --- storage -----------------------------------------------------------------
+openwrt_lab_disk: /dev/sda
+openwrt_lab_vg: ubuntu-vg
+openwrt_lab_root_lv: ubuntu-lv
+openwrt_lab_root_lv_size: 150g
+openwrt_lab_data_lv: data
+openwrt_lab_data_lv_size: 512g
+openwrt_lab_data_mount: /data
+
+# --- LXD ---------------------------------------------------------------------
+openwrt_lab_lxd_channel: 5.21/stable
+openwrt_lab_lxd_pool: default
+openwrt_lab_lxd_pool_size: 1TiB
+openwrt_lab_bridge: lxdbr0
+openwrt_lab_bridge_cidr: 10.134.20.1/24
+
+# --- lab VM (nested virt) ----------------------------------------------------
+# Pinned image for reproducibility. Prefer a fingerprint in host vars:
+#   ubuntu:noble   (cloud-images.ubuntu.com)  or images:ubuntu/noble/cloud
+openwrt_lab_vm: router-lab
+openwrt_lab_vm_image: "ubuntu:noble"
+openwrt_lab_vm_memory: 5GiB
+openwrt_lab_vm_cpu: 3
+openwrt_lab_vm_disk: 40GiB
+openwrt_lab_vm_base_snapshot: base
+# Optional: a host holding a provisioned OpenWrt overlay (one that already has
+# curl), reused at bake time by scripts/fleet/openwrt_lab_provision_overlay.sh.
+# Empty = rely on the current baked overlay. Set to the bare lab, e.g.
+# fleet@192.0.2.2.20, to make a from-scratch rebuild durable.
+openwrt_lab_curl_overlay_src: ""
+# The lab OpenWrt overlay MUST contain `curl`: the framework's conftest health
+# check runs `curl` on the router, and the nested guest cannot opkg-install it
+# (no DNS/network + opkg lock). `prepare-image` creates the overlay WITHOUT
+# curl, so the LXD venue then fails with "Backend not reachable at :2121".
+# Ensure curl lands in the overlay at bake time (e.g. provision from the bare
+# lab, or fix the nested-guest DNS so `opkg install curl` works). See
+# docs/PLAN-gateway-driven-lxd-lab-2026-10-06.md (Durability).
+
+# --- framework / lab ---------------------------------------------------------
+openwrt_lab_workdir: /opt/tollgate-virtual-lab
+openwrt_lab_framework_repo: https://github.com/OpenTollGate/physical-router-test-automation.git
+# Pin the framework ref (same as roles 64/65) for reproducibility. The bare lab
+# relies on the inline-backend-deploy patch, which applies cleanly to this ref.
+openwrt_lab_framework_ref: "a09e41c5393773f06761e6d0a9a73995315cd76a"
+openwrt_lab_openwrt_version: "24.10.1"
+openwrt_lab_debian_image_digest: ""        # pin; empty = framework default
+# The fakewallet mint (cdk-mintd) is REQUIRED: without it the backend never
+# reaches a healthy state and every test fails. Empty = not installed (this was
+# the LXD venue's missing dependency; 2026-10-06). Same source as role 64.
+openwrt_lab_cdk_ver: "0.18.0"
+openwrt_lab_cdk_mintd_url: "https://github.com/cashubtc/cdk/releases/download/v{{ openwrt_lab_cdk_ver }}/cdk-mintd-{{ openwrt_lab_cdk_ver }}-x86_64"
+
+# --- runners (registered inside the LXD VM) ----------------------------------
+openwrt_lab_runner_ngitci: true             # primary
+openwrt_lab_runner_github: true             # secondary
+openwrt_lab_runner_concurrency: 1
+
+# --- runtime policy (mirrored into ~/.hermes/bot/openwrt_lab.json) -----------
+openwrt_lab_backends: [go, go-cdk, rust-basic, rust]
+openwrt_lab_tiers: [smoke, critical, extended, all]
+openwrt_lab_default_backend: go
+openwrt_lab_default_tier: smoke
+openwrt_lab_ram_floor_mb: 3500

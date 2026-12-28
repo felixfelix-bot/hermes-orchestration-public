@@ -1,0 +1,11 @@
+[Unit]
+Description=Export + sync the git-backed kanban (ADR-013)
+Documentation=file://%h/hermes-orchestration/docs/PLAN-fleet-interchangeable.md
+
+[Service]
+Type=oneshot
+# Bulk board commits: GATE 2 (legacy class-pattern scan) is unbounded on the
+# ~6.8k task files and hangs the commit. GATE 1 (credential literal) and GATE 3
+# (gitleaks) still run. See hermes-agent AGENTS.md / hooks pitfall.
+Environment=HERMES_LEGACY_PATTERN_SCAN=off
+ExecStart=%h/.hermes/scripts/kanban_git.py sync

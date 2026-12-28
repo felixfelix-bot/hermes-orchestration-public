@@ -1,0 +1,19 @@
+[Unit]
+Description=Shared flat router — active leaseholder (ADR-014)
+Documentation=file://%h/hermes-orchestration/docs/PLAN-fleet-interchangeable.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=HOME=%h
+# Written by roles/50-router-ha: ZAI_PROXY_HOST=<netbird ip>, PORT=9099
+EnvironmentFile=-%h/.config/router-shared.env
+ExecStart=%h/.hermes/hermes-agent/venv/bin/python %h/.hermes/bot/zai_proxy.py
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,8 @@
+---
+# 96-driving-harness — deploy driving-mode policy, OpenCode/pi wrappers, pi
+# runtime/config and the A/B harness on the driving/gateway node.
+pi_version: "0.67.68"
+pi_provider: "flat-router"
+pi_default_model: "tier/fleet-3"
+driving_apply_python: "{{ hermes_home }}/hermes-agent/venv/bin/python"
+fleet_discord_enabled: false

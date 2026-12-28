@@ -1,0 +1,26 @@
+---
+# 70-retrospective — PLACEHOLDER ROLE (intentionally a no-op)
+#
+# The weekly retrospective flow (D-024..D-026: "what worked / what didn't" +
+# a proposed Hermes config diff -> operator approves -> applied) is described
+# in docs/REPORTING.md and docs/ROLES.md, but its tasks are still blocked on
+# the Signal delivery path (see TODO.md -> "70-retrospective delivery").
+#
+# This file exists so that a CLEAN CHECKOUT converges exactly like the live
+# manager host does. git cannot track empty directories, so the live host's
+# empty roles/70-retrospective/tasks/ directory is absent from a fresh clone,
+# and there ansible fails with:
+#
+#     ERROR! The role '70-retrospective' was not found in: <repo>/roles
+#
+# (ansible accepts an empty role directory as a no-op role, so the breakage was
+# invisible on the live host until the clean-env restore test — see
+# tests/clean-env-restore-test.sh.)
+#
+# Implement the real tasks here and delete this placeholder.
+
+- name: Report that the retrospective role is a placeholder
+  ansible.builtin.debug:
+    msg: >-
+      70-retrospective: no tasks implemented yet (blocked on Signal delivery,
+      see docs/ROLES.md) — nothing to do.

@@ -1,0 +1,3 @@
+---
+node-g_netplan_file: /etc/netplan/10-enp0s25.yaml
+node-g_enable_fleet_heartbeat: true

@@ -1,0 +1,202 @@
+---
+# 99-opencode-fleet — install launcher, session index timer, reaper report timer.
+- name: Ensure OpenCode fleet tool directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ opencode_fleet_scripts_dir }}"
+    - "{{ opencode_fleet_bot_dir }}"
+    - "{{ opencode_fleet_home }}/.local/bin"
+    - "{{ opencode_fleet_home }}/.config/systemd/user"
+    - "{{ opencode_session_index_out | dirname }}"
+
+- name: Install OpenCode fleet scripts
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ opencode_fleet_scripts_dir }}/{{ item }}"
+    mode: "0755"
+  loop:
+    - opencode_fleet.py
+    - opencode_session_index.py
+    - opencode_sessions.py
+    - opencode_remote.py
+    - opencode_session_reaper.py
+    - install_opencode_fleet_alias.sh
+  register: of_scripts
+
+- name: Install fleet placement/roster state for session discovery
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/{{ item }}"
+    dest: "{{ opencode_fleet_bot_dir }}/{{ item }}"
+    mode: "0644"
+  loop:
+    - placement.json
+    - nodes.json
+    - roles.json
+  register: of_state
+  failed_when: false
+
+- name: Check for an existing opencode CLI
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ opencode_fleet_home }}/.opencode/bin/opencode"
+    - /usr/bin/opencode
+    - /usr/local/bin/opencode
+    - "{{ opencode_fleet_home }}/.local/bin/opencode"
+  register: of_opencode_bins
+  become: false
+
+- name: Install opencode CLI (self-contained official installer) when absent
+  ansible.builtin.shell:
+    cmd: "curl -fsSL {{ opencode_fleet_cli_installer_url }} | bash"
+    creates: "{{ opencode_fleet_home }}/.opencode/bin/opencode"
+  args:
+    executable: /bin/bash
+  environment:
+    HOME: "{{ opencode_fleet_home }}"
+  become: false
+  when:
+    - opencode_fleet_install_cli | bool
+    - (of_opencode_bins.results | default([]) | selectattr('stat.exists') | list | length) == 0
+  changed_when: true
+  failed_when: false
+  register: of_cli_install
+
+- name: Ensure tmux is installed on fleet nodes
+  ansible.builtin.apt:
+    name: tmux
+    state: present
+    update_cache: false
+  become: true
+  when:
+    - opencode_fleet_install_tmux | bool
+    - ansible_os_family | default('') == 'Debian'
+  failed_when: false
+
+- name: Install OpenCode session index user unit
+  ansible.builtin.copy:
+    dest: "{{ opencode_fleet_home }}/.config/systemd/user/hermes-opencode-session-index.service"
+    mode: "0644"
+    content: |
+      # Managed by role 99-opencode-fleet. Do not hand-edit.
+      [Unit]
+      Description=Build sanitized local OpenCode session index
+      After=network-online.target
+
+      [Service]
+      Type=oneshot
+      Environment=HOME={{ opencode_fleet_home }}
+      ExecStart=/usr/bin/python3 {{ opencode_fleet_scripts_dir }}/opencode_session_index.py \
+        --db {{ opencode_session_index_db }} \
+        --out {{ opencode_session_index_out }} \
+        --node {{ inventory_hostname }}
+  register: of_index_unit
+
+- name: Install OpenCode session index timer
+  ansible.builtin.copy:
+    dest: "{{ opencode_fleet_home }}/.config/systemd/user/hermes-opencode-session-index.timer"
+    mode: "0644"
+    content: |
+      # Managed by role 99-opencode-fleet. Do not hand-edit.
+      [Unit]
+      Description=Refresh local OpenCode session index every {{ opencode_session_index_interval_s }}s
+
+      [Timer]
+      OnBootSec=60
+      OnUnitActiveSec={{ opencode_session_index_interval_s }}
+      AccuracySec=30
+      Persistent=true
+
+      [Install]
+      WantedBy=timers.target
+  register: of_index_timer
+
+- name: Install OpenCode stale-session reaper report unit
+  ansible.builtin.copy:
+    dest: "{{ opencode_fleet_home }}/.config/systemd/user/hermes-opencode-session-reaper.service"
+    mode: "0644"
+    content: |
+      # Managed by role 99-opencode-fleet. Report/dry-run only by default.
+      [Unit]
+      Description=Report stale unattached OpenCode sessions (dry-run)
+      After=network-online.target
+
+      [Service]
+      Type=oneshot
+      Environment=HOME={{ opencode_fleet_home }}
+      ExecStart=/usr/bin/python3 {{ opencode_fleet_scripts_dir }}/opencode_session_reaper.py \
+        --ttl-hours {{ opencode_reaper_ttl_hours }} \
+        --output {{ opencode_fleet_bot_dir }}/opencode_reaper.json
+  register: of_reaper_unit
+
+- name: Install OpenCode stale-session reaper report timer
+  ansible.builtin.copy:
+    dest: "{{ opencode_fleet_home }}/.config/systemd/user/hermes-opencode-session-reaper.timer"
+    mode: "0644"
+    content: |
+      # Managed by role 99-opencode-fleet. Do not hand-edit.
+      [Unit]
+      Description=Report stale OpenCode sessions every {{ opencode_reaper_interval_s }}s
+
+      [Timer]
+      OnBootSec=300
+      OnUnitActiveSec={{ opencode_reaper_interval_s }}
+      AccuracySec=60
+      Persistent=true
+
+      [Install]
+      WantedBy=timers.target
+  register: of_reaper_timer
+
+- name: Reload user systemd (OpenCode fleet units)
+  ansible.builtin.command: systemctl --user daemon-reload
+  when: of_index_unit.changed or of_index_timer.changed or of_reaper_unit.changed or of_reaper_timer.changed
+  changed_when: false
+  failed_when: false
+
+- name: Enable OpenCode session index and reaper timers
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+    scope: user
+  loop:
+    - hermes-opencode-session-index.timer
+    - hermes-opencode-session-reaper.timer
+  failed_when: false
+
+- name: Build the session index once now
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - "{{ opencode_fleet_scripts_dir }}/opencode_session_index.py"
+      - --db
+      - "{{ opencode_session_index_db }}"
+      - --out
+      - "{{ opencode_session_index_out }}"
+      - --node
+      - "{{ inventory_hostname }}"
+  changed_when: false
+  failed_when: false
+
+- name: Install OpenCode fleet shell alias on operator host
+  ansible.builtin.command:
+    argv: >-
+      {{ ['/bin/bash', opencode_fleet_scripts_dir ~ '/install_opencode_fleet_alias.sh']
+         + (['--shadow-opencode'] if (opencode_fleet_shadow_opencode | bool) else []) }}
+  environment:
+    HOME: "{{ opencode_fleet_home }}"
+  when: opencode_fleet_install_alias | bool
+  changed_when: false
+  failed_when: false
+  register: of_alias
+
+- name: Report OpenCode fleet install state
+  ansible.builtin.debug:
+    msg: >-
+      opencode-fleet installed on {{ inventory_hostname }}:
+      alias={{ opencode_fleet_install_alias }} shadow_opencode={{ opencode_fleet_shadow_opencode }};
+      session index -> {{ opencode_session_index_out }}

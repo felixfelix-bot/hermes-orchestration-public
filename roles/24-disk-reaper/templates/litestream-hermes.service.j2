@@ -1,0 +1,14 @@
+[Unit]
+Description=Litestream continuous replication for Hermes control-plane SQLite DBs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/litestream replicate -config %h/.config/litestream/hermes.yml
+Restart=always
+RestartSec=5
+Nice=15
+
+[Install]
+WantedBy=default.target

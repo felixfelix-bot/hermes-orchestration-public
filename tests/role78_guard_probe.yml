@@ -1,0 +1,36 @@
+---
+# Real-ansible-engine regression probe for role 78's share-index guard (t_849783f2).
+#
+# WHY this exists as a playbook rather than only a Python test: the defect was a
+# `when` on a fact whose type comes from ansible's NATIVE templating engine
+# (ansible-core >= 2.19 renders a single-expression `set_fact` to an int). A
+# re-implementation of that engine (even with jinja2.NativeEnvironment) can drift
+# from ansible's; running the role through `ansible-playbook --check` cannot.
+#
+# USAGE (mapped/int node — the failure case that aborted the whole node play):
+#   ansible-playbook -i localhost, -c local tests/role78_guard_probe.yml \
+#       --check -e fleet_node=node-a
+#   -> PLAY RECAP ... failed=0
+#
+# USAGE (node absent from age_key_node_share_index — the control):
+#   ansible-playbook -i localhost, -c local tests/role78_guard_probe.yml \
+#       --check -e fleet_node=some-vps-node
+#   -> PLAY RECAP ... failed=0, both role tasks skipped
+#
+# Before the fix (`when: age_key_share_index | length > 0`) the mapped run died
+# with: "A 'when' expression failed: The filter plugin 'ansible.builtin.length'
+# failed: object of type '_AnsibleTaggedInt' has no len()".
+- name: role 78 share-index guard probe (real ansible engine)
+  hosts: localhost
+  gather_facts: false
+  vars:
+    # Point the share SOURCE at the committed dummy fixtures and the share DEST
+    # at a throwaway path, so the probe touches neither the real share vault nor
+    # /etc. `--check` is still mandatory: this play must never write anything.
+    age_key_share_dir: "{{ playbook_dir }}/age_key_fixture_shares"
+    age_key_dest_dir: /tmp/role78-guard-probe
+    age_key_dest_file: "{{ age_key_dest_dir }}/fleet-age.share"
+  roles:
+    # Path-relative (contains '/') so the probe resolves the role from THIS repo
+    # regardless of the caller's roles_path — no ANSIBLE_ROLES_PATH needed.
+    - ../roles/78-age-key-custody

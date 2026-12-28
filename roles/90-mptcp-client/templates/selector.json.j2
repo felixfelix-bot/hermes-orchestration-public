@@ -1,0 +1,12 @@
+{
+  "server": {{ mptcp_client_server | to_json }},
+  "max_subflows": {{ mptcp_client_max_subflows | int }},
+  "min_ok_providers": {{ mptcp_client_min_ok_providers | int }},
+  "allow_same_class": {{ mptcp_client_allow_same_class | bool | to_json }},
+  "backup_secondary": {{ mptcp_client_backup_secondary | bool | to_json }},
+  "providers": {{ mptcp_client_providers | to_json }},
+  "tls_timeout_s": {{ mptcp_client_tls_timeout_s | int }},
+  "ping_wait_s": {{ mptcp_client_ping_wait_s | int }},
+  "exclude_prefixes": {{ mptcp_client_exclude_prefixes | to_json }},
+  "state_path": {{ (mptcp_client_state_dir ~ '/state.json') | to_json }}
+}

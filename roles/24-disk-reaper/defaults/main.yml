@@ -1,0 +1,47 @@
+---
+# 24-disk-reaper defaults.
+#
+# Fallback free-space thresholds used only when a node has no explicit entry in
+# state/fleet/disk_guard_nodes.json. Derived from the per-node disk reserve so a
+# larger-reserve node acts earlier. Role 24 renders the effective values into
+# ~/.hermes/bot/disk_guard.json.
+disk_warn_gb: "{{ [30, (fleet_disk_reserve_gb | default(10) | int) + 20] | max }}"
+disk_critical_gb: "{{ [15, (fleet_disk_reserve_gb | default(10) | int) + 5] | max }}"
+# Cold-data offload store for this node. Reuses the external store adopted by
+# role 13 (fleet_external_store_path, e.g. /mnt/cw-store). Offload is enabled
+# only where fleet_external_store is true; the guard still runs its safe reclaim.
+disk_offload_store_mount: "{{ fleet_external_store_path | default('/mnt/cw-store') }}"
+disk_offload_store_enabled: "{{ fleet_external_store | default(false) }}"
+# Fail closed if the store is not a real mount with its sentinel present.
+disk_offload_store_sentinel: ".cw-store"
+
+# ── Safe-tier reclaim (2026-11-22, PLAN-local-llm-inkling §4) ───────────────
+# Opt-in and dry-run by default: nothing is deleted until the operator flips
+# both flags. Only regenerable data is touched (see tasks/reclaim.yml).
+disk_reclaim_enabled: false
+disk_reclaim_dry_run: true
+disk_reclaim_root: "/"
+disk_reclaim_journal_max: "200M"
+disk_reclaim_snap_retain: 2
+disk_reclaim_apt_autoremove: true
+disk_reclaim_build_caches: true
+
+# ── Control-plane restic backup (HA H-06/H-07) ──────────────────────────────
+# Local restic repo on the control-plane host; replicas are space-separated
+# restic repo URLs copied after each backup (e.g. the offline SSD repo).
+control_plane_backup_primary: "/data/fleet-store/restic"
+control_plane_backup_replicas: ""
+control_plane_backup_extra_paths: ""
+control_plane_backup_extra_excludes: ""
+
+# ── A5 continuous SQLite replication (Litestream, node-f; pilot 2026-12-27) ─────
+# Pinned release + checksum (matches upstream checksums.txt for v0.5.21).
+litestream_version: "0.5.21"
+litestream_sha256: "c6bf22d41d4d33a1b7bdcab72babba74f412d20b3404ac4079dd32902c914cb6"
+litestream_download_url: "https://github.com/benbjohnson/litestream/releases/download/v{{ litestream_version }}/litestream-{{ litestream_version }}-linux-x86_64.tar.gz"
+litestream_replica_root: "/data/fleet-store/litestream"
+litestream_dbs:
+  - path: "{{ hermes_home }}/profiles/manager/state.db"
+    replica: "{{ litestream_replica_root }}/manager-state.db"
+  - path: "{{ hermes_home }}/bot/fleet_coordinator.db"
+    replica: "{{ litestream_replica_root }}/fleet_coordinator.db"

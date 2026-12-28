@@ -1,0 +1,48 @@
+---
+# 19-ops-identity tasks (idempotent, secret-safe).
+- name: Ensure the ops key directory exists
+  ansible.builtin.file:
+    path: "{{ ops_key_dir }}"
+    state: directory
+    mode: "0700"
+  when: ops_identity_enabled | bool
+
+- name: Install the ops-identity generator
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/make_ops_identity.py"
+    dest: "{{ scripts_dir }}/make_ops_identity.py"
+    mode: "0755"
+  when: ops_identity_enabled | bool
+
+- name: Generate the Hermes ops identity (idempotent)
+  ansible.builtin.command: >-
+    {{ ops_python }} {{ scripts_dir }}/make_ops_identity.py {{ ops_node }} {{ ops_key_dir }}
+  register: ops_gen
+  changed_when: "'generated' in ops_gen.stdout"
+  when: ops_identity_enabled | bool
+  no_log: true
+
+- name: Lock down the ops key files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    mode: "0600"
+  loop:
+    - "{{ ops_nsec_path }}"
+    - "{{ ops_npub_path }}"
+  when: ops_identity_enabled | bool
+
+- name: Read any existing hermes_ops.json
+  ansible.builtin.slurp:
+    src: "{{ bot_dir }}/hermes_ops.json"
+  register: ops_json_raw
+  failed_when: false
+  when: ops_identity_enabled | bool
+
+- name: Record node_nsec in hermes_ops.json
+  ansible.builtin.copy:
+    dest: "{{ bot_dir }}/hermes_ops.json"
+    mode: "0600"
+    content: >-
+      {{ (ops_json_raw.content | default('') | b64decode | from_json if (ops_json_raw.content is defined and (ops_json_raw.content | length) > 0) else {})
+         | combine({'node_nsec': ops_nsec_path}) | to_nice_json }}
+  when: ops_identity_enabled | bool

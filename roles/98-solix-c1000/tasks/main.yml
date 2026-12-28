@@ -1,0 +1,155 @@
+---
+- name: Restrict this role to the Bluetooth collector host (node-f)
+  ansible.builtin.assert:
+    that:
+      - inventory_hostname == 'node-f'
+    when: solix_c1000_enabled | bool
+
+- name: Ensure SOLIX collector directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ solix_c1000_user }}"
+    group: "{{ solix_c1000_group }}"
+    mode: "0755"
+  loop:
+    - "{{ solix_c1000_services_dir }}"
+    - "{{ solix_c1000_state_file | dirname }}"
+    - "{{ solix_c1000_venv | dirname }}"
+    - "{{ solix_c1000_home }}/.config/systemd/user"
+  when: solix_c1000_enabled | bool
+
+- name: Install the SOLIX BLE collector
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/scripts/fleet/solix_collector.py"
+    dest: "{{ solix_c1000_services_dir }}/solix_collector.py"
+    owner: "{{ solix_c1000_user }}"
+    group: "{{ solix_c1000_group }}"
+    mode: "0755"
+  register: solix_c1000_collector
+  when: solix_c1000_enabled | bool
+
+- name: Create the SOLIX collector virtualenv
+  ansible.builtin.command:
+    cmd: "python3 -m venv {{ solix_c1000_venv }}"
+    creates: "{{ solix_c1000_venv }}/bin/python"
+  when: solix_c1000_enabled | bool
+
+- name: Install SOLIX collector Python dependencies (bleak + cryptography)
+  ansible.builtin.command:
+    cmd: "{{ solix_c1000_venv }}/bin/pip install -q bleak cryptography"
+    creates: "{{ solix_c1000_venv }}/.solix-deps-installed"
+  register: solix_c1000_pip
+  when: solix_c1000_enabled | bool
+
+- name: Mark SOLIX collector Python dependencies installed
+  ansible.builtin.file:
+    path: "{{ solix_c1000_venv }}/.solix-deps-installed"
+    state: touch
+    mode: "0644"
+  when:
+    - solix_c1000_enabled | bool
+    - solix_c1000_pip is changed
+
+- name: Install the SOLIX collector user unit
+  ansible.builtin.template:
+    src: solix-collector.service.j2
+    dest: "{{ solix_c1000_home }}/.config/systemd/user/solix-collector.service"
+    owner: "{{ solix_c1000_user }}"
+    group: "{{ solix_c1000_group }}"
+    mode: "0644"
+  register: solix_c1000_collector_unit
+  when: solix_c1000_enabled | bool
+
+- name: Start and enable the SOLIX collector
+  ansible.builtin.systemd:
+    name: solix-collector.service
+    scope: user
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: solix_c1000_enabled | bool
+
+- name: Restart the SOLIX collector after an update
+  ansible.builtin.systemd:
+    name: solix-collector.service
+    scope: user
+    state: restarted
+    daemon_reload: true
+  when:
+    - solix_c1000_enabled | bool
+    - solix_c1000_collector is changed or solix_c1000_collector_unit is changed
+
+- name: Install the prebuilt cvm-solix ContextVM bundle
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/services/cvm-solix/dist-server.js"
+    dest: "{{ solix_c1000_services_dir }}/cvm-solix.js"
+    owner: "{{ solix_c1000_user }}"
+    group: "{{ solix_c1000_group }}"
+    mode: "0644"
+  register: solix_c1000_cvm_src
+  when: solix_c1000_enabled | bool
+
+- name: Install the cvm-solix user unit
+  ansible.builtin.template:
+    src: cvm-solix.service.j2
+    dest: "{{ solix_c1000_home }}/.config/systemd/user/cvm-solix.service"
+    owner: "{{ solix_c1000_user }}"
+    group: "{{ solix_c1000_group }}"
+    mode: "0644"
+  register: solix_c1000_cvm_unit
+  when: solix_c1000_enabled | bool
+
+- name: Start and enable the cvm-solix ContextVM service
+  ansible.builtin.systemd:
+    name: cvm-solix.service
+    scope: user
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: solix_c1000_enabled | bool
+
+- name: Restart cvm-solix after an update
+  ansible.builtin.systemd:
+    name: cvm-solix.service
+    scope: user
+    state: restarted
+    daemon_reload: true
+  when:
+    - solix_c1000_enabled | bool
+    - solix_c1000_cvm_src is changed or solix_c1000_cvm_unit is changed
+
+- name: Install the SOLIX FIPS ingress allow rule fragment
+  ansible.builtin.template:
+    src: 50-solix-collector.nft.j2
+    dest: "/etc/fips/fips.d/50-solix-collector.nft"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  when:
+    - solix_c1000_enabled | bool
+    - solix_c1000_manage_fips | bool
+
+- name: Read the live FIPS ingress chain
+  ansible.builtin.command: nft list chain inet fips inbound
+  register: solix_c1000_fips_inbound
+  changed_when: false
+  failed_when: false
+  become: true
+  when:
+    - solix_c1000_enabled | bool
+    - solix_c1000_manage_fips | bool
+
+- name: Allow node-c to scrape the SOLIX collector on the live FIPS chain
+  ansible.builtin.command:
+    cmd: >-
+      nft insert rule inet fips inbound
+      ip6 saddr {{ solix_c1000_scrape_source }}
+      tcp dport {{ solix_c1000_metrics_port }} ct state new accept
+  become: true
+  when:
+    - solix_c1000_enabled | bool
+    - solix_c1000_manage_fips | bool
+    - solix_c1000_fips_inbound.rc | default(1) == 0
+    - ('dport ' ~ solix_c1000_metrics_port) not in (solix_c1000_fips_inbound.stdout | default(''))

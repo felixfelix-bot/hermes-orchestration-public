@@ -1,0 +1,35 @@
+---
+# 87-zram — memory & temp-space hygiene. Idempotent; every optional layer is
+# gated by its own flag, so a host that opts into nothing is a strict no-op.
+#
+# Layer order matters: zram first (the cheap win), then the disk backstop, then
+# /tmp, then the build scratch that /tmp would otherwise absorb, then ageing and
+# finally the guard that watches all of it.
+
+- name: zram compressed swap
+  ansible.builtin.import_tasks: zram.yml
+  tags: [zram]
+
+- name: swap-file backstop
+  ansible.builtin.import_tasks: swap.yml
+  tags: [swap]
+
+- name: /tmp placement
+  ansible.builtin.import_tasks: tmp.yml
+  tags: [tmp]
+
+- name: build scratch off the RAM disk
+  ansible.builtin.import_tasks: tmpdir.yml
+  tags: [tmpdir]
+
+- name: tmpfiles ageing
+  ansible.builtin.import_tasks: cleanup.yml
+  tags: [cleanup]
+
+- name: usage guard
+  ansible.builtin.import_tasks: guard.yml
+  tags: [guard]
+
+- name: verification
+  ansible.builtin.import_tasks: verify.yml
+  tags: [verify, never]

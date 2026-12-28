@@ -1,0 +1,10 @@
+[Unit]
+Description=Reclaim disk/inodes in the git-backed kanban repo (gc + stale-lock cleanup)
+Documentation=file://%h/hermes-orchestration/docs/PLAN-recurrence-prevention.md
+
+[Service]
+Type=oneshot
+# Bulk board commits: GATE 2 (legacy class-pattern scan) is unbounded on the
+# ~6.8k task files and hangs. GATE 1/3 still run. See role 51-kanban-git.
+Environment=HERMES_LEGACY_PATTERN_SCAN=off
+ExecStart=%h/.hermes/scripts/kanban_git.py maintenance

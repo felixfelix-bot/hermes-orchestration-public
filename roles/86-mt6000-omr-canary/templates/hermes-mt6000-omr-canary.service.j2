@@ -1,0 +1,10 @@
+[Unit]
+Description=MT6000 OMR Shadowsocks-2022 auth canary
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User={{ mt6000_omr_canary_user }}
+ExecStart=/usr/bin/python3 {{ mt6000_omr_canary_script_path }} --json --host {{ mt6000_omr_canary_host }} --key {{ mt6000_omr_canary_key }} --status-file {{ mt6000_omr_canary_status_file }}
+TimeoutStartSec={{ mt6000_omr_canary_timeout_s }}

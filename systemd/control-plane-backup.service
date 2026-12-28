@@ -1,0 +1,13 @@
+[Unit]
+Description=Hermes control-plane restic backup + replication
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=%h
+EnvironmentFile=-%h/.config/hermes/control-plane-backup.env
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/control-plane-backup.py --json
+TimeoutStartSec=3600
+Nice=19
+CPUWeight=10

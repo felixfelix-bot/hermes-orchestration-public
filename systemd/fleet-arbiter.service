@@ -1,0 +1,10 @@
+[Unit]
+Description=Hermes fleet arbiter (symmetric remediation)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/fleet_arbiter.py --apply
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/fleet_lkg.py maybe-good
+Environment=HOME=%h

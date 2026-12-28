@@ -1,0 +1,106 @@
+---
+# 05-local-llm — on-box Ollama.
+#
+# 2026-10-12 (pr/retire-local-inference): on-box local inference is RETIRED by
+# default. No tier falls back to a local model, and the manager must never run
+# on an underpowered on-box model. With this false the role STOPS + MASKS the
+# `ollama` service, disables the zai_proxy ollama fallback, and removes the
+# local-only `local-secure` profile (frees ~23% RAM on a small box). Set true
+# only to deliberately restore the local lane.
+ollama_local_enabled: false
+
+# ── Capacity-gated pinned model (2026-11-22) ────────────────────────────────
+# When `local_llm_models` is non-empty this role deploys an explicitly pinned
+# model set on hosts that pass a capacity gate. Empty (the default) keeps the
+# legacy RAM-tier block, which is itself retired unless the flag above is set.
+local_llm_models: []
+local_llm_min_ram_gb: 26          # the pinned model needs ~22-24 GiB resident
+local_llm_min_available_gb: 20    # MemAvailable at converge time, not MemTotal
+local_llm_min_disk_gb: 40         # 20 GB blob + KV/runtime headroom
+local_llm_root: "/"
+local_llm_ollama_version: ""      # pin OLLAMA_VERSION for reproducibility
+local_llm_vulkan: true
+local_llm_ctx: 8192               # the model ships 1M; cap it here
+local_llm_kv_cache_type: q8_0
+local_llm_keep_alive: "5m"
+local_llm_requires_gpu: false
+# The legacy RAM-tier branch must be opted into EXPLICITLY. Without this, an
+# enabled flag + an empty pin (e.g. the `managers` play, whose host is
+# localhost) would silently install a deepseek-r1 tier model.
+local_llm_legacy_tiers: false
+# A fetch-only run needs disk, not RAM headroom. With this false the gate skips
+# the MemAvailable check (the total-RAM and disk checks still apply).
+local_llm_require_available_ram: true
+
+# ── Backend selection (2026-11-23) ──────────────────────────────────────────
+# none | ollama | llamacpp.
+# Ollama 0.40.17 ships the pinned model as MLX-only (Apple silicon) and refuses
+# on x86 with "requires MLX support"; llama.cpp b12600+ runs the GGUF. The
+# default is INERT so a full playbook.yml converge on `managers` (= localhost)
+# never builds or downloads 16 GB by accident.
+local_llm_backend: "none"
+
+# Optional: set the CPU governor via a small systemd unit for inference
+# (e.g. "performance"). Empty leaves the system's power policy alone.
+local_llm_cpu_governor: ""
+
+# Optional firmware power profile written by the governor unit (e.g.
+# "performance"). The kernel's platform_profile can cap the power budget
+# independently of the cpufreq governor.
+local_llm_platform_profile: ""
+
+# llama.cpp backend
+local_llm_llamacpp_tag: "b12600"          # GitHub 'latest' (v1.0.0) predates support
+local_llm_llamacpp_repo: "https://github.com/ggml-org/llama.cpp"
+local_llm_llamacpp_dir: "/opt/llama.cpp"
+local_llm_llamacpp_model_dir: "/var/lib/llamacpp/models"
+local_llm_llamacpp_user: "llamacpp"
+local_llm_llamacpp_groups: ["render", "video"]
+local_llm_llamacpp_host: "127.0.0.1"
+local_llm_llamacpp_port: 8080
+local_llm_llamacpp_ngl: "auto"
+local_llm_llamacpp_ctx: "{{ local_llm_ctx }}"
+# 4P + 8E + 2LPE: 8 threads beats 14 (hyperthread contention on a 30 GB box).
+local_llm_llamacpp_threads: 8
+local_llm_llamacpp_parallel: 1
+local_llm_llamacpp_jobs: "{{ ansible_facts['processor_vcpus'] | default(8) }}"
+local_llm_llamacpp_extra_args: ""
+# Build backend. Vulkan is the default (Intel/AMD iGPU). Set cuda: true for an
+# NVIDIA eGPU/dGPU; the operator must install the CUDA toolkit first (the role
+# does not pull a ~3 GB SDK).
+local_llm_llamacpp_cuda: false
+local_llm_llamacpp_cmake_flags: >-
+  -DCMAKE_BUILD_TYPE=Release
+  -DGGML_VULKAN={{ 'OFF' if (local_llm_llamacpp_cuda | bool) else 'ON' }}
+  -DGGML_CUDA={{ 'ON' if (local_llm_llamacpp_cuda | bool) else 'OFF' }}
+local_llm_llamacpp_gguf_repo: "unsloth/Inkling-2-Mini-GGUF"
+local_llm_llamacpp_gguf_file: "Inkling-2-Mini-UD-Q4_K_M.gguf"   # 16.61 GB
+local_llm_llamacpp_mmproj: true
+local_llm_llamacpp_mmproj_file: "mmproj-F16.gguf"               # 0.64 GB (vision)
+# Pre-rendered optional ExecStart fragments. Ansible enables Jinja trim_blocks,
+# so a line ENDING in a block tag loses the following newline — the first unit
+# rendered as `--threads 14Restart=on-failure`. Expressions are unaffected.
+local_llm_llamacpp_mmproj_arg: >-
+  {{ ('--mmproj ' ~ local_llm_llamacpp_model_dir ~ '/' ~ local_llm_llamacpp_mmproj_file)
+     if (local_llm_llamacpp_mmproj | bool) else '' }}
+local_llm_llamacpp_extra_arg: "{{ local_llm_llamacpp_extra_args | default('') }}"
+# mmap for a fast load, mlock so the kernel cannot reclaim the weights. Live
+# 2026-11-24: an unlocked 9 GB model sat at 72 MB RSS and re-read from disk.
+local_llm_llamacpp_load_mode: "mmap+mlock"
+local_llm_llamacpp_load_mode_arg: >-
+  {{ ('--load-mode ' ~ local_llm_llamacpp_load_mode)
+     if (local_llm_llamacpp_load_mode | default('')) else '' }}
+# Appended to the governor unit's ExecStart (expression, so trim_blocks can't
+# eat the newline).
+local_llm_platform_profile_cmd: >-
+  {{ ('; [ -w /sys/firmware/acpi/platform_profile ] && echo ' ~ local_llm_platform_profile ~ ' > /sys/firmware/acpi/platform_profile')
+     if (local_llm_platform_profile | default('')) else '' }}
+# Recovery path: a right-sized but corrupt blob is skipped by the size check and
+# would fail the hash forever. Set true to discard + re-download the artifacts.
+local_llm_llamacpp_force_refetch: false
+
+# The lane has a runtime to deploy on this host.
+local_llm_configured: >-
+  {{ (local_llm_backend | default('none')) == 'llamacpp'
+     or ((local_llm_backend | default('none')) == 'ollama'
+         and (local_llm_models | default([]) | length > 0)) }}

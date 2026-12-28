@@ -1,0 +1,15 @@
+---
+# Public, non-production demonstration. It is deliberately limited to localhost
+# and writes no credentials or provider configuration.
+- name: Hermes public reference localhost demonstration
+  hosts: hermes_example
+  gather_facts: false
+  tasks:
+    - name: Assert that example mode is explicit
+      ansible.builtin.assert:
+        that:
+          - hermes_example_mode | bool
+          - router_example_lanes.local_stub.enabled | bool == false
+    - name: Display non-sensitive sample configuration
+      ansible.builtin.debug:
+        msg: "Example lane {{ router_example_lanes.local_stub.model }} is disabled; no provider is contacted."

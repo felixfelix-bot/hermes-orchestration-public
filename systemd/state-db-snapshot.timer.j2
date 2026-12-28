@@ -1,0 +1,12 @@
+[Unit]
+Description=Snapshot Hermes profile state.db every {{ (state_db_snapshot_interval_s // 60) if state_db_snapshot_interval_s >= 60 else 1 }} min
+Documentation=file://%h/hermes-orchestration/docs/PLAN-disk-budget-iac.md
+
+[Timer]
+OnBootSec=240
+OnUnitActiveSec={{ state_db_snapshot_interval_s }}
+AccuracySec=30
+RandomizedDelaySec=90
+
+[Install]
+WantedBy=timers.target

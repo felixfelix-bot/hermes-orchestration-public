@@ -1,0 +1,12 @@
+---
+- name: Reload user systemd
+  command: systemctl --user daemon-reload
+  listen: dispatch-reload
+  changed_when: false
+  failed_when: false
+
+- name: Restart node-local CI concurrency timer
+  command: systemctl --user restart fleet-ci-concurrency.timer
+  listen: dispatch-reload
+  changed_when: false
+  failed_when: false

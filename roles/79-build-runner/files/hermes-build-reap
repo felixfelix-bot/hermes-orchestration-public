@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# hermes-build-reap — remove abandoned /srv/hermes-build/<label> stages.
+#
+# Why: build-offload.sh cleans up its own stage on EXIT, but a controller killed
+# mid-dispatch (reboot, OOM, ssh drop) leaves the whole rsynced tree behind —
+# node_modules included. Left alone those accumulate until the disk probe drops
+# the runner (the probe requires >15 GiB free), at which point dispatch silently
+# falls back onto the loaded Hermes host, which is the failure this whole lane
+# exists to prevent.
+#
+# Usage: hermes-build-reap [root] [age-minutes]
+#
+# Safety: the reaper takes the SAME flock the builds serialize on, non-blocking.
+# If a build is in flight it cannot take the lock and exits without deleting
+# anything, so an active stage is never reaped mid-build. `.lock` is skipped
+# (find -type d only matches the label directories).
+set -euo pipefail
+root="${1:-/srv/hermes-build}"
+age="${2:-720}"
+
+[ -d "$root" ] || exit 0
+
+# A held lock means a build is running somewhere in this root: come back later.
+if ! flock -n "$root/.lock" true 2>/dev/null; then
+  exit 0
+fi
+
+find "$root" -mindepth 1 -maxdepth 1 -type d -mmin +"$age" -print0 \
+  | xargs -0 -r rm -rf --

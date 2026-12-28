@@ -1,0 +1,7 @@
+[Unit]
+Description=Alert on cron executions claimed-but-not-started or dead runs
+Documentation=file://%h/hermes-orchestration/docs/PLAN-recurrence-prevention.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/cron_liveness_watchdog.py --quiet --alert

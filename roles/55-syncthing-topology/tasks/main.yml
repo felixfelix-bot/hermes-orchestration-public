@@ -1,0 +1,66 @@
+---
+# 55-syncthing-topology — enforce mesh isolation via the Syncthing REST API.
+# See defaults/main.yml for the device-ID groups.
+- name: Retire the Syncthing user unit where the mesh is no longer used
+  ansible.builtin.systemd:
+    name: syncthing
+    enabled: false
+    state: stopped
+    masked: true
+    scope: user
+  when: syncthing_retired | default(false)
+
+- name: Classify node (local metered mesh vs VPS mesh)
+  ansible.builtin.set_fact:
+    syncthing_is_local: "{{ (fleet_node | default('')) in syncthing_local_nodes }}"
+  when: not (syncthing_retired | default(false))
+
+- name: Derive forbidden IDs (the *other* mesh) and internet policy
+  ansible.builtin.set_fact:
+    syncthing_forbid: "{{ syncthing_mesh_vps if syncthing_is_local else syncthing_mesh_local }}"
+    syncthing_disable_internet: "{{ syncthing_is_local }}"
+  when: not (syncthing_retired | default(false))
+
+- name: Install the topology script
+  ansible.builtin.copy:
+    src: "{{ syncthing_script }}"
+    dest: "{{ scripts_dir }}/syncthing_topology.py"
+    mode: "0755"
+  when: not (syncthing_retired | default(false))
+
+- name: Enforce Syncthing topology
+  ansible.builtin.command: >-
+    python3 {{ scripts_dir }}/syncthing_topology.py
+    {% for d in syncthing_forbid %}--forbid {{ d }} {% endfor %}
+    {% if syncthing_disable_internet %}--disable-internet{% endif %} --json
+  become: true
+  become_method: sudo
+  register: syncthing_enforce
+  changed_when: >-
+    ('"delete-device"' in syncthing_enforce.stdout) or
+    ('"disable-internet"' in syncthing_enforce.stdout)
+  failed_when: syncthing_enforce.rc not in [0, 1]
+  when: not (syncthing_retired | default(false))
+
+# KeePass retirement (PLAN-secret-authority-local, F): the "Hermes Secrets Vault"
+# folder only existed to replicate the .kdbx vault. It is now a liability (it
+# replicated the age key), so role 55 ensures it is absent. Idempotent: a 200
+# delete only fires while the folder still exists.
+- name: Retire the obsolete 'secrets' Syncthing folder
+  ansible.builtin.shell: |
+    set -u
+    cfg="$HOME/.local/state/syncthing/config.xml"
+    [ -f "$cfg" ] || { echo "secrets-folder=no-syncthing"; exit 0; }
+    key=$(grep -oE '<apikey>[^<]+' "$cfg" | sed 's/<apikey>//')
+    port=$(grep -oE '<address>127.0.0.1:[0-9]+' "$cfg" | head -1 | grep -oE '[0-9]+$')
+    [ -n "$key" ] && [ -n "$port" ] || { echo "secrets-folder=no-api"; exit 0; }
+    code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE \
+      -H "X-API-Key: $key" "http://127.0.0.1:$port/rest/config/folders/secrets")
+    echo "secrets-folder-delete-http=$code"
+    rm -rf "$HOME/.hermes/secrets/.stfolder"
+  args:
+    executable: /bin/bash
+  register: syncthing_retire_secrets
+  changed_when: "'secrets-folder-delete-http=200' in syncthing_retire_secrets.stdout"
+  failed_when: false
+  when: not (syncthing_retired | default(false))

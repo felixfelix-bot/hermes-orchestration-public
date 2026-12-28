@@ -1,0 +1,67 @@
+### df -B1 /
+/dev/nvme0n1p2 249792131072 205627875328 31400939520  87% /
+### df -h /
+/dev/nvme0n1p2  233G  192G   30G  87% /
+### now
+2026-09-20T21:24:19+0200
+
+### safe-tier candidate dirs (bytes via du -sb)
+       1823218  /home/fleet/.bun/install/cache
+        ABSENT  /home/fleet/.cache/uv
+        ABSENT  /home/fleet/.cache/pip
+        ABSENT  /home/fleet/.npm/_cacache
+        ABSENT  /home/fleet/.cargo/registry/cache
+        ABSENT  /home/fleet/.cache/pre-commit
+        ABSENT  /home/fleet/.cache/virtualenv
+        ABSENT  /home/fleet/.rustup/tmp
+        ABSENT  /home/fleet/go/pkg/mod
+        ABSENT  /home/fleet/.gradle
+        ABSENT  /home/fleet/.cache/typescript
+        ABSENT  /home/fleet/.cache/deno
+     147927947  /home/fleet/.cache/huggingface
+        ABSENT  /home/fleet/.cache/ms-playwright
+        ABSENT  /home/fleet/.cache/go-build
+     114629147  /home/fleet/.cache/opencode
+
+### ad-hoc Go cache override dirs in $HOME
+    3674858934  /home/fleet/.gocache-t9fbe
+     118914047  /home/fleet/.gotmp-t9fbe
+go env overrides (config):
+GOCACHE=/home/fleet/.gocache-t9fbe
+GOTMPDIR=/home/fleet/.gotmp-t9fbe
+
+### state.db corruption-copy census (gates.json/skill pattern)
+count: 0
+
+### orphaned git temp pack files
+(count: 0)
+
+### stale git index.lock (>60 min old)
+
+### docker
+-- dangling volumes:
+-- all volumes:
+DRIVER    VOLUME NAME
+local     buildx_buildkit_local0_state
+local     ea313c4d619daec0b2284dddd1d162c709604bb5abe46154ec326bbd7dbd35a8
+local     mt00-spike_mt00-postgres-data
+-- system df:
+TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE
+Images          5         4         4.627GB   2.534GB (54%)
+Containers      4         4         8.371kB   0B (0%)
+Local Volumes   3         3         125.2MB   0B (0%)
+Build Cache     13        0         67.54MB   67.54MB
+
+### Rust target/ dirs >= 1 GiB
+(scan complete)
+
+### containers + gateway health
+omniroute	Up 4 days (healthy)
+mt00-postgres	Up 4 days (healthy)
+mt00-redis	Up 4 days (healthy)
+buildx_buildkit_local0	Up 4 days
+active
+
+### tmpfs /tmp (RAM-backed: NOT rootfs reclaim)
+tmpfs          3760713728 3014299648 746414080  81% /tmp
+PROBE-DONE

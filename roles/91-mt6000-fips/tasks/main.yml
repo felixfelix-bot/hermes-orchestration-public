@@ -1,0 +1,96 @@
+---
+# 91-mt6000-fips — read-only preflight by default; apply is gated.
+#
+# OpenWrt: no Python on the target, so every task uses `raw`. The config is
+# rendered on the controller and written with base64, never with `copy`.
+
+- name: Preflight — read the MT6000 FIPS config/service/memory (redacted)
+  ansible.builtin.raw: |
+    echo "== config =="
+    sed -E 's/(nsec|private|secret)[^:]*:.*/\1: <redacted>/I' {{ mt6000_fips_config_path }} 2>/dev/null || echo no-config
+    echo "== inline_nsec =="
+    grep -qE '^[[:space:]]*nsec:' {{ mt6000_fips_config_path }} 2>/dev/null && echo inline-nsec || echo no-inline-nsec
+    echo "== procs =="
+    ps | grep "[f]ips" || echo no-fips-process
+    echo "== autostart =="
+    ls /etc/rc.d/S*{{ mt6000_fips_service }} 2>/dev/null || echo no-fips-autostart
+    echo "== mem =="
+    free -m | head -2
+    cat /proc/loadavg
+  register: _mt6000_fips_pre
+  changed_when: false
+  check_mode: false
+
+- name: Show the preflight (read-back, not PLAY RECAP)
+  ansible.builtin.debug:
+    var: _mt6000_fips_pre.stdout_lines
+
+- name: Refuse a config apply without peers
+  ansible.builtin.assert:
+    that:
+      - mt6000_fips_peers | length > 0
+    fail_msg: >-
+      mt6000_fips_peers is empty. Capture the live peers from the preflight
+      and set them in host_vars/mt6000.yml before applying the config.
+  when:
+    - mt6000_fips_apply | bool
+    - mt6000_fips_apply_config | bool
+
+- name: Refuse a config apply when the live config carries an inline nsec
+  ansible.builtin.assert:
+    that:
+      - "'inline-nsec' not in _mt6000_fips_pre.stdout"
+    fail_msg: >-
+      The live fips.yaml contains an inline nsec. Refusing to replace it with
+      a persistent-key config without an explicit identity migration.
+  when:
+    - mt6000_fips_apply | bool
+    - mt6000_fips_apply_config | bool
+
+- name: Back up and write the FIPS config
+  when:
+    - mt6000_fips_apply | bool
+    - mt6000_fips_apply_config | bool
+  block:
+    - name: Render the config on the controller
+      ansible.builtin.set_fact:
+        _mt6000_fips_cfg: "{{ lookup('template', 'fips.yaml.j2') }}"
+
+    - name: Back up the live config and write the rendered one
+      ansible.builtin.raw: |
+        set -eu
+        cp -a {{ mt6000_fips_config_path }} {{ mt6000_fips_config_path }}.bak-$(date +%Y%m%dT%H%M%S) 2>/dev/null || true
+        umask 077
+        echo '{{ _mt6000_fips_cfg | b64encode }}' | base64 -d > {{ mt6000_fips_config_path }}.new
+        mv {{ mt6000_fips_config_path }}.new {{ mt6000_fips_config_path }}
+      changed_when: true
+
+- name: Set the FIPS service state
+  when:
+    - mt6000_fips_apply | bool
+    - mt6000_fips_apply_service | bool
+  block:
+    - name: Stop and disable FIPS
+      ansible.builtin.raw: "/etc/init.d/{{ mt6000_fips_service }} stop; /etc/init.d/{{ mt6000_fips_service }} disable"
+      when: not (mt6000_fips_enabled | bool)
+      timeout: 30
+      changed_when: true
+
+    - name: Enable and restart FIPS
+      ansible.builtin.raw: "/etc/init.d/{{ mt6000_fips_service }} enable; /etc/init.d/{{ mt6000_fips_service }} restart"
+      when: mt6000_fips_enabled | bool
+      timeout: 30
+      changed_when: true
+
+- name: Verify the post-state (read-back)
+  ansible.builtin.raw: |
+    echo "== procs =="; ps | grep "[f]ips" || echo no-fips-process
+    echo "== autostart =="; ls /etc/rc.d/S*{{ mt6000_fips_service }} 2>/dev/null || echo no-fips-autostart
+    echo "== mem =="; free -m | head -2; cat /proc/loadavg
+  register: _mt6000_fips_post
+  changed_when: false
+  check_mode: false
+
+- name: Show the post-state (read-back)
+  ansible.builtin.debug:
+    var: _mt6000_fips_post.stdout_lines

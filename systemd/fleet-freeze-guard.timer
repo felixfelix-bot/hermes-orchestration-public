@@ -1,0 +1,11 @@
+[Unit]
+Description=Run fleet freeze guard every 2 minutes
+
+[Timer]
+OnBootSec=4min
+OnUnitActiveSec=2min
+AccuracySec=15
+Persistent=true
+
+[Install]
+WantedBy=timers.target

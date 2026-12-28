@@ -1,0 +1,11 @@
+---
+# 44-resource-pressure-kalman (ADR-003): installs the Kalman resource-pressure
+# predictor engine. Sampling cadence is owned by role 23-state-health's
+# `fleet-resource-collector.timer` (see docs/PLAN-kalman-all-nodes.md).
+#
+# The gateway's resource-aware (smart) dispatcher imports
+# `multi_resource_kalman` (MultiResourceKalmanPredictor); without it dispatch
+# falls back and logs "resource Kalman unavailable". node-f (2026-10-13) was
+# missing the engine entirely because role 44 had never converged there, so the
+# import must be proven — and its failure is fatal, not a warning.
+kalman_dispatch_required: true

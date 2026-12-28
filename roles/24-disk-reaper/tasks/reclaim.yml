@@ -1,0 +1,141 @@
+---
+# Safe-tier disk reclaim (2026-11-22, PLAN-local-llm-inkling §4).
+#
+# Regenerable data only: journals, package caches, old snap revisions and build
+# caches. It NEVER touches model blobs, fleet state, unpushed repos, or
+# reports/ (which feeds role 24's offload tier).
+#
+# Gated by disk_reclaim_enabled (default false). With disk_reclaim_dry_run
+# (default true) it only reports what it WOULD do.
+
+- name: Safe-tier disk reclaim
+  when: disk_reclaim_enabled | bool
+  block:
+    - name: Measure free space before reclaim
+      ansible.builtin.command: df -BG --output=avail {{ disk_reclaim_root }}
+      register: _reclaim_before
+      changed_when: false
+      check_mode: false
+
+    - name: Measure journal usage before reclaim
+      ansible.builtin.command: journalctl --disk-usage
+      register: _reclaim_journal_before
+      changed_when: false
+      check_mode: false
+      failed_when: false
+
+    - name: Detect reclaim tooling
+      ansible.builtin.shell: |
+        for t in go uv npm pip3 pip snap; do
+          command -v "$t" >/dev/null 2>&1 && echo "$t"
+        done
+        exit 0
+      register: _reclaim_tools
+      changed_when: false
+      check_mode: false
+
+    - name: Reclaim plan (dry run)
+      ansible.builtin.debug:
+        msg:
+          - "free before: {{ _reclaim_before.stdout_lines[-1] }}"
+          - "journal: {{ _reclaim_journal_before.stdout | default('unknown') }} -> cap {{ disk_reclaim_journal_max }}"
+          - "snap: keep {{ disk_reclaim_snap_retain }} revisions"
+          - "caches: apt{{ ', go' if 'go' in _reclaim_tools.stdout_lines else '' }}{{ ', uv' if 'uv' in _reclaim_tools.stdout_lines else '' }}{{ ', npm' if 'npm' in _reclaim_tools.stdout_lines else '' }}{{ ', pip' if ('pip3' in _reclaim_tools.stdout_lines or 'pip' in _reclaim_tools.stdout_lines) else '' }}"
+      when: disk_reclaim_dry_run | bool
+
+    - name: Apply the reclaim
+      when: not (disk_reclaim_dry_run | bool)
+      block:
+        - name: Ensure the journald drop-in directory exists
+          ansible.builtin.file:
+            path: /etc/systemd/journald.conf.d
+            state: directory
+            mode: "0755"
+          become: true
+
+        - name: Cap journald disk usage
+          ansible.builtin.copy:
+            dest: /etc/systemd/journald.conf.d/99-hermes-retention.conf
+            content: |
+              # Managed by role 24-disk-reaper (disk_reclaim). Do not hand-edit.
+              [Journal]
+              SystemMaxUse={{ disk_reclaim_journal_max }}
+              SystemMaxFileSize=50M
+            mode: "0644"
+          become: true
+          notify: restart journald
+
+        - name: Vacuum the journal to the configured cap
+          ansible.builtin.command: journalctl --vacuum-size={{ disk_reclaim_journal_max }}
+          become: true
+          register: _reclaim_vacuum
+          changed_when: "'Vacuuming done' in (_reclaim_vacuum.stdout | default(''))"
+
+        - name: Clean the apt package cache
+          ansible.builtin.apt:
+            clean: true
+          become: true
+          # apt-get clean always reports changed; it is not a real state change.
+          changed_when: false
+
+        - name: Remove orphaned packages and old kernels
+          ansible.builtin.apt:
+            autoremove: true
+            purge: true
+          become: true
+          when: disk_reclaim_apt_autoremove | bool
+
+        - name: Keep only {{ disk_reclaim_snap_retain }} snap revisions
+          ansible.builtin.command: snap set system refresh.retain={{ disk_reclaim_snap_retain }}
+          become: true
+          when: "'snap' in _reclaim_tools.stdout_lines"
+          changed_when: false
+
+        - name: Remove disabled snap revisions
+          ansible.builtin.shell: |
+            set -o pipefail
+            snap list --all | awk '/disabled/{print $1, $3}' |
+              while read -r name rev; do snap remove "$name" --revision="$rev"; done
+          become: true
+          when: "'snap' in _reclaim_tools.stdout_lines"
+          register: _reclaim_snap
+          changed_when: "'removed' in (_reclaim_snap.stdout | default(''))"
+          failed_when: false
+
+        - name: Trim the Go build cache
+          ansible.builtin.command: go clean -cache
+          when:
+            - disk_reclaim_build_caches | bool
+            - "'go' in _reclaim_tools.stdout_lines"
+          changed_when: false
+
+        - name: Prune the uv cache
+          ansible.builtin.command: uv cache prune
+          when:
+            - disk_reclaim_build_caches | bool
+            - "'uv' in _reclaim_tools.stdout_lines"
+          changed_when: false
+
+        - name: Clean the npm cache
+          ansible.builtin.command: npm cache clean --force
+          when:
+            - disk_reclaim_build_caches | bool
+            - "'npm' in _reclaim_tools.stdout_lines"
+          changed_when: false
+
+        - name: Purge the pip cache
+          ansible.builtin.command: "{{ 'pip3' if ('pip3' in _reclaim_tools.stdout_lines) else 'pip' }} cache purge"
+          when:
+            - disk_reclaim_build_caches | bool
+            - ("pip3" in _reclaim_tools.stdout_lines) or ("pip" in _reclaim_tools.stdout_lines)
+          changed_when: false
+
+        - name: Measure free space after reclaim
+          ansible.builtin.command: df -BG --output=avail {{ disk_reclaim_root }}
+          register: _reclaim_after
+          changed_when: false
+          check_mode: false
+
+        - name: Reclaim summary
+          ansible.builtin.debug:
+            msg: "disk reclaim: {{ _reclaim_before.stdout_lines[-1] }} -> {{ _reclaim_after.stdout_lines[-1] }} free"

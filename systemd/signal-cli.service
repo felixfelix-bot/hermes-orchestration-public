@@ -1,0 +1,25 @@
+[Unit]
+Description=signal-cli HTTP daemon (for Hermes signal platform)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# --trust-new-identities always: a group member re-registering (or repairing a
+# Signal account) changes their safety number; the default `on-first-use` keeps
+# the new key UNTRUSTED, so every group send fails IDENTITY_FAILURE and the
+# bot's replies never land (cashu.sms, 2026-10-05). The fleet bot is a shared
+# rail in operator-controlled groups, so trust key changes automatically.
+# Tradeoff: silently accepts safety-number changes (MITM risk); revert to
+# `on-first-use` if the group membership is not trusted.
+ExecStart=%h/.local/bin/signal-cli --trust-new-identities always daemon --http 127.0.0.1:8080
+Environment=HOME=%h
+Environment=JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64
+Environment=PATH=/usr/lib/jvm/java-25-openjdk-amd64/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Reconcile the managed local-LAN SSH UFW exception
+Documentation=file:///usr/local/lib/hermes/reconcile_dynamic_lan_ssh.py
+After=NetworkManager.service network-online.target fips.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/lib/hermes/reconcile_dynamic_lan_ssh.py --discover --{{ 'enforce' if hardening_dynamic_lan_ssh_enforce | bool else 'observe' }} --allowed-interface {{ hardening_dynamic_lan_ssh_interfaces | join(' --allowed-interface ') }} --min-prefix {{ hardening_dynamic_lan_ssh_min_prefixlen }} --max-prefix {{ hardening_dynamic_lan_ssh_max_prefixlen }} --port {{ hardening_dynamic_lan_ssh_port }} --state-file {{ hardening_dynamic_lan_ssh_state_dir }}/rule.json

@@ -1,0 +1,12 @@
+[Unit]
+Description=hermes: drain the pending root-side approval queue ({{ approval_queue_drain_calendar }})
+
+[Timer]
+# Rendered by role 49-approval-queue from defaults, so the cadence is a converge
+# knob rather than a literal that silently drifts from the docs.
+OnCalendar={{ approval_queue_drain_calendar }}
+RandomizedDelaySec={{ approval_queue_drain_jitter_s }}
+Persistent=true
+
+[Install]
+WantedBy=timers.target

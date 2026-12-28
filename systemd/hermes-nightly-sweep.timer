@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Hermes nightly upkeep sweep at 02:00 local (off-peak)
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+AccuracySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

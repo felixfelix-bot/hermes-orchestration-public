@@ -1,0 +1,17 @@
+# Managed by Ansible — role 92-fleet-agent. Do not edit in place.
+#
+# Cadence = the swap/bandwidth sampling window: consecutive ticks are the delta
+# source for the RATE signals, so the interval is a telemetry parameter, not
+# just a schedule.
+[Unit]
+Description=Publish fleet telemetry + heartbeat every {{ fleet_agent_interval_s }}s
+
+[Timer]
+OnBootSec={{ fleet_agent_interval_s }}
+OnUnitActiveSec={{ fleet_agent_interval_s }}
+AccuracySec=15
+RandomizedDelaySec=20
+Persistent=true
+
+[Install]
+WantedBy=timers.target

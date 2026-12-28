@@ -1,0 +1,122 @@
+---
+# 41-signal-buzz-bridge — Signal <-> Buzz group bridge (D-135).
+# Before this role the bridge was only installed by scripts/fleet/setup_buzz_hermes.sh,
+# so a rebuilt node silently lost the operator/Research-group mirror. Now it is a
+# first-class role: an inventory line + fleet_signal_bridge_enabled=true is enough.
+- name: Ensure bot dir
+  file: { path: "{{ bot_dir }}", state: directory, mode: "0755" }
+
+- name: Require the bridge nsec (registered signal-cli + manager profile keys)
+  stat: { path: "{{ home_dir }}/.hermes/profiles/manager/keys/buzz_bridge_nsec.txt" }
+  register: bridge_nsec
+  when: fleet_signal_bridge_enabled | default(false) | bool
+  failed_when: false
+
+- name: Warn when the bridge nsec is missing
+  debug:
+    msg: >-
+      WARNING: buzz_bridge_nsec.txt not found — the Signal<->Buzz bridge will not
+      start. Register signal-cli / mint the bridge identity first.
+  when:
+    - fleet_signal_bridge_enabled | default(false) | bool
+    - not (bridge_nsec.stat.exists | default(false))
+
+# `nak` (nostr CLI) is a hard dependency of the bridge — the Buzz/strfry
+# transport shells out to it. Install the pinned release when absent.
+- name: Ensure local bin dir exists
+  file: { path: "{{ home_dir }}/.local/bin", state: directory, mode: "0755" }
+
+- name: Check for nak (nostr CLI)
+  stat: { path: "{{ home_dir }}/.local/bin/nak" }
+  register: nak_bin
+  when: fleet_signal_bridge_enabled | default(false) | bool
+
+- name: Install nak (bridge nostr transport)
+  get_url:
+    url: "https://github.com/fiatjaf/nak/releases/download/{{ nak_version }}/nak-{{ nak_version }}-linux-{{ nak_arch }}"
+    dest: "{{ home_dir }}/.local/bin/nak"
+    mode: "0755"
+  when:
+    - fleet_signal_bridge_enabled | default(false) | bool
+    - not (nak_bin.stat.exists | default(false))
+  notify: signal-buzz-reload
+
+- name: Deploy Signal<->Buzz bridge
+  copy:
+    src: "{{ repo_dir }}/scripts/engine/buzz_signal_bridge.py"
+    dest: "{{ bot_dir }}/buzz_signal_bridge.py"
+    mode: "0755"
+    backup: yes
+  when: fleet_signal_bridge_enabled | default(false) | bool
+  notify: signal-buzz-reload
+
+- name: Render pair config (versioned state/fleet/buzz_signal_bridge.json)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/buzz_signal_bridge.json"
+    dest: "{{ bot_dir }}/buzz_signal_bridge.json"
+    mode: "0644"
+    backup: yes
+  when: fleet_signal_bridge_enabled | default(false) | bool
+  notify: signal-buzz-reload
+
+- name: Install Signal<->Buzz bridge unit
+  copy:
+    src: "{{ repo_dir }}/systemd/buzz-signal-bridge.service"
+    dest: "{{ home_dir }}/.config/systemd/user/buzz-signal-bridge.service"
+    mode: "0644"
+  when: fleet_signal_bridge_enabled | default(false) | bool
+  notify: signal-buzz-reload
+
+- name: Enable + start Signal<->Buzz bridge
+  command: systemctl --user enable --now buzz-signal-bridge.service
+  when: fleet_signal_bridge_enabled | default(false) | bool
+  changed_when: false
+  failed_when: false
+
+- name: Signal bridge status
+  command: systemctl --user is-active buzz-signal-bridge.service
+  register: sbstat
+  when: fleet_signal_bridge_enabled | default(false) | bool
+  changed_when: false
+  failed_when: false
+
+- name: Signal bridge report
+  debug:
+    msg: "signal<->buzz bridge: {{ sbstat.stdout | default('n/a') }}"
+  when: fleet_signal_bridge_enabled | default(false) | bool
+
+# ── D-135: signal-cli/gateway health watchdog (idle-only restart) ────────────
+- name: Install signal-cli/gateway watchdog
+  copy:
+    src: "{{ repo_dir }}/scripts/engine/signal_cli_watchdog.py"
+    dest: "{{ hermes_home }}/scripts/signal_cli_watchdog.py"
+    mode: "0755"
+  when: fleet_signal_bridge_enabled | default(false) | bool
+  notify: signal-buzz-reload
+
+- name: Install signal-cli/gateway watchdog units
+  copy:
+    src: "{{ repo_dir }}/systemd/signal-cli-watchdog.{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/signal-cli-watchdog.{{ item }}"
+    mode: "0644"
+  loop: [service, timer]
+  when: fleet_signal_bridge_enabled | default(false) | bool
+  notify: signal-buzz-reload
+
+- name: Enable + start signal-cli/gateway watchdog timer
+  command: systemctl --user enable --now signal-cli-watchdog.timer
+  when: fleet_signal_bridge_enabled | default(false) | bool
+  changed_when: false
+  failed_when: false
+
+- name: Watchdog status
+  command: systemctl --user is-active signal-cli-watchdog.timer
+  register: wdstat
+  when: fleet_signal_bridge_enabled | default(false) | bool
+  changed_when: false
+  failed_when: false
+
+- name: Watchdog report
+  debug:
+    msg: "signal-cli watchdog timer: {{ wdstat.stdout | default('n/a') }}"
+  when: fleet_signal_bridge_enabled | default(false) | bool

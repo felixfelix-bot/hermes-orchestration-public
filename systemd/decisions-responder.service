@@ -1,0 +1,14 @@
+[Unit]
+Description=Operator decisions responder (Buzz operator-decisions) — D-128
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u %h/.hermes/scripts/decisions_responder.py
+Environment=HOME=%h
+Restart=on-failure
+RestartSec=20
+
+[Install]
+WantedBy=default.target

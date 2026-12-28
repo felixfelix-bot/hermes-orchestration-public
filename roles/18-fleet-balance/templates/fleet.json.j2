@@ -1,0 +1,12 @@
+{
+ "node": "{{ fleet_node | default(inventory_hostname) }}",
+ "role": "{{ fleet_role | default('hermes') }}",
+ "peers": [{% for h in (groups['hermes'] | default(groups['fleet'] | default([]))) if h != inventory_hostname %}{{ "," if not loop.first }}
+  {"name": "{{ hostvars[h].fleet_node | default(h) }}",
+   "hosts": {{ (hostvars[h].fleet_hosts | default(hostvars[h].ansible_host | default(''))).split(',') | select | list | to_json }},
+   "user": "{{ hostvars[h].hermes_operator_user }}",
+   "key": "{{ hostvars[h].fleet_mesh_key | default(fleet_mesh_key | default('~/.ssh/id_fleet')) }}"}
+{% endfor %}
+ ],
+ "caps": {{ fleet_caps_json | default('{}') | trim }}
+}

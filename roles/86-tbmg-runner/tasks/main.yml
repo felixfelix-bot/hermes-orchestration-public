@@ -1,0 +1,196 @@
+---
+# 86-tbmg-runner — register the TBMG Trust Pipeline runner and give it a
+# least-privilege path to the router-bench gateway.
+
+- name: Assert a Debian/Ubuntu host
+  ansible.builtin.assert:
+    that: ["ansible_facts['os_family'] == 'Debian'"]
+    fail_msg: "86-tbmg-runner supports Debian/Ubuntu only."
+
+- name: Locate the repo root (works from a worktree too)
+  ansible.builtin.set_fact:
+    tbmg_repo_root: "{{ role_path | dirname | dirname }}"
+
+- name: Load the fleet roster
+  ansible.builtin.set_fact:
+    tbmg_nodes: "{{ (lookup('file', tbmg_repo_root ~ '/state/fleet/nodes.json') | from_json).nodes }}"
+
+- name: Resolve the gateway's SSH user from the roster (data-driven)
+  ansible.builtin.set_fact:
+    tbmg_gateway_ssh_user: >-
+      {{ (tbmg_nodes | selectattr('id', 'equalto', tbmg_runner_gateway_host)
+          | list | first).ssh_user }}
+
+# ── dedicated, per-machine gateway key ──────────────────────────────────────
+- name: Ensure the SSH dir exists
+  ansible.builtin.file:
+    path: "{{ tbmg_runner_gateway_key | dirname }}"
+    state: directory
+    owner: "{{ tbmg_runner_user }}"
+    mode: "0700"
+  become: true
+  # staging: must exist under --check too (ordering dependency)
+  check_mode: false
+
+- name: Generate the dedicated gateway keypair (per-machine)
+  ansible.builtin.command:
+    argv:
+      - ssh-keygen
+      - -q
+      - -t
+      - ed25519
+      - -N
+      - ""
+      - -C
+      - "tbmg-runner@{{ inventory_hostname }}"
+      - -f
+      - "{{ tbmg_runner_gateway_key }}"
+    creates: "{{ tbmg_runner_gateway_key }}"
+  become: true
+  become_user: "{{ tbmg_runner_user }}"
+
+- name: Read the dedicated gateway public key
+  ansible.builtin.slurp:
+    src: "{{ tbmg_runner_gateway_key }}.pub"
+  register: tbmg_gw_pub
+  become: true
+  # keygen does not run under --check, so there is nothing to read yet
+  when: not ansible_check_mode
+
+- name: Publish the gateway public key for the authorization play
+  ansible.builtin.set_fact:
+    tbmg_gateway_pubkey: "{{ tbmg_gw_pub.content | b64decode | trim }}"
+  when: not ansible_check_mode
+
+- name: Install the dedicated gateway SSH alias
+  ansible.builtin.blockinfile:
+    path: "{{ tbmg_runner_gateway_key | dirname }}/config"
+    create: true
+    owner: "{{ tbmg_runner_user }}"
+    mode: "0600"
+    marker: "# {mark} ANSIBLE MANAGED tbmg gateway"
+    block: |
+      Host {{ tbmg_runner_gateway_host }}
+          HostName {{ tbmg_runner_gateway_host }}.fips
+          User {{ tbmg_gateway_ssh_user }}
+          IdentityFile {{ tbmg_runner_gateway_key }}
+          IdentitiesOnly yes
+          AddressFamily inet6
+          StrictHostKeyChecking accept-new
+          ConnectTimeout 10
+  become: true
+
+# ── GitHub Actions runner ───────────────────────────────────────────────────
+- name: Check whether the runner is already configured
+  ansible.builtin.stat:
+    path: "{{ tbmg_runner_dir }}/.runner"
+  register: tbmg_runner_configured
+
+# An operator-supplied token (minted by an account WITH repo admin, or read
+# from a secret store) takes precedence: the controller's gh account is not
+# guaranteed to have repo-admin on the target module.
+- name: Mint a runner registration token via the controller's gh auth
+  ansible.builtin.command:
+    argv:
+      - gh
+      - api
+      - -X
+      - POST
+      - "repos/{{ tbmg_runner_repo }}/actions/runners/registration-token"
+      - --jq
+      - .token
+  delegate_to: localhost
+  become: false
+  run_once: true
+  register: tbmg_reg_token_mint
+  changed_when: false
+  no_log: true
+  when:
+    - not tbmg_runner_configured.stat.exists
+    - (tbmg_registration_token | default('') | length) == 0
+
+- name: Select the registration token (operator-supplied wins)
+  ansible.builtin.set_fact:
+    tbmg_reg_token: >-
+      {{ tbmg_registration_token
+         if (tbmg_registration_token | default('') | length) > 0
+         else (tbmg_reg_token_mint.stdout | default('')) }}
+  when: not tbmg_runner_configured.stat.exists
+  no_log: true
+
+- name: Ensure the runner directory exists
+  ansible.builtin.file:
+    path: "{{ tbmg_runner_dir }}"
+    state: directory
+    owner: "{{ tbmg_runner_user }}"
+    mode: "0755"
+  become: true
+  # staging: must exist under --check too (ordering dependency)
+  check_mode: false
+
+- name: Download the pinned actions-runner release (checksum verified)
+  ansible.builtin.get_url:
+    url: "{{ tbmg_runner_url }}"
+    dest: "{{ tbmg_runner_dir }}/{{ tbmg_runner_tarball }}"
+    checksum: "sha256:{{ tbmg_runner_sha256 }}"
+    owner: "{{ tbmg_runner_user }}"
+    mode: "0644"
+  become: true
+  # staging: stage the package under --check too (ordering dependency)
+  check_mode: false
+
+- name: Extract the runner package
+  ansible.builtin.unarchive:
+    src: "{{ tbmg_runner_dir }}/{{ tbmg_runner_tarball }}"
+    dest: "{{ tbmg_runner_dir }}"
+    remote_src: true
+    creates: "{{ tbmg_runner_dir }}/config.sh"
+  become: true
+  # staging: extract under --check too (ordering dependency)
+  check_mode: false
+
+- name: Configure the runner (unattended, replace-on-rerun)
+  ansible.builtin.command:
+    argv:
+      - ./config.sh
+      - --url
+      - "https://github.com/{{ tbmg_runner_repo }}"
+      - --token
+      - "{{ tbmg_reg_token }}"
+      - --name
+      - "{{ tbmg_runner_name }}"
+      - --labels
+      - "{{ tbmg_runner_labels }}"
+      - --work
+      - "{{ tbmg_runner_dir }}/_work"
+      - --unattended
+      - --replace
+    chdir: "{{ tbmg_runner_dir }}"
+    creates: "{{ tbmg_runner_dir }}/.runner"
+  become: true
+  become_user: "{{ tbmg_runner_user }}"
+  no_log: true
+
+- name: Install the runner systemd service
+  ansible.builtin.command:
+    argv: ["./svc.sh", "install", "{{ tbmg_runner_user }}"]
+    chdir: "{{ tbmg_runner_dir }}"
+  register: tbmg_svc_install
+  changed_when: "'already installed' not in tbmg_svc_install.stdout"
+  become: true
+
+- name: Ensure the runner service is started
+  ansible.builtin.command:
+    argv: ["./svc.sh", "start"]
+    chdir: "{{ tbmg_runner_dir }}"
+  register: tbmg_svc_start
+  changed_when: "'already' not in tbmg_svc_start.stdout"
+  become: true
+
+- name: Add the runner user to the docker group (container builds)
+  ansible.builtin.user:
+    name: "{{ tbmg_runner_user }}"
+    groups: "{{ tbmg_runner_docker_group }}"
+    append: true
+  become: true
+  when: tbmg_runner_docker_group | length > 0

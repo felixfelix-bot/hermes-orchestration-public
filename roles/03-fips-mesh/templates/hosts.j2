@@ -1,0 +1,11 @@
+# Managed by Ansible — role 03-fips-mesh. Do not edit in place.
+# Private fleet hostname -> npub map for .fips resolution.
+# The upstream package ships a PUBLIC test-mesh roster here; we deliberately
+# replace it with the fleet roster only.
+{% for n in fips_nodes %}
+{% if n.fips_npub is defined and n.fips_npub %}{{ n.id }} {{ n.fips_npub }}
+{% endif %}
+{% endfor %}
+{% for p in fips_policy.external_peers | default([]) %}
+{{ p.alias }} {{ p.npub }}
+{% endfor %}

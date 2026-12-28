@@ -1,0 +1,137 @@
+---
+# 83-repo-consolidation — deploy the repo-consolidation driver fleet-wide and
+# schedule it on the manager. Closes the gap role 82 leaves: 82 REAPS merged
+# branches; nothing consolidated unmerged work to the default branch.
+#
+# The review lane is the sole approver; the job only merges PRs it approved with
+# green CI. Conflicts are quarantined + reported, never force-merged.
+
+- name: Ensure repo-consolidation script dirs exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop: "{{ repo_consolidation_dirs }}"
+  loop_control: { label: "{{ item }}" }
+  when: repo_consolidation_enabled | bool
+
+- name: Install repo-consolidation scripts (fleet + cron script dirs)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item[0] }}"
+    dest: "{{ item[1] }}/{{ item[0] }}"
+    mode: "0755"
+  loop: "{{ repo_consolidation_scripts | product(repo_consolidation_dirs) | list }}"
+  loop_control: { label: "{{ item[0] }} -> {{ item[1] }}" }
+  when: repo_consolidation_enabled | bool
+
+- name: Install repo-consolidation config (board->repo scope + modes)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/repo_consolidation.yaml"
+    dest: "{{ hermes_home }}/bot/repo_consolidation.yaml"
+    mode: "0644"
+  when: repo_consolidation_enabled | bool
+
+- name: Resolve the operator uid (fact-free; read-only so --check is honest)
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ repo_consolidation_user }}"
+  when: repo_consolidation_enabled | bool
+
+- name: Install repo-consolidation systemd service units
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/roles/83-repo-consolidation/files/{{ item }}"
+    dest: "{{ repo_consolidation_user_systemd_dir }}/{{ item }}"
+    mode: "0644"
+  loop:
+    - repo-consolidation-archive.service
+    - repo-consolidation-reap.service
+  when: repo_consolidation_timer_enabled | bool
+
+- name: Install repo-consolidation systemd timer units
+  ansible.builtin.template:
+    src: "{{ repo_dir }}/roles/83-repo-consolidation/templates/{{ item.src }}"
+    dest: "{{ repo_consolidation_user_systemd_dir }}/{{ item.dest }}"
+    mode: "0644"
+  loop:
+    - { src: repo-consolidation-archive.timer.j2, dest: repo-consolidation-archive.timer }
+    - { src: repo-consolidation-reap.timer.j2, dest: repo-consolidation-reap.timer }
+  when: repo_consolidation_timer_enabled | bool
+
+- name: Reload systemd user units
+  ansible.builtin.command: systemctl --user daemon-reload
+  environment:
+    XDG_RUNTIME_DIR: "{{ repo_consolidation_runtime_dir }}"
+  changed_when: false
+  when: repo_consolidation_timer_enabled | bool
+
+- name: Enable repo-consolidation timers
+  ansible.builtin.command: "systemctl --user enable --now {{ item }}"
+  loop:
+    - repo-consolidation-archive.timer
+    - repo-consolidation-reap.timer
+  environment:
+    XDG_RUNTIME_DIR: "{{ repo_consolidation_runtime_dir }}"
+  changed_when: false
+  when: repo_consolidation_timer_enabled | bool
+
+- name: Install consolidation-surface service unit
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/roles/83-repo-consolidation/files/consolidation-surface.service"
+    dest: "{{ repo_consolidation_user_systemd_dir }}/consolidation-surface.service"
+    mode: "0644"
+  when: repo_consolidation_surface_enabled | bool
+
+- name: Install consolidation-surface timer unit
+  ansible.builtin.template:
+    src: "{{ repo_dir }}/roles/83-repo-consolidation/templates/consolidation-surface.timer.j2"
+    dest: "{{ repo_consolidation_user_systemd_dir }}/consolidation-surface.timer"
+    mode: "0644"
+  when: repo_consolidation_surface_enabled | bool
+
+- name: Reload systemd user units (consolidation surface)
+  ansible.builtin.command: systemctl --user daemon-reload
+  environment:
+    XDG_RUNTIME_DIR: "{{ repo_consolidation_runtime_dir }}"
+  changed_when: false
+  when: repo_consolidation_surface_enabled | bool
+
+- name: Enable consolidation-surface timer
+  ansible.builtin.command: systemctl --user enable --now consolidation-surface.timer
+  environment:
+    XDG_RUNTIME_DIR: "{{ repo_consolidation_runtime_dir }}"
+  changed_when: false
+  when: repo_consolidation_surface_enabled | bool
+
+- name: Register repo-consolidation cron (daily, idempotent)
+  ansible.builtin.script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name repo-consolidation
+    --script repo-consolidation.sh --schedule '{{ repo_consolidation_schedule }}'
+    --deliver local --jitter 10 --create-if-missing --hermes-bin {{ hermes_bin }}
+    --hermes-home {{ cron_hermes_home }}
+  environment:
+    REPO_CONSOLIDATION_MODE: "{{ repo_consolidation_mode }}"
+  register: repo_consolidation_cron
+  changed_when: "'created' in (repo_consolidation_cron.stdout | default(''))"
+  failed_when: false
+  when: repo_consolidation_enabled | bool
+
+- name: Repo-consolidation status
+  ansible.builtin.debug:
+    msg: "repo-consolidation: {{ repo_consolidation_cron.stdout | default('skipped') }}"
+  when: repo_consolidation_enabled | bool
+
+- name: Register credential-guard cron (daily, idempotent)
+  ansible.builtin.script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name credential-guard
+    --script credential-guard.sh --schedule '{{ credential_guard_schedule }}'
+    --deliver local --jitter 10 --create-if-missing --hermes-bin {{ hermes_bin }}
+    --hermes-home {{ cron_hermes_home }}
+  register: credential_guard_cron
+  changed_when: "'created' in (credential_guard_cron.stdout | default(''))"
+  failed_when: false
+  when: credential_guard_enabled | bool
+
+- name: Credential-guard status
+  ansible.builtin.debug:
+    msg: "credential-guard: {{ credential_guard_cron.stdout | default('skipped') }}"
+  when: credential_guard_enabled | bool

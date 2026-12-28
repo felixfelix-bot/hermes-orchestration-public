@@ -1,0 +1,167 @@
+---
+# 72-hermes-runtime-uniform — converge ~/.hermes/hermes-agent to ONE layout.
+#
+# Handles the observed fleet deviations:
+#   * standard git checkout of the fork (node-a)          -> fast-forward
+#   * git checkout tracking upstream / diverged (node-e)      -> quarantine + reset
+#   * non-git pip-vendored runtime with only a venv (node-b)  -> git init in place
+#
+# Uses a SHALLOW fetch (--depth=1): the full history is ~1.5G and times out on
+# slow worker links. The venv is never destroyed; a dirty/diverged tree is
+# quarantined (head + status + patch) before the checkout is hard-set.
+
+# node-e runs a newer upstream line (v0.21.5) whose managed Python cannot load the
+# fork runtime (v0.20.0). Excluded until the fork is rebased forward or its env
+# is reconciled; see host_vars/node-e.yml.
+- name: Skip nodes excluded from runtime uniformity
+  ansible.builtin.meta: end_host
+  when: runtime_uniform_exclude | default(false) | bool
+
+- name: Stat the runtime dir, its git metadata, and the venv
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ hermes_agent_dir }}"
+    - "{{ hermes_agent_dir }}/.git"
+    - "{{ hermes_agent_dir }}/venv"
+  register: hru_stat
+  changed_when: false
+
+- name: Fail when the runtime dir is absent
+  ansible.builtin.fail:
+    msg: >-
+      {{ hermes_agent_dir }} is missing. Install Hermes (setup-hermes.sh) on this
+      node before converging the runtime.
+  when: not hru_stat.results[0].stat.exists
+
+# --- 1. Ensure a git repo with the fork remote ------------------------------
+- name: Ensure the runtime is a git repo with the fork remote
+  ansible.builtin.shell: |
+    set -eu
+    cd "{{ hermes_agent_dir }}"
+    if [ ! -d .git ]; then
+      git init -q
+      echo INIT
+    fi
+    if git remote get-url fork >/dev/null 2>&1; then
+      git remote set-url fork "{{ hermes_agent_fork_url }}"
+    else
+      git remote add fork "{{ hermes_agent_fork_url }}"
+    fi
+  args:
+    executable: /bin/bash
+  register: hru_remote
+  changed_when: "'INIT' in hru_remote.stdout"
+
+# Shallow-fetch only repos that are already shallow. A full repo (e.g. the
+# primary) must NOT be converted: --depth=1 there needs shallow.lock, which
+# collides with the gateway/state-sync's git activity, and the primary needs its
+# full history.
+- name: Fetch the fork ref
+  ansible.builtin.shell: |
+    set -eu
+    cd "{{ hermes_agent_dir }}"
+    if [ -f .git/shallow ]; then DEPTH="--depth=1"; else DEPTH=""; fi
+    git fetch $DEPTH --no-tags fork "{{ hermes_agent_fork_ref }}"
+  args:
+    executable: /bin/bash
+  register: hru_fetch
+  retries: 3
+  delay: 20
+  until: hru_fetch.rc == 0
+  changed_when: false
+
+# --- 2. Converge to fork/main, quarantining anything that would be lost ------
+- name: Converge the checkout to fork/main
+  ansible.builtin.shell: |
+    set -eu
+    cd "{{ hermes_agent_dir }}"
+    target="fork/{{ hermes_agent_fork_ref }}"
+    prev="$(git rev-parse --verify HEAD 2>/dev/null || echo NONE)"
+    new="$(git rev-parse --verify "$target")"
+    if [ "$prev" = "$new" ] && [ -z "$(git status --porcelain --untracked-files=no)" ]; then
+      echo "IN_SYNC $new"
+      exit 0
+    fi
+    if [ "$prev" != "NONE" ] && [ -z "$(git status --porcelain --untracked-files=no)" ] \
+       && git merge-base --is-ancestor HEAD "$target" 2>/dev/null; then
+      git merge --ff-only "$target"
+      echo "FF $new"
+      exit 0
+    fi
+    if [ "$prev" != "NONE" ]; then
+      q="{{ hermes_quarantine_dir }}/{{ inventory_hostname }}-hermes-agent-$(date -u +%Y%m%dT%H%M%SZ)"
+      mkdir -p "$q"
+      printf '%s\n' "$prev" > "$q/head"
+      git status --porcelain > "$q/status" 2>/dev/null || true
+      git diff HEAD > "$q/local.patch" 2>/dev/null || true
+      echo "QUARANTINED $q"
+    fi
+    git checkout -f -B "{{ hermes_agent_fork_ref }}" "$target"
+    echo "RESET $new"
+  args:
+    executable: /bin/bash
+  register: hru_converge
+  changed_when: "'IN_SYNC' not in hru_converge.stdout"
+
+# --- 3. Editable-install the runtime into the node venv ----------------------
+- name: Detect an editable install of the runtime
+  ansible.builtin.shell: |
+    set -eu
+    ls "{{ hermes_agent_dir }}"/venv/lib/python*/site-packages/__editable__.hermes_agent*.pth \
+      >/dev/null 2>&1 && echo yes || echo no
+  args:
+    executable: /bin/bash
+  register: hru_editable
+  changed_when: false
+
+# Best-effort. Several nodes run a managed Python launcher that injects the
+# repo on sys.path (uv venvs have no pip at all), so a missing editable link is
+# not necessarily a problem and must never fail the converge.
+- name: Install the runtime editable when the venv has pip and no editable link
+  ansible.builtin.shell: |
+    set -u
+    A="{{ hermes_agent_dir }}"
+    PIP="$A/venv/bin/pip"
+    if [ ! -x "$PIP" ]; then echo "SKIP-NO-PIP"; exit 0; fi
+    "$PIP" install -e "$A" --no-deps --disable-pip-version-check -q \
+      && echo "INSTALLED" || echo "INSTALL-FAILED"
+  args:
+    executable: /bin/bash
+  when: hru_editable.stdout != "yes"
+  register: hru_install
+  changed_when: "'INSTALLED' in hru_install.stdout"
+  failed_when: false
+
+- name: Read the converged version
+  ansible.builtin.shell: "{{ hermes_agent_dir }}/venv/bin/hermes --version 2>&1 | head -1"
+  args:
+    executable: /bin/bash
+  register: hru_version
+  changed_when: false
+  failed_when: false
+
+# --- 4. Restart the gateway when the runtime moved ---------------------------
+- name: Check whether the gateway is currently active
+  ansible.builtin.shell: systemctl --user is-active hermes-gateway.service 2>/dev/null || true
+  args:
+    executable: /bin/bash
+  register: hru_gw
+  changed_when: false
+
+- name: Restart the gateway when the runtime moved
+  ansible.builtin.systemd:
+    name: hermes-gateway.service
+    state: restarted
+    scope: user
+  when:
+    - runtime_restart_gateway | bool
+    - hru_gw.stdout | trim == "active"
+    - hru_converge.changed or hru_install.changed
+  failed_when: false
+
+- name: Runtime uniformity status
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: {{ hru_converge.stdout_lines | last }}
+      (editable={{ hru_editable.stdout }}, {{ hru_version.stdout | default('version n/a') }})

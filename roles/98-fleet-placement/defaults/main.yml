@@ -1,0 +1,34 @@
+---
+# 98-fleet-placement — placement registry, power policy, and fleet-health exporter.
+#
+# Shipped to every node:
+#   scripts/: placement_registry.py  fleet_power.py  hermes_fleet_exporter.py
+#   bot/:     placement.json         power.json      (plus nodes/roles/router)
+# The fleet-health exporter service runs only on the active observability host
+# declared in placement.json, bound to loopback so the central VictoriaMetrics
+# scraper can reach it at 127.0.0.1:9104.
+fleet_placement_source: "{{ repo_dir }}/state/fleet/placement.json"
+fleet_power_source: "{{ repo_dir }}/state/fleet/power.json"
+fleet_placement_file: "{{ bot_dir }}/placement.json"
+fleet_power_file: "{{ bot_dir }}/power.json"
+fleet_placement_scripts:
+  - placement_registry.py
+  - fleet_power.py
+  - hermes_fleet_exporter.py
+fleet_placement_state_files:
+  - placement.json
+  - power.json
+  - nodes.json
+  - roles.json
+  - router.json
+fleet_exporter_port: 9104
+fleet_exporter_bind: 127.0.0.1
+fleet_exporter_enabled: true
+fleet_exporter_unit_name: hermes-fleet-exporter.service
+fleet_exporter_probe_services: true
+fleet_exporter_extra_args: "{{ '--probe-services' if fleet_exporter_probe_services | bool else '' }}"
+# The coordinator HTTP status endpoint (placement fleet-coordinator active host).
+# Exporter fails soft when it is unreachable; lease metrics simply stay absent.
+fleet_exporter_coordinator_url: "http://{{ fleet_coordinator_host }}.fips:9110"
+# Enforce that inventory's single Signal owner matches placement.hermes-gateway.
+fleet_placement_enforce_owner: true

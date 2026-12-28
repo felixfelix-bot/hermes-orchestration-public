@@ -1,0 +1,11 @@
+---
+- name: Restart systemd-logind
+  systemd:
+    name: systemd-logind
+    state: restarted
+  become: true
+
+- name: Refresh dconf system database
+  command: dconf update
+  become: true
+  changed_when: false

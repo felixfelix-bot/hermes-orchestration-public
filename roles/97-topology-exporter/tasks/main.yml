@@ -1,0 +1,56 @@
+---
+- name: Ensure the topology exporter scripts directory exists
+  ansible.builtin.file:
+    path: "{{ topology_exporter_scripts_dir }}"
+    state: directory
+    owner: "{{ topology_exporter_user }}"
+    group: "{{ topology_exporter_group }}"
+    mode: "0755"
+  when: topology_exporter_enabled | bool
+
+- name: Install the topology exporter
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/scripts/fleet/topology_exporter.py"
+    dest: "{{ topology_exporter_scripts_dir }}/topology_exporter.py"
+    owner: "{{ topology_exporter_user }}"
+    group: "{{ topology_exporter_group }}"
+    mode: "0755"
+  register: topology_exporter_script
+  when: topology_exporter_enabled | bool
+
+- name: Install the topology exporter unit
+  ansible.builtin.template:
+    src: topology-exporter.service.j2
+    dest: /etc/systemd/system/topology-exporter.service
+    owner: root
+    group: root
+    mode: "0644"
+  register: topology_exporter_unit
+  when: topology_exporter_enabled | bool
+
+- name: Enable the topology exporter
+  ansible.builtin.systemd:
+    name: topology-exporter
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: topology_exporter_enabled | bool
+
+- name: Restart the topology exporter after an update
+  ansible.builtin.systemd:
+    name: topology-exporter
+    state: restarted
+  when:
+    - topology_exporter_enabled | bool
+    - topology_exporter_script.changed or topology_exporter_unit.changed
+
+- name: Install the FIPS ingress allow rule for the topology exporter
+  ansible.builtin.template:
+    src: 50-topology-exporter.nft.j2
+    dest: /etc/fips/fips.d/50-topology-exporter.nft
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - topology_exporter_enabled | bool
+    - topology_exporter_manage_fips | bool

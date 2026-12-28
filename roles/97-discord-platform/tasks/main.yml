@@ -1,0 +1,123 @@
+---
+# 97-discord-platform — single-owner Discord gateway adapter (voice capable).
+# Disabled by default; enabling requires fleet_discord_enabled=true + non-secret
+# IDs in state/fleet/discord_platform.json + a controller-side token file.
+
+- name: Load versioned Discord platform config
+  ansible.builtin.set_fact:
+    discord_platform: "{{ lookup('file', discord_platform_config) | from_json }}"
+
+- name: Ensure gateway drop-in directory and secret env location exist
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ home_dir }}/.config/systemd/user/hermes-gateway.service.d", mode: "0755" }
+    - { path: "{{ home_dir }}/.config", mode: "0755" }
+
+# ── runtime dependency install (safe even while the adapter is disabled) ─────
+- name: Install pinned discord.py voice extra into the Hermes venv
+  ansible.builtin.shell: |
+    set -eu
+    PY="{{ discord_venv_python }}"
+    if "$PY" -c "import discord, discord.opus, nacl" >/dev/null 2>&1; then
+      echo "PRESENT"
+      exit 0
+    fi
+    "$PY" -m pip install --disable-pip-version-check --no-input '{{ discord_pip_package }}' \
+      >/tmp/discord-pip.log 2>&1 || { cat /tmp/discord-pip.log >&2; exit 1; }
+    "$PY" -c "import discord, discord.opus, nacl; print('INSTALLED discord.py ' + discord.__version__)"
+  args: { executable: /bin/bash }
+  register: discord_pip
+  changed_when: "'INSTALLED' in (discord_pip.stdout | default(''))"
+  when: discord_install_deps | bool
+
+- name: Verify Discord voice dependencies and libopus load
+  ansible.builtin.shell: |
+    set -eu
+    "{{ discord_venv_python }}" - <<'PY'
+    import ctypes.util
+    import discord
+    import discord.opus
+    path = ctypes.util.find_library("opus")
+    if not path:
+        raise SystemExit("libopus not found")
+    if not discord.opus.is_loaded():
+        discord.opus.load_opus(path)
+    if not discord.opus.is_loaded():
+        raise SystemExit("failed to load libopus")
+    print("discord.py", discord.__version__, "opus", path)
+    PY
+  args: { executable: /bin/bash }
+  changed_when: false
+  when: discord_install_deps | bool
+
+# ── owner path ────────────────────────────────────────────────────────────────
+- name: Stat controller-side Discord bot token file
+  ansible.builtin.stat:
+    path: "{{ discord_token_src }}"
+  delegate_to: localhost
+  become: false
+  register: discord_token_stat
+  when: fleet_discord_enabled | bool
+
+- name: Assert Discord owner config is complete before enabling
+  ansible.builtin.assert:
+    that:
+      - discord_token_stat.stat.exists | default(false)
+      - (discord_platform.allowed_users | default('') | trim | length) > 0
+      - (discord_platform.text_channel_id | default('') | trim | length) > 0
+      - (discord_platform.voice_channel_id | default('') | trim | length) > 0
+    fail_msg: >-
+      fleet_discord_enabled=true requires a controller token file at
+      {{ discord_token_src }} plus allowed_users, text_channel_id and
+      voice_channel_id in state/fleet/discord_platform.json
+  when: fleet_discord_enabled | bool
+
+- name: Write Discord gateway env file (token, mode 0600)
+  ansible.builtin.copy:
+    dest: "{{ discord_env_file }}"
+    mode: "0600"
+    content: |
+      DISCORD_BOT_TOKEN={{ lookup('file', discord_token_src) | trim }}
+      DISCORD_ALLOWED_USERS={{ discord_platform.allowed_users | default('') }}
+      DISCORD_ALLOWED_CHANNELS={{ discord_platform.allowed_channels | default('') }}
+      DISCORD_HOME_CHANNEL={{ discord_platform.home_channel | default('') }}
+      DISCORD_REQUIRE_MENTION={{ discord_platform.require_mention | default(false) | bool | lower }}
+  no_log: true
+  when: fleet_discord_enabled | bool
+  notify: [discord-platform-reload, discord-platform-restart-gateway]
+
+- name: Render gateway Discord platform drop-in (owner)
+  ansible.builtin.copy:
+    dest: "{{ discord_dropin }}"
+    mode: "0644"
+    content: |
+      [Service]
+      # Managed by roles/97-discord-platform (config-as-code). Token lives in a 0600 env file.
+      EnvironmentFile=%h/.config/hermes-discord.env
+  when: fleet_discord_enabled | bool
+  notify: [discord-platform-reload, discord-platform-restart-gateway]
+
+- name: Install non-secret Discord config for the driving config applier
+  ansible.builtin.copy:
+    src: "{{ discord_platform_config }}"
+    dest: "{{ hermes_home }}/scripts/discord_platform.json"
+    mode: "0644"
+  when: fleet_discord_enabled | bool
+
+# ── non-owner / disabled path ────────────────────────────────────────────────
+- name: Remove gateway Discord drop-in (disabled/non-owner)
+  ansible.builtin.file:
+    path: "{{ discord_dropin }}"
+    state: absent
+  when: not (fleet_discord_enabled | bool)
+  notify: [discord-platform-reload, discord-platform-restart-gateway]
+
+- name: Remove Discord env file (disabled/non-owner)
+  ansible.builtin.file:
+    path: "{{ discord_env_file }}"
+    state: absent
+  when: not (fleet_discord_enabled | bool)
+  notify: [discord-platform-reload, discord-platform-restart-gateway]

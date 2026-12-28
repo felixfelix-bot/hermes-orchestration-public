@@ -1,0 +1,7 @@
+# Managed by Ansible (roles/87-zram) — do not edit by hand.
+[Unit]
+Description=Check temp/build space usage
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/tmp-guard

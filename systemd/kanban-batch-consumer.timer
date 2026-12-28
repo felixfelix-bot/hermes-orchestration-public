@@ -1,0 +1,10 @@
+[Unit]
+Description=OpenRouter batch result consumer every 5m
+[Timer]
+OnBootSec=180
+OnUnitActiveSec=300
+AccuracySec=30
+RandomizedDelaySec=30
+Persistent=true
+[Install]
+WantedBy=timers.target

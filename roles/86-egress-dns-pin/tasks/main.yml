@@ -1,0 +1,175 @@
+---
+# 86-egress-dns-pin — see defaults/main.yml for the contract.
+
+- name: Detect the systemd-resolved CLI
+  ansible.builtin.shell: command -v resolvectl
+  register: _edp_resolvectl
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  tags: [always]
+
+- name: Decide whether this host pins egress DNS
+  ansible.builtin.set_fact:
+    _edp_on: >-
+      {{ (fleet_egress_dns_pin_enabled | bool)
+         and (_edp_resolvectl.rc == 0) }}
+  tags: [always]
+
+- name: Explain the skip on hosts without systemd-resolved
+  ansible.builtin.debug:
+    msg: >-
+      egress-dns-pin skipped: enabled={{ fleet_egress_dns_pin_enabled | bool }},
+      resolvectl={{ _edp_resolvectl.rc == 0 }}
+  when: not (_edp_on | bool)
+  tags: [always]
+
+- name: Roll back the egress DNS pin
+  when: fleet_egress_dns_pin_state | default('present') == 'absent'
+  become: true
+  tags: [rollback]
+  block:
+    - name: Stop and disable the timer
+      ansible.builtin.systemd_service:
+        name: hermes-egress-dns.timer
+        state: stopped
+        enabled: false
+        daemon_reload: true
+      failed_when: false
+
+    - name: Stop and disable the canary timer
+      ansible.builtin.systemd_service:
+        name: hermes-egress-dns-canary.timer
+        state: stopped
+        enabled: false
+        daemon_reload: true
+      failed_when: false
+
+    - name: Remove the units, config and script
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/hermes-egress-dns.service
+        - /etc/systemd/system/hermes-egress-dns.timer
+        - /etc/systemd/system/hermes-egress-dns-canary.service
+        - /etc/systemd/system/hermes-egress-dns-canary.timer
+        - "{{ fleet_egress_dns_config_path }}"
+        - "{{ fleet_egress_dns_script_path }}"
+        - "{{ fleet_egress_dns_canary_script_path }}"
+
+    - name: Reload systemd after removal
+      ansible.builtin.command: systemctl daemon-reload
+      changed_when: false
+
+- name: Install the egress DNS pin
+  when:
+    - _edp_on | bool
+    - fleet_egress_dns_pin_state | default('present') != 'absent'
+  become: true
+  tags: [bootstrap]
+  block:
+    - name: Ensure the config directory exists
+      ansible.builtin.file:
+        path: "{{ fleet_egress_dns_config_path | dirname }}"
+        state: directory
+        mode: "0755"
+
+    - name: Install the pin script
+      ansible.builtin.copy:
+        src: "{{ repo_dir }}/scripts/fleet/egress_dns_pin.py"
+        dest: "{{ fleet_egress_dns_script_path }}"
+        mode: "0755"
+      notify: Reload egress DNS pin
+
+    - name: Render the pin config
+      ansible.builtin.template:
+        src: egress-dns.json.j2
+        dest: "{{ fleet_egress_dns_config_path }}"
+        mode: "0644"
+      notify: Reload egress DNS pin
+
+    - name: Install the service and timer
+      ansible.builtin.template:
+        src: "{{ item }}.j2"
+        dest: "/etc/systemd/system/{{ item }}"
+        mode: "0644"
+      loop:
+        - hermes-egress-dns.service
+        - hermes-egress-dns.timer
+      notify: Reload egress DNS pin
+
+    - name: Enable and start the timer
+      ansible.builtin.systemd_service:
+        name: hermes-egress-dns.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Apply the pin now
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - "{{ fleet_egress_dns_script_path }}"
+          - --json
+          - --config
+          - "{{ fleet_egress_dns_config_path }}"
+      register: _edp_now
+      changed_when: false
+      failed_when: false
+
+    - name: Report the read-back (not PLAY RECAP)
+      ansible.builtin.debug:
+        var: _edp_now.stdout_lines
+
+- name: Install the egress DNS canary
+  when:
+    - _edp_on | bool
+    - fleet_egress_dns_pin_state | default('present') != 'absent'
+    - fleet_egress_dns_canary_enabled | bool
+  become: true
+  tags: [bootstrap]
+  block:
+    - name: Install the canary script
+      ansible.builtin.copy:
+        src: "{{ repo_dir }}/scripts/fleet/egress_dns_canary.py"
+        dest: "{{ fleet_egress_dns_canary_script_path }}"
+        mode: "0755"
+      notify: Reload egress DNS canary
+
+    - name: Install the canary service and timer
+      ansible.builtin.template:
+        src: "{{ item }}.j2"
+        dest: "/etc/systemd/system/{{ item }}"
+        mode: "0644"
+      loop:
+        - hermes-egress-dns-canary.service
+        - hermes-egress-dns-canary.timer
+      notify: Reload egress DNS canary
+
+    - name: Enable and start the canary timer
+      ansible.builtin.systemd_service:
+        name: hermes-egress-dns-canary.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Run the canary now
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - "{{ fleet_egress_dns_canary_script_path }}"
+          - --json
+          - --pin-script
+          - "{{ fleet_egress_dns_script_path }}"
+          - --pin-config
+          - "{{ fleet_egress_dns_config_path }}"
+          - --status-file
+          - "{{ fleet_egress_dns_canary_status_file }}"
+      register: _edp_canary
+      changed_when: false
+      failed_when: false
+
+    - name: Report the canary read-back (not PLAY RECAP)
+      ansible.builtin.debug:
+        var: _edp_canary.stdout_lines

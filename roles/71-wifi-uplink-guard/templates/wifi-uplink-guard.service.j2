@@ -1,0 +1,8 @@
+[Unit]
+Description=WiFi uplink guard — fail back to a trusted network (t_e7c5d5534f00)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME={{ home_dir }}
+ExecStart=/usr/bin/python3 {{ hermes_home }}/scripts/wifi_uplink_guard.py --once

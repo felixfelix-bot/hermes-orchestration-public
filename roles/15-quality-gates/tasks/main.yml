@@ -1,0 +1,445 @@
+---
+# 15-quality-gates — D-128 tiered gates + D-132 CI-evidence gate.
+# Canonical modules live in <bot_dir>/governance/ (single source of truth);
+# cron-invoked scripts are *real wrappers* in <hermes_home>/scripts/ so the
+# cron runner's path check accepts them (a symlink is rejected — D-132).
+- name: Ensure governance dirs
+  file: { path: "{{ item }}", state: directory, mode: "0755" }
+  loop:
+    - "{{ hermes_home }}/skills/software-development"
+    - "{{ hermes_home }}/skills/devops"
+    - "{{ hermes_home }}/scripts"
+    - "{{ bot_dir }}"
+    - "{{ bot_dir }}/governance"
+
+- name: Seed gates.json (never overwrite operator edits; a code-tier floor enforces ci_evidence)
+  copy:
+    src: "{{ repo_dir }}/scripts/governance/gates.default.json"
+    dest: "{{ bot_dir }}/gates.json"
+    force: no
+    mode: "0644"
+
+# The seed task above is `force: no` on purpose ("never overwrite operator
+# edits"), which means a NEW family key landed in the repo never reaches an
+# EXISTING live gates.json. Measured 2026-09-27 (pr/hy4-reviewer): the repo's
+# families block gained tencent/hy4/hunyuan while the live file kept the old
+# 12-key map, so gate_engine.family("tencent/hy4-preview") kept returning the
+# derived string "tencent/hy4" — and a sibling tencent/hy3 would map to a
+# DIFFERENT family, defeating the D-115 cross-family exclusion.
+# This merges ONLY missing keys (operator values win, nothing is overwritten or
+# removed, a second run writes nothing). Deliberately NOT `force: yes` and NOT a
+# hand copy of the live file. rc=2 (live gates.json unparseable) is left to
+# fail_when so a corrupt gate spec is loud: load_gates() would fail-close every
+# gate, and silently "repairing" it would hide that.
+- name: Deploy gate-family tooling to the target scripts dir
+  copy:
+    src: "{{ repo_dir }}/scripts/governance/{{ item }}"
+    dest: "{{ scripts_dir }}/{{ item }}"
+    mode: "0644"
+  loop: [ensure_families.py, gates.default.json]
+
+- name: Merge missing gate families into the live gates.json (idempotent, additive)
+  command:
+    argv:
+      - python3
+      - "{{ scripts_dir }}/ensure_families.py"
+      - "--gates"
+      - "{{ bot_dir }}/gates.json"
+      - "--families"
+      - "{{ scripts_dir }}/gates.default.json"
+      - "--json"
+  register: gates_families
+  changed_when: "(gates_families.stdout | from_json).changed | bool"
+  failed_when: gates_families.rc != 0
+
+- name: Install canonical governance modules (single source of truth)
+  copy:
+    src: "{{ repo_dir }}/scripts/governance/{{ item }}"
+    dest: "{{ bot_dir }}/governance/{{ item }}"
+    mode: "0755"
+  loop:
+    - gate_engine.py
+    - gate_tick.py
+    - gate_tick_repair.py
+    - blocked_bin_classify.py
+    - tier_backfill.py
+    - waiver_candidates.py
+    - ci_coverage_probe.py
+    - reviewer_family_check.py
+    - ngit_ci_evidence.py
+    - ensure_cron.py
+    - grandfather_restore.py
+    - legacy_verification.py
+    - cron_failure_breaker.py
+    - gates.default.json
+
+# spatial_capability (2026-10-17): the production-side capability gate. The
+# canonical module + its policy must be importable by gate_engine on the node:
+# install the module beside gate_engine (bot/governance + hermes scripts where
+# model_registry already lives) and the policy into bot_dir.
+- name: Install spatial_capability.py (canonical + cron scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/spatial_capability.py"
+    dest: "{{ item }}/spatial_capability.py"
+    mode: "0755"
+  loop:
+    - "{{ bot_dir }}/governance"
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Install capability_routing.yaml (bot state)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/capability_routing.yaml"
+    dest: "{{ bot_dir }}/capability_routing.yaml"
+    mode: "0644"
+  failed_when: false
+
+# blocked_bin_classify / tier_backfill are cron-invoked no_agent scripts, so the
+# scheduler resolves them under <hermes_home>/scripts (and the manager profile's
+# scripts dir) — install the real files there too. They resolve `gate_engine` by
+# same-dir import, which the mirror task above places in the same dir.
+- name: Install blocked-bin tooling into the cron scripts dirs
+  copy:
+    src: "{{ repo_dir }}/scripts/governance/{{ item.f }}"
+    dest: "{{ item.d }}/{{ item.f }}"
+    mode: "0755"
+  loop:
+    - {f: blocked_bin_classify.py, d: "{{ hermes_home }}/scripts"}
+    - {f: blocked_bin_classify.py, d: "{{ hermes_home }}/profiles/manager/scripts"}
+    - {f: tier_backfill.py,        d: "{{ hermes_home }}/scripts"}
+    - {f: tier_backfill.py,        d: "{{ hermes_home }}/profiles/manager/scripts"}
+    - {f: waiver_candidates.py,    d: "{{ hermes_home }}/scripts"}
+    - {f: waiver_candidates.py,    d: "{{ hermes_home }}/profiles/manager/scripts"}
+    - {f: cron_failure_breaker.py, d: "{{ hermes_home }}/scripts"}
+    - {f: cron_failure_breaker.py, d: "{{ hermes_home }}/profiles/manager/scripts"}
+  failed_when: false
+
+# blocked-bin resolution (see docs/PLAN-blocked-bin-and-urgency-honor.md). Both
+# jobs are report-only: blocked-bin-classify emits an artifact + a digest to the
+# OPERATOR; tier-backfill only *recommends* board_tiers (never auto-applies).
+- name: Register blocked-bin-classify cron (daily, no-agent, operator digest)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name blocked-bin-classify
+    --script blocked_bin_classify.py --schedule '0 7 * * *'
+    --deliver {{ monitor_operator_deliver_fleet | default('origin') }}
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: bbc
+  changed_when: "'created' in (bbc.stdout | default('')) or 'removed' in (bbc.stdout | default(''))"
+  failed_when: false
+
+# Operator rule (2026-10-09): a cron job that fails gets TWO tries, then it stops
+# paging and gets investigated — never a third identical alert. Four enabled
+# no_agent jobs were found looping (fleet-visibility 5, kalman-dashboard-refresh
+# 12, session-health 8, blossom-wot-cleanup 5 consecutive failures), each
+# delivering its own alert every 10-30 min. Silent when healthy; one actionable
+# line per newly-tripped job (what failed, how many times, the last error, and
+# the resume command). See scripts/governance/cron_failure_breaker.py.
+- name: Register cron-failure-breaker (quarter-hourly, no-agent, silent when healthy)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name cron-failure-breaker
+    --script cron_failure_breaker.py --schedule '*/15 * * * *'
+    --deliver {{ monitor_operator_deliver_fleet | default('origin') }}
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: cfb
+  changed_when: "'created' in (cfb.stdout | default('')) or 'removed' in (cfb.stdout | default(''))"
+  failed_when: false
+
+- name: Register tier-backfill report cron (weekly, no-agent, operator digest)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name tier-backfill
+    --script tier_backfill.py --schedule '0 8 * * 3'
+    --deliver {{ monitor_operator_deliver_fleet | default('origin') }}
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: tbf
+  changed_when: "'created' in (tbf.stdout | default('')) or 'removed' in (tbf.stdout | default(''))"
+  failed_when: false
+
+- name: Install pinned CI-evidence tool (default resolution path)
+  copy:
+    src: "{{ repo_dir }}/scripts/governance/ngit_ci_evidence.py"
+    dest: "{{ hermes_home }}/scripts/ngit_ci_evidence.py"
+    mode: "0755"
+
+# --- Delegation lane family (D-128 §4, t_3a5dfa5b) -------------------------- #
+# delegate_task children inherit the parent model unless delegation.model pins a
+# lane, so a profile whose delegated children run in its OWN family can never
+# produce a valid delegated cross-family review. The policy is config-as-code;
+# the applier converges the live profile config, and reviewer_family_check.py
+# (06:00 cron, above) re-asserts the invariant against live session rows.
+# The family guard and the lane-resilience guard read the SAME canonical policy
+# file (state/fleet/delegation_policy.json). Keeping both concerns in one file
+# prevents two sources of truth for delegation.model / provider / base_url.
+# See tests/test_delegation_single_source.py.
+- name: Install delegation-family policy (config-as-code for delegation lanes)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/delegation_policy.json"
+    dest: "{{ bot_dir }}/delegation_policy.json"
+    mode: "0644"
+
+- name: Install delegation-family applier
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/delegation_family_apply.py"
+    dest: "{{ hermes_home }}/scripts/delegation_family_apply.py"
+    mode: "0755"
+
+- name: Install delegation-family applier into the manager profile scripts dir
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/delegation_family_apply.py"
+    dest: "{{ hermes_home }}/profiles/manager/scripts/delegation_family_apply.py"
+    mode: "0755"
+  when: (hermes_home + '/profiles/manager') is exists
+
+- name: Converge delegation lane families (skipped where the profile has no config)
+  # Skipped when the in-scope profile is absent on this host — the same
+  # `is exists` idiom the rest of the role uses for manager-profile tasks.
+  # Without the guard the applier exits 1 on a host that has no manager config
+  # and ansible aborts the whole play (which also makes deploy.sh's mandatory
+  # --check pre-flight red for every governance change).
+  command: "python3 {{ hermes_home }}/scripts/delegation_family_apply.py --apply --label deploy-role15"
+  register: deleg_family_apply
+  changed_when: "'applied' in deleg_family_apply.stdout"
+  when:
+    - (hermes_home + '/profiles/manager/config.yaml') is exists
+    - (hermes_home + '/scripts/delegation_family_apply.py') is exists
+
+- name: Mirror gate_engine into the scripts dir (manager-profile symlink target + direct importers)
+  copy:
+    src: "{{ repo_dir }}/scripts/governance/gate_engine.py"
+    dest: "{{ hermes_home }}/scripts/gate_engine.py"
+    mode: "0755"
+
+- name: Ensure manager profile scripts dir (per-profile cron resolution)
+  file:
+    path: "{{ hermes_home }}/profiles/manager/scripts"
+    state: directory
+    mode: "0755"
+  when: (hermes_home + '/profiles/manager') is exists
+
+- name: Install CI-evidence tool into the manager profile (sdlc-review tool path)
+  copy:
+    src: "{{ repo_dir }}/scripts/governance/ngit_ci_evidence.py"
+    dest: "{{ hermes_home }}/profiles/manager/scripts/ngit_ci_evidence.py"
+    mode: "0755"
+  when: (hermes_home + '/profiles/manager') is exists
+
+- name: Remove legacy/symlinked cron scripts (a symlink is rejected by the cron path check)
+  file:
+    path: "{{ hermes_home }}/scripts/{{ item }}.py"
+    state: absent
+  loop: [gate_tick, reviewer_family_check, legacy_verification]
+
+- name: Install real cron wrappers (exec canonical modules; never symlinks)
+  template:
+    src: script_wrapper.py.j2
+    dest: "{{ hermes_home }}/scripts/{{ item }}.py"
+    mode: "0755"
+  vars:
+    module: "{{ item }}.py"
+  loop: [gate_tick, reviewer_family_check, legacy_verification]
+
+- name: Install cron wrappers into the manager profile scripts dir
+  template:
+    src: script_wrapper.py.j2
+    dest: "{{ hermes_home }}/profiles/manager/scripts/{{ item }}.py"
+    mode: "0755"
+  vars:
+    module: "{{ item }}.py"
+  loop: [gate_tick, reviewer_family_check, legacy_verification]
+  when: (hermes_home + '/profiles/manager') is exists
+
+# --- Delegation-lane RESILIENCE (t_147fbb26) -------------------------------- #
+# delegate_task pins EVERY child to delegation.model (there is no per-task model
+# parameter), so one flapping lane is the fleet-wide single point of failure for
+# delegated work: deleg_dfc43c40 died mid-run on a glm-5.3 503 burst and
+# produced nothing at all. delegate_tool already hands the parent's fallback
+# chain to every child, so the cure is a cross-family `fallback_providers` chain
+# in the profile config — converged here from the repo policy, complementing the
+# delegation-FAMILY guard above (that one keeps the pin cross-family, this one
+# keeps a burst on the pin from aborting the task).
+- name: Install delegation policy (config-as-code, primary pin + fallback chain)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/delegation_policy.json"
+    dest: "{{ bot_dir }}/delegation_policy.json"
+    mode: "0644"
+
+- name: Install delegation-lane resilience applier
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/delegation_lane_resilience.py"
+    dest: "{{ hermes_home }}/scripts/delegation_lane_resilience.py"
+    mode: "0755"
+
+- name: Install delegation-lane resilience applier into the manager profile scripts dir
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/delegation_lane_resilience.py"
+    dest: "{{ hermes_home }}/profiles/manager/scripts/delegation_lane_resilience.py"
+    mode: "0755"
+  when: (hermes_home + '/profiles/manager') is exists
+
+- name: Converge the delegated-lane fallback chain (skipped where the profile has no config)
+  command: "python3 {{ hermes_home }}/scripts/delegation_lane_resilience.py --apply --label deploy-role15"
+  register: deleg_lane_resilience
+  changed_when: "'applied' in deleg_lane_resilience.stdout"
+  when:
+    - (hermes_home + '/profiles/manager/config.yaml') is exists
+    - (hermes_home + '/scripts/delegation_lane_resilience.py') is exists
+
+- name: Install completion_watch (needed by the completion cron)
+  copy:
+    src: "{{ repo_dir }}/scripts/engine/completion_watch.py"
+    dest: "{{ hermes_home }}/scripts/completion_watch.py"
+    mode: "0755"
+
+# rsync creates only the FINAL dest component, unlike ansible copy which
+# mkdir -p's the whole path. Ensure the category parents exist so a fresh host
+# does not fail the first sync.
+- name: Ensure governance skills category dirs exist
+  file:
+    path: "{{ hermes_home }}/skills/{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - software-development
+    - devops
+
+# rsync (not copy-of-a-directory): ansible's recursive `copy` of a directory
+# to a remote host intermittently STALLS (observed on node-b 2026-10-08 — the
+# single-dir copy hung for 360s+ / 900s+, while single-file copy and rsync both
+# succeed). synchronize issues one rsync, which is robust and matches role
+# 23-state-sync. Additive (delete: no), like the copy it replaces.
+- name: Deploy governance skills (global)
+  synchronize:
+    src: "{{ repo_dir }}/state/manager/skills/{{ item.src }}/"
+    dest: "{{ hermes_home }}/skills/{{ item.dest }}/"
+    delete: no
+    archive: yes
+    use_ssh_args: yes
+    rsync_opts:
+      - "--exclude=.git"
+      - "--exclude=__pycache__"
+  loop:
+    - { src: "software-development/quality-gates", dest: "software-development/quality-gates" }
+    - { src: "software-development/requesting-code-review", dest: "software-development/requesting-code-review" }
+    - { src: "software-development/linus-review", dest: "software-development/linus-review" }
+    - { src: "devops/subagent-dispatch", dest: "devops/subagent-dispatch" }
+    - { src: "devops/fork-first-stacking", dest: "devops/fork-first-stacking" }
+    - { src: "devops/git-branch-consolidation", dest: "devops/git-branch-consolidation" }
+    - { src: "devops/visual-consultant", dest: "devops/visual-consultant" }
+
+# The manager loads skills from its PROFILE dir, which shadows the global
+# ~/.hermes/skills copy. A hand-placed visual-consultant copy there went stale
+# and hid the PR4 escalation rule, so deploy the canonical skill into the
+# profile too (repo is authoritative). Narrow on purpose: other profile skills
+# are managed by the skills pipeline.
+- name: Check for the manager profile
+  ansible.builtin.stat:
+    path: "{{ hermes_home }}/profiles/manager"
+  register: manager_profile_dir
+
+- name: Deploy the visual-consultant skill into the manager profile
+  synchronize:
+    src: "{{ repo_dir }}/state/manager/skills/devops/visual-consultant/"
+    dest: "{{ hermes_home }}/profiles/manager/skills/devops/visual-consultant/"
+    delete: no
+    archive: yes
+    use_ssh_args: yes
+    rsync_opts:
+      - "--exclude=.git"
+      - "--exclude=__pycache__"
+  when: manager_profile_dir.stat.exists
+
+- name: Install AGENTS.md (fleet working agreement)
+  copy:
+    src: "{{ repo_dir }}/AGENTS.md"
+    dest: "{{ hermes_home }}/AGENTS.md"
+    mode: "0644"
+
+- name: Register gate-tick cron (*/30, no-agent, local, idempotent)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name gate-tick
+    --script gate_tick.py --schedule '*/30 * * * *' --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: gt
+  changed_when: "'created' in gt.stdout or 'removed' in gt.stdout"
+  failed_when: false
+
+- name: Register completion-watch cron (*/10, no-agent, local, idempotent)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name completion-watch
+    --script completion_watch.py --schedule '*/10 * * * *' --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: cw
+  changed_when: "'created' in cw.stdout or 'removed' in cw.stdout"
+  failed_when: false
+
+- name: Register legacy-verification cron (weekly Mon 07:00, idempotent, advisory)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name legacy-verification
+    --script legacy_verification.py --schedule '0 7 * * 1' --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: lv
+  changed_when: "'created' in lv.stdout or 'removed' in lv.stdout"
+  failed_when: false
+
+# ---- D-143: pre-merge playbook check gate ---------------------------------
+# Three latent blockers in playbook-governance.yml were each found only when a
+# deploy aborted on scripts/deploy.sh's mandatory `--check` pre-flight, blocking
+# every governance change behind them. scripts/ci/check_playbooks.sh runs the
+# SAME ansible `--check` at merge time (see the gate `playbook_check`); this cron
+# runs it unattended every night and reports to the OPERATOR when it fails.
+# Installed into {{ cron_hermes_home }}/scripts/ because that is where the
+# scheduler resolves a no_agent job's relative `script:` (card t_d2138f4f).
+- name: Ensure playbook-check scripts dir (per-profile cron resolution)
+  file:
+    path: "{{ cron_hermes_home }}/scripts"
+    state: directory
+    mode: "0755"
+
+- name: Install pre-merge playbook check + its cron wrapper
+  copy:
+    src: "{{ repo_dir }}/scripts/ci/{{ item }}"
+    dest: "{{ cron_hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [check_playbooks.sh, playbook-check-cron.sh]
+  register: pbc_scripts
+
+- name: Register nightly pre-merge playbook-check cron (06:00, no-agent, operator delivery)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name playbook-check
+    --script playbook-check-cron.sh --schedule '{{ playbook_check_schedule }}'
+    --deliver {{ playbook_check_deliver }}
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: pbc_cron
+  changed_when: "'created' in (pbc_cron.stdout | default('')) or 'removed' in (pbc_cron.stdout | default(''))"
+  failed_when: >-
+    (pbc_cron.rc | default(1)) != 0
+    or 'WARN script' in (pbc_cron.stderr | default('', true))
+
+- name: Assert the nightly playbook-check cron is silent-when-healthy (dry probe)
+  command: >-
+    {{ cron_hermes_home }}/scripts/check_playbooks.sh
+    --repo {{ repo_dir }} --cron --quiet --playbooks playbook-gates.yml
+  register: pbc_probe
+  changed_when: false
+  failed_when: false
+
+- name: Report playbook-check installation
+  debug:
+    msg: >-
+      playbook-check: {{ pbc_cron.stdout | default('') | trim }}
+      ({{ playbook_check_schedule }} no_agent -> {{ playbook_check_deliver }};
+      dry probe rc={{ pbc_probe.rc | default('n/a') }})
+
+- name: Prove the wrapper runs the canonical gate (no cron path check failure)
+  command: "python3 {{ hermes_home }}/scripts/gate_tick.py --since-min 1 --report --json"
+  register: gt_probe
+  changed_when: false
+  failed_when: false
+
+- name: Assert wrapper is healthy
+  assert:
+    that: "'Blocked:' not in (gt_probe.stdout ~ gt_probe.stderr)"
+    fail_msg: "gate_tick wrapper failed: {{ gt_probe.stdout }}{{ gt_probe.stderr }}"
+
+- name: Quality-gates status
+  debug: { msg: "gates.json + canonical engine + wrappers installed; gate-tick + completion-watch registered" }

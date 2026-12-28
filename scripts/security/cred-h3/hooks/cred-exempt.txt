@@ -1,0 +1,78 @@
+# cred-exempt v1 — path-scoped, per-literal exemptions for the CRED-H3 literal gate.
+#
+# WHY THIS FILE EXISTS (card t_9388d148, 2026-09-19)
+#   A retired literal can live in a file whose whole PURPOSE is to carry it: a
+#   purge script must hold the fixture keys whose events it is deleting, a fixture
+#   table must hold the test keypairs, a spec must hold the key it signs with.
+#   Such a tree can never become clean, so the pre-push TREE_SCAN refused every
+#   later push on that branch — including a docs-only commit that adds no literal
+#   (observed on PlebeianApp/market PR #1343). This table is the narrow answer:
+#   ONE rule id paired with ONE path. It is not a path exemption and not a rule
+#   exemption; the alternative (`git push --no-verify`) skips all four gates.
+#
+# RULES (v2, t_3f2c9f1d 2026-09-23)
+#   * Format: <repo-glob> <TAB> <rule-id> <TAB> <path-glob> <TAB> <owner-card> <TAB> <why>
+#   * The REPO GLOB is matched against every identity key of the repository the scan
+#     runs in: "owner/name" for each configured remote that has a host, the same
+#     UNQUALIFIED name, and the top-level directory basename of the checkout. So
+#     `market` covers PlebeianApp/market, example-user/market, a bare clone in
+#     ./market and every linked worktree of either; `PlebeianApp/market` is how you
+#     scope to one owner. `*` is the explicit, written-out opt-in to the old
+#     fleet-GLOBAL behaviour (nothing else is fleet-global).
+#   * A row that does not apply to this repo is SKIPPED and counted ("N row(s) not
+#     applicable to this repo"), never applied: that is the whole point — a row
+#     written for one repo's carrier file (a purge list, a fixture table) must not
+#     exempt the same path NAME in another repo.
+#   * Legacy 4-field rows (no repo selector) still load, as fleet-global, and are
+#     WARNED about on every run so the migration stays visible.
+#   * Globs match the REPO-RELATIVE path; '*' stays inside one path segment, '**'
+#     crosses segments, '?' is one non-slash char. A glob that matches every path is
+#     refused, and a rule id absent from the needle table is inert (warned, not
+#     honoured) — so a typo can only ever make the gate STRICTER.
+#   * The policy NEVER protects an ADDED line, in ANY mode. `--staged` refuses a
+#     literal introduced inside an exempt path exactly as `--range` (pre-push) does,
+#     so the cheapest refusal point is not waived for that case (t_3f2c9f1d finding 2).
+#   * Applied in --staged / --tree / --path / --text. There is no mode in which a
+#     newly introduced literal is permitted.
+#   * Every suppressed hit is counted and announced; `--no-exempt`
+#     (or CRED_GATE_NO_EXEMPT=1) re-audits the same artifact with the policy off.
+#   * Withdrawing a policy = deleting its line here. Deleting this file is safe:
+#     no exemptions are then loaded and the gate is fail-closed everywhere.
+#
+# MIGRATION (v1 -> v2, t_3f2c9f1d, 2026-09-23): the 19 rows below were fleet-global
+#   "<rule-id> <TAB> <path-glob> ..." and are now scoped by the repo each was written
+#   for. Measured after the change (same tables, same trees):
+#     market clones/worktrees          19 -> 11 rows apply; suppressed-hit count and
+#                                      rc unchanged on the carrier trees
+#     physical-router-test-automation   0 ->  7 rows apply (they did nothing there
+#                                      before only because the paths did not exist)
+#     hermes-scripts                    0 ->  1 row applies (cred_h5_hosts.py)
+#     every other repo                  19 -> 0 rows apply: the same path NAME no
+#                                      longer carries another repo's exemption
+#   A/B evidence for the live trees: see tests/policyscope.sh (synthetic, exact) and
+#   the card report.
+#
+# FIRST USERS (PlebeianApp/market, auctions line, PR #1343): the five retired
+# hexpriv_* fixture keypairs are carried on purpose by three paths.
+# Only these id x path pairs pass; every other retired literal in these files,
+# and every retired literal anywhere else, still blocks.
+# rule-id	path-glob	owner-card	why
+market	hexpriv_08a47583	e2e/purge-leaked-events.ts	t_9388d148	purge list: signs NIP-09 deletions for the leaked fixture events
+market	hexpriv_08a47583	src/lib/fixtures.ts	t_9388d148	dev fixture keypair table (devUser1)
+market	hexpriv_5c81bffa	e2e/purge-leaked-events.ts	t_9388d148	purge list: signs NIP-09 deletions for the leaked fixture events
+market	hexpriv_5c81bffa	src/lib/fixtures.ts	t_9388d148	dev fixture keypair table (devUser2)
+market	hexpriv_beb8f677	e2e/purge-leaked-events.ts	t_9388d148	purge list: signs NIP-09 deletions for the leaked fixture events
+market	hexpriv_beb8f677	src/lib/fixtures.ts	t_9388d148	dev fixture keypair table (devUser3)
+market	hexpriv_e61ae5a4	e2e/purge-leaked-events.ts	t_9388d148	purge list: signs NIP-09 deletions for the leaked fixture events
+market	hexpriv_e61ae5a4	src/lib/fixtures.ts	t_9388d148	dev fixture keypair table (devUser4)
+market	hexpriv_e61ae5a4	e2e/tests/auction-settlement.spec.ts	t_9388d148	settlement spec signs with this fixture refund key
+market	hexpriv_ee40a2dc	e2e/purge-leaked-events.ts	t_9388d148	purge list: signs NIP-09 deletions for the leaked fixture events
+market	hexpriv_ee40a2dc	src/lib/fixtures.ts	t_9388d148	dev fixture keypair table (devUser5)
+hermes-scripts	masterpwd	cred_h5_hosts.py	manual-operator-20260920	rule id used as the policy-key string in cred_h5_hosts.py; cred value not present in tree
+physical-router-test-automation	masterpwd	BROWSER-TEST-PLAN.md	fleet-20260922	pre-existing carrier already on example-user/main; branch only ADDs new files
+physical-router-test-automation	masterpwd	REMAINING-WORK-PLAN.md	fleet-20260922	pre-existing carrier already on example-user/main; branch only ADDs new files
+physical-router-test-automation	masterpwd	tests/browser/admin_spa.spec.mjs	fleet-20260922	pre-existing carrier already on example-user/main; branch only ADDs new files
+physical-router-test-automation	masterpwd	tests/browser/admin-config-ui.spec.mjs	fleet-20260922	pre-existing carrier in upstream OpenTollGate/main; this branch only ADDs new files
+physical-router-test-automation	masterpwd	tests/browser/admin-demo.mjs	fleet-20260922	pre-existing carrier in upstream OpenTollGate/main; this branch only ADDs new files
+physical-router-test-automation	masterpwd	tests/browser/net4sats-wizard.spec.mjs	fleet-20260922	pre-existing carrier in upstream OpenTollGate/main; this branch only ADDs new files
+physical-router-test-automation	masterpwd	tests/net4sats-admin-ui.spec.mjs	fleet-20260922	pre-existing carrier in upstream OpenTollGate/main; this branch only ADDs new files

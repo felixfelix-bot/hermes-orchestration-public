@@ -1,0 +1,76 @@
+---
+# 20-kanban-boards — 1 board per repo (durable queue). Idempotent.
+- name: Load repo list
+  command: cat {{ bot_dir }}/repos.txt
+  register: repos
+  changed_when: false
+- set_fact: { repo_paths: "{{ repos.stdout.splitlines() | select('match','^/') | list }}" }
+
+- name: Create a kanban board per repo
+  command: "hermes kanban boards create {{ item | basename }}"
+  loop: "{{ repo_paths }}"
+  register: boards
+  changed_when: "'created' in (boards.stdout|lower)"
+  failed_when: false
+
+- name: Boards
+  command: hermes kanban boards list
+  changed_when: false
+  register: blist
+- debug: { var: blist.stdout_lines }
+
+# --- Dispatcher caps, as config-as-code (t_807d2ba9) -------------------------
+# These three keys were live-only edits: no role set them, so a converge could
+# not restore them and the global ~/.hermes/config.yaml carried a different value
+# set. Values/defaults rationale: roles/20-kanban-boards/defaults/main.yml.
+- name: Stat the manager profile config (caps apply only where it exists)
+  ansible.builtin.stat:
+    path: "{{ hermes_home }}/profiles/{{ kanban_caps_profile }}/config.yaml"
+  register: kanban_caps_cfg
+  changed_when: false
+
+# Read-then-set: `hermes config set` rewrites the file even when the value is
+# unchanged, which would make every converge report a spurious change. The task
+# prints `SET <key> <old> -> <new>` only on real drift, and that line is what
+# drives changed_when.
+- name: Pin the kanban dispatch caps (set only on drift)
+  ansible.builtin.shell: |
+    set -eu
+    for kv in \
+      max_in_progress={{ kanban_max_in_progress }} \
+      max_spawn={{ kanban_max_spawn }} \
+      max_in_progress_per_profile={{ kanban_max_in_progress_per_profile }}
+    do
+      key="${kv%%=*}"
+      want="${kv#*=}"
+      have="$({{ hermes_bin }} config get --profile {{ kanban_caps_profile }} \
+        "kanban.${key}" 2>/dev/null | tr -d '[:space:]')"
+      if [ "$have" != "$want" ]; then
+        {{ hermes_bin }} config set --profile {{ kanban_caps_profile }} \
+          "kanban.${key}" "$want" >/dev/null
+        echo "SET kanban.${key} ${have:-unset} -> ${want}"
+      fi
+    done
+    echo "KANBAN_CAPS_DONE"
+  args:
+    executable: /bin/bash
+  environment:
+    HERMES_HOME: "{{ hermes_home }}"
+  register: kanban_caps_apply
+  when: kanban_caps_cfg.stat.exists
+  changed_when: "'SET ' in (kanban_caps_apply.stdout | default(''))"
+  # Fail closed (review round-1 nit, t_807d2ba9): the sentinel is the last line
+  # the shell prints, so it is present only if the `set -eu` loop completed.
+  # A dead hermes bin or a dying `config set` aborts before it — that must read
+  # as failed, not as a blanket-suppressed ok that silently leaves caps unpinned.
+  failed_when: "'KANBAN_CAPS_DONE' not in (kanban_caps_apply.stdout | default(''))"
+
+- name: Kanban dispatch caps status
+  ansible.builtin.debug:
+    msg: >-
+      {{
+        'manager profile config absent — caps not applied'
+        if not (kanban_caps_cfg.stat.exists | default(false))
+        else (kanban_caps_apply.stdout | default('') | trim | split('\n'))
+      }}
+

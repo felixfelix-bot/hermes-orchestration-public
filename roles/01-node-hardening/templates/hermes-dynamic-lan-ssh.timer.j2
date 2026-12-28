@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically reconcile managed local-LAN SSH access
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

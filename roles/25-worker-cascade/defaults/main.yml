@@ -1,0 +1,8 @@
+---
+# 25-worker-cascade defaults — D-130 hybrid model cascade.
+worker_model_light: glm-5.2
+worker_model_heavy: glm-5.3
+fleet_worker_profile: worker-base
+# T1 tier adoption is now config-as-code (state/fleet/worker_tier_map.json).
+worker_tier_apply: true
+worker_tier_strict: true

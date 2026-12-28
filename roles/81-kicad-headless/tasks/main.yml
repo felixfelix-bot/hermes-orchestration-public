@@ -1,0 +1,96 @@
+---
+# 81-kicad-headless — reproducible KiCad 9 headless toolchain (kicad-cli +
+# pcbnew Python bindings) for the balloon PCB program's toolchain hosts.
+#
+# Codifies what was hand-installed on node-a + node-b (measured 2026-10-09:
+# Ubuntu `kicad` 9.0.8+dfsg-1, kicad-cli 9.0.8, pcbnew importable under
+# /usr/bin/python3) the same way 79-build-runner codified the hand-installed
+# node/bun toolchains. One distro package provides BOTH the CLI and the
+# bindings, built against the same KiCad version and the same default python3.
+#
+# Idempotent, no display server needed, restarts nothing.
+
+- name: Require Debian or Ubuntu for the KiCad package
+  ansible.builtin.assert:
+    that:
+      - ansible_os_family == "Debian"
+    fail_msg: "81-kicad-headless supports Debian/Ubuntu only."
+  when: ansible_os_family is defined
+
+# The `when: ansible_os_family is defined` guard (house pattern, roles 02/65)
+# keeps the assert usable under the D-143 mini-playbook check, which runs with
+# gather_facts: false.
+
+- name: Ensure add-apt-repository support is present
+  ansible.builtin.apt:
+    name: software-properties-common
+    state: present
+    update_cache: true
+    cache_valid_time: 86400
+
+# Ubuntu 24.04 (noble) ships kicad 7.0.11 in the stock archive -- NOT KiCad 9.
+# The official KiCad PPA is required to get 9.x. Without it this role installs
+# 7.0.11 and the version assertion below correctly fails closed.
+- name: Add the official KiCad {{ kicad_major_version }} release PPA
+  ansible.builtin.apt_repository:
+    repo: "ppa:kicad/kicad-{{ kicad_major_version }}.0-releases"
+    state: present
+    update_cache: true
+
+- name: Install KiCad {{ kicad_major_version }} headless toolchain package
+  ansible.builtin.apt:
+    name:
+      - "{{ kicad_package }}"
+      # kicad-libraries is the meta-package pulling kicad-symbols,
+      # kicad-footprints and kicad-packages3d. WITHOUT packages3d there is no
+      # /usr/share/kicad/3dmodels, so `kicad-cli pcb render` emits a bare
+      # substrate+copper+silkscreen image with NO component bodies -- a
+      # plausible-looking WRONG picture. Verified missing on node-g before this.
+      - kicad-libraries
+    # `latest`, NOT `present`: stock Ubuntu already ships kicad 7.x, so
+    # `present` short-circuits ("ok", changed=0) and never upgrades to the
+    # 9.x the PPA above provides. Verified on node-g (noble): the PPA candidate
+    # is 9.0.9~ubuntu24.04.1 while the installed stock build is 7.0.11.
+    state: latest
+    update_cache: true
+    cache_valid_time: 86400
+
+# Probe guard: the version/headless probes run whenever kicad-cli is on disk —
+# under a real converge that is always true post-install. Under `--check` on a
+# NOT-yet-converged host the install is only simulated, so the probes skip
+# instead of falsely failing scripts/deploy.sh's mandatory --check pre-flight.
+- name: Probe whether kicad-cli is installed
+  ansible.builtin.stat:
+    path: "{{ kicad_cli }}"
+  register: kicad_cli_stat
+
+- name: Verify KiCad major version and CLI availability
+  ansible.builtin.shell: |
+    set -eu
+    version="$({{ kicad_cli }} --version)"
+    case "$version" in
+      {{ kicad_major_version }}.*) ;;
+      *) echo "Expected KiCad {{ kicad_major_version }}.x, got: $version" >&2; exit 1 ;;
+    esac
+  register: kicad_version_probe
+  when: kicad_cli_stat.stat.exists
+  changed_when: false
+  failed_when: kicad_version_probe.rc != 0
+  check_mode: false
+
+- name: Verify the installed headless toolchain
+  ansible.builtin.shell: |
+    set -eu
+    {{ kicad_cli }} --version >/dev/null
+    {{ kicad_python }} -c 'import pcbnew; print(pcbnew.GetBuildVersion())' >/dev/null
+  register: kicad_headless_probe
+  when: kicad_cli_stat.stat.exists
+  changed_when: false
+  failed_when: kicad_headless_probe.rc != 0
+  check_mode: false
+
+# freerouting is OPTIONAL and included AFTER the toolchain, so a freerouting
+# problem can never block kicad-cli/pcbnew -- the gates depend on those.
+- name: Install freerouting (optional alternative router)
+  ansible.builtin.include_tasks: freerouting.yml
+  when: freerouting_enabled | default(true)

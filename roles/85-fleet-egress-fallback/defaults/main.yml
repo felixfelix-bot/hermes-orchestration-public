@@ -1,0 +1,108 @@
+---
+# 85-fleet-egress-fallback — failure-triggered WiFi fallback to a working AP.
+#
+# The fleet gateway can be alive as a LAN switch while its WAN is dead.  This
+# role installs a root systemd timer that detects "no internet on any primary
+# path" and brings up a pre-rendered WiFi profile (the operator's hotspot),
+# makes it the preferred default route, and fixes DNS.  When a healthy
+# non-fallback path returns it restores the primary.
+#
+# Self-gating: disabled by default and a no-op on hosts without a `wl*`
+# interface, so it is safe to add to playbook-node.yml for the whole fleet.
+#
+# Secrets: PSKs are never in this role.  Supply the ordered profile set at run
+# time as JSON:
+#   FLEET_WIFI_FALLBACK_PROFILES='[{"ssid":"...","key_mgmt":"psk","psk":"..."}]'
+# They are written only to the root-owned netplan/NM profiles.  The legacy
+# single-SSID variables remain for compatibility.
+fleet_egress_fallback_enabled: false
+fleet_egress_fallback_profiles: "{{ lookup('env', 'FLEET_WIFI_FALLBACK_PROFILES') | default('[]', true) | from_json }}"
+fleet_egress_fallback_ssid: ""
+# netplan key-management: psk | sae | owe | none
+fleet_egress_fallback_key_mgmt: "psk"
+fleet_egress_fallback_psk: "{{ lookup('env', 'FLEET_WIFI_FALLBACK_PSK') | default('', true) }}"
+
+# Ordered fallback candidates.  The runtime intersects this list with the
+# profiles present on the node and the SSIDs currently visible, then probes each
+# one for real internet + DNS.  Put independent APs here; open hotspots are
+# excluded below.
+fleet_egress_fallback_ssids:
+  - "fleet-7a"
+  - "fleet"
+  - "StarGate"
+  - "Pixel_9040"
+  - "FRITZ!Box 7490 AS"
+fleet_egress_fallback_metered_ssids:
+  - "Pixel_9040"
+fleet_egress_fallback_exclude_ssids:
+  - "TollGate-*"
+  - "tg-*"
+  - "tollgate-*"
+  - "berlin.freifunk.net"
+  - "dweb.freifunk.net"
+  - "BER-Portal"
+  - "FOSDEM"
+  - "_Free_Wifi_Berlin"
+  - "Geekz.open"
+fleet_egress_fallback_require_dns: true
+
+# Route metrics: the fallback wins while active; it idles above the primary.
+fleet_egress_fallback_metric: 50
+fleet_egress_fallback_idle_metric: 600
+fleet_egress_fallback_primary_metric: 600
+
+# Working resolvers, applied per-link only while the fallback is active.
+fleet_egress_fallback_dns:
+  - "9.9.9.9"
+  - "1.1.1.1"
+fleet_egress_fallback_manage_dns: true
+
+# Internet probes.  IP probes avoid a dependency on the dead gateway's DNS and
+# on `ping` (node-f does not ship ping).
+fleet_egress_fallback_probe_ips:
+  - "1.1.1.1"
+  - "9.9.9.9"
+fleet_egress_fallback_probe_hosts:
+  - "api.deepseek.com"
+  - "api.deepinfra.com"
+fleet_egress_fallback_probe_port: 443
+fleet_egress_fallback_probe_timeout_s: 5
+
+# Hysteresis / cadence.
+fleet_egress_fallback_fail_threshold: 2
+fleet_egress_fallback_recover_threshold: 3
+fleet_egress_fallback_interval_s: 60
+fleet_egress_fallback_start_delay_s: 120
+fleet_egress_fallback_settle_s: 8
+fleet_egress_fallback_dhcp_wait_s: 25
+fleet_egress_fallback_failback_probe_interval_s: 0
+fleet_egress_fallback_metered: true
+
+# Installation paths.
+fleet_egress_fallback_config_path: "/etc/hermes/egress-fallback.json"
+fleet_egress_fallback_script_path: "/usr/local/sbin/fleet_egress_fallback.py"
+fleet_egress_fallback_helper_dir: "/usr/local/lib/hermes"
+fleet_egress_fallback_state_dir: "/var/lib/hermes-egress-fallback"
+fleet_egress_fallback_state_file: "{{ fleet_egress_fallback_state_dir }}/state.json"
+fleet_egress_fallback_lock_file: "/run/hermes-egress-fallback.lock"
+fleet_egress_fallback_repo_root: "{{ role_path | dirname | dirname }}"
+
+# install | absent.  absent stops the timer, deactivates the fallback, and
+# removes the units/config (the WiFi profile is left in place by default).
+fleet_egress_fallback_state: present
+
+# never    -> install + enable the timer but leave it stopped
+# deferred -> install + enable + start; first tick after start_delay_s
+# now      -> also activate immediately (only safe when management is NOT the
+#             same WiFi radio that will switch)
+fleet_egress_fallback_activate: "deferred"
+
+# Profile management is a bootstrap-time action.  A normal playbook-node run
+# (no tags -> ansible_run_tags=['all']) only maintains the timer, so it never
+# needs the PSK again.  Use --tags bootstrap for the initial profile render.
+fleet_egress_fallback_manage_profile: "{{ 'bootstrap' in ansible_run_tags }}"
+
+# Optional operator alert command.  The script appends the message as the last
+# argument.  Empty means journal-only.
+fleet_egress_fallback_alert_cmd: ""
+fleet_egress_fallback_alert_cooldown_s: 3600

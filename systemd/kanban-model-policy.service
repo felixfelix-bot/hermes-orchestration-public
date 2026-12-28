@@ -1,0 +1,19 @@
+[Unit]
+Description=Kev model recommendations for ready cards (WS5B, async apply)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=900
+# Async: recommend a model for the top ready cards on the dispatcher's boards
+# and write it into each card's model_override. The dispatcher already passes
+# that override as `-m <model>`. Active overrides are policy-owned.
+ExecStart=/usr/bin/flock -n /tmp/kev_model_policy.lock %h/.hermes/scripts/kev_model_policy.py --once --ready --per-board 5 --limit 40 --apply-to-kanban
+Environment=HOME=%h
+Environment=PATH=%h/.hermes/hermes-agent/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Nice=19
+CPUWeight=10
+IOWeight=10
+MemoryMax=512M
+CPUQuota=40%

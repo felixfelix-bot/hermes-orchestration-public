@@ -1,0 +1,35 @@
+---
+# 19-private-offload — materialize private lane repos on the worker + register
+# the private offload set (D-128 8.9). Runs only where fleet_materialize_private.
+- name: Install materialize_private_boards
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/materialize_private_boards.py"
+    dest: "{{ hermes_home }}/scripts/materialize_private_boards.py"
+    mode: "0755"
+
+- name: Install peer_repo_mirror (P4 hub-initiated repo mirror to peers)
+  # Canonical source is scripts/fleet/peer_repo_mirror.sh (authority=repo in
+  # state/fleet/managed_files.json). Installed here so the P4 offload-mirror
+  # tooling is reproducible on converge, not hand-copied (2026-10-10).
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/peer_repo_mirror.sh"
+    dest: "{{ hermes_home }}/scripts/peer_repo_mirror.sh"
+    mode: "0755"
+
+- name: Materialize active private lane repos (worker nodes only)
+  command: >-
+    python3 {{ hermes_home }}/scripts/materialize_private_boards.py --apply
+    --only plebeian-pr-reviews,net4sats-mvp-v2,merchant-routing,llm-routing,router-quality,house-keeping,plebeian,tollgate-software,tollgate-infrastructure-kit,hermes-for-friends
+  register: mat
+  when: fleet_materialize_private | default(false) | bool
+  changed_when: "'created' in mat.stdout or 'cloned' in mat.stdout"
+  failed_when: false
+
+- name: Regenerate fit after materialization
+  command: "python3 {{ hermes_home }}/scripts/fleet_fit_build.py"
+  register: fit
+  changed_when: false
+  failed_when: false
+
+- name: Private-offload status
+  debug: { msg: "materialized={{ mat.stdout_lines | default([]) | length }} lanes; fit: {{ fit.stdout | default('') }}" }

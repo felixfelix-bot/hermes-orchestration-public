@@ -1,0 +1,43 @@
+#!/bin/sh
+# Managed by Ansible (roles/87-zram) — do not edit by hand.
+#
+# Warn when temp/build space grows past the threshold and log the biggest
+# consumers. Exits non-zero so the failure is visible in `systemctl --failed`
+# and the journal.
+THRESHOLD={{ memory_guard_threshold_pct }}
+warn=0
+
+# Report each FILESYSTEM once. `df` percent is a property of the filesystem, not
+# the directory: with memory_tmp_mode=mask, /tmp and the build root are both on
+# rootfs, so checking each path double-counts one full disk and — on a host whose
+# root is legitimately 90% full — fires every day forever. An alert that always
+# fires is an alert nobody reads.
+seen=""
+
+check() {
+    p="$1"
+    [ -d "$p" ] || return 0
+    fs=$(df --output=target "$p" 2>/dev/null | tail -1)
+    [ -n "$fs" ] || return 0
+    case " $seen " in *" $fs "*) return 0 ;; esac
+    seen="$seen $fs"
+
+    use=$(df --output=pcent "$p" | tail -1 | tr -dc 0-9)
+    [ -n "$use" ] || return 0
+    if [ "$use" -ge "$THRESHOLD" ]; then
+        echo "WARN: $p on $fs at ${use}% of capacity"
+        du -sh "$p"/* 2>/dev/null | sort -rh | head -10
+        warn=1
+    fi
+}
+
+check /tmp
+{% if memory_tmpdir_enabled | bool %}
+check {{ memory_build_root }}
+{% endif %}
+
+if findmnt -no FSTYPE /tmp 2>/dev/null | grep -q tmpfs; then
+    echo "INFO: /tmp is a RAM disk; its contents count against RAM"
+fi
+
+exit $warn

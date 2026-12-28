@@ -1,0 +1,10 @@
+[Unit]
+Description=Hermes MPTCP uplink selection tick
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/python3 {{ mptcp_client_helper_dir }}/mptcp_uplink_select.py --once --config {{ mptcp_client_config_dir }}/selector.json --state {{ mptcp_client_state_dir }}/state.json

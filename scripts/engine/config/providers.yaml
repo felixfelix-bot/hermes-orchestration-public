@@ -1,0 +1,63 @@
+# providers.yaml — router provider config (config-as-code)
+#
+# WHY THIS FILE EXISTS
+# --------------------
+# `src/ollama_quota_tracker.py::_load_limits()` reads this path:
+#     <bot_dir>/config/providers.yaml   →   ollama_cloud.included_quota_tokens_*
+# and falls back to hardcoded constants in the module when it is absent.
+#
+# Until 2026-12-10 that file did NOT exist — not in this repo and not on the
+# node — so the fallbacks were the only source of truth. That is the worst of
+# both worlds: the numbers are used for a quota decision (a window >=100% makes
+# the lane read "exhausted") yet nothing in version control or review could
+# change them, and no comment told the reader they were unverified.
+#
+# The values below are the OLD code defaults, promoted to reviewable config.
+# They are OUR ASSUMPTION of Ollama Cloud's included allowance, not a reading of
+# it: `https://ollama.com/api/usage` returns daily `request_count` only — no
+# limits, no reset timestamps (verified 2026-12-10, all three accounts, HTTP 200
+# in 0.49-0.79s, top-level keys: range/scope/granularity/from/until/totals/
+# buckets; zero occurrences of "limit", "quota", "reset", "plan" or "tier").
+#
+# CONSEQUENCE, stated plainly: percentages derived from these caps are
+# ESTIMATES. `/quota` reports them with status="estimated" and
+# server_status="unknown" — never as provider truth. Do not add a reset anchor
+# here: we have no provider-issued reset time, and inventing one would make a
+# rolling estimate look like a real window.
+#
+# If Ollama publishes an authoritative limits endpoint, wire it, and let it
+# override these numbers rather than editing them.
+
+ollama_cloud:
+  # 5-hour session window.
+  included_quota_tokens_session: 500000000      # 500M / 5h (assumed)
+
+  # 7-day weekly window. This is the window the operator's "use it before it
+  # resets" question is about, so a wrong value here is a wrong answer.
+  included_quota_tokens_weekly: 3500000000      # 3.5B / 7d (assumed)
+
+  # MONTHLY IS DELIBERATELY ABSENT.
+  # `_load_limits()` sets monthly_is_quota=True only when this key is present,
+  # and a 30-day window CONTAINS the 7-day one — so declaring a monthly cap
+  # equal to the weekly cap makes "monthly >= 100%" a mathematical certainty for
+  # any lane that uses more than one weekly cap in a month. That is arithmetic,
+  # not consumption, and it previously pinned the lane as exhausted forever.
+  # Uncomment ONLY with a real, vendor-documented monthly figure.
+  # included_quota_tokens_monthly: 0
+
+  # ── Observation policy ────────────────────────────────────────────────────
+  # The usage endpoint exposes analytics buckets only — no limits, no reset
+  # timestamps (verified 2026-12-10: HTTP 200 on all three accounts, top-level
+  # keys range/scope/granularity/from/until/totals/buckets; ZERO occurrences of
+  # "limit", "quota", "reset", "plan" or "tier"). So a *fresh* observation can
+  # still carry no quota truth, and these knobs govern how often we ask and how
+  # hard we back off when the answer is unusable.
+  #
+  # Read per-call by ollama_extra_usage._observation_config() with the module
+  # constants as last-resort fallback, so tuning needs a config edit + converge,
+  # never a code review. Contract: scripts/engine/test_ollama_quota_config.py.
+  observation:
+    cache_ttl_s: 30          # reuse a successful observation this long
+    backoff_base_s: 30       # first failure wait; doubles per consecutive fail
+    backoff_cap_s: 300       # never wait longer than this, even at steady state
+    request_timeout_s: 2     # hard per-request timeout (never blocks dispatch)

@@ -1,0 +1,24 @@
+---
+# 98-solix-c1000 — Anker SOLIX C1000 BLE collector (node-f) + ContextVM relay
+# control service (OpenBao-gated). Run on node-f (only host with BT in range).
+solix_c1000_enabled: true
+solix_c1000_user: "{{ ansible_user | default('fleet') }}"
+solix_c1000_group: "{{ ansible_user | default('fleet') }}"
+# Derived from the user so the playbook does not need ansible_env facts
+# (gather_facts: false on the slow/lossy node-f FIPS link).
+solix_c1000_home: "/home/{{ solix_c1000_user }}"
+solix_c1000_mac: "7C:E9:13:93:7F:8C"
+solix_c1000_metrics_bind: "::"
+solix_c1000_metrics_port: 9106
+solix_c1000_control_bind: "127.0.0.1"
+solix_c1000_control_port: 9107
+solix_c1000_poll_seconds: 5
+solix_c1000_services_dir: "{{ solix_c1000_home }}/.hermes/services/solix"
+solix_c1000_venv: "{{ solix_c1000_home }}/.local/share/solix/venv"
+solix_c1000_state_file: "{{ solix_c1000_home }}/.local/state/solix-collector/state.json"
+solix_c1000_health_port: 9108
+solix_c1000_relays: "wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net,wss://relay2.contextvm.org"
+solix_c1000_openbao_env: "{{ solix_c1000_home }}/.hermes/openbao-solix/env"
+# Source-scoped FIPS nft allow: VictoriaMetrics on node-c scrapes :9106.
+solix_c1000_scrape_source: "fd00:db8::1"
+solix_c1000_manage_fips: true

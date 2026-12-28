@@ -1,0 +1,17 @@
+---
+# Restart the loopback relay whenever its script or unit changes so a merged
+# fix (e.g. POST body forwarding) is actually live.
+- name: Restart public edge relay
+  ansible.builtin.systemd:
+    name: hermes-bond-edge-relay.service
+    state: restarted
+    daemon_reload: true
+    scope: user
+
+- name: Restart public edge canary timer
+  # Clear a failed oneshot state and reschedule so an interrupted/older apply
+  # cannot leave the timer active with no next elapse (observed on node-f/VPS).
+  ansible.builtin.shell: |
+    systemctl --user reset-failed hermes-public-edge-canary.service hermes-public-edge-canary.timer >/dev/null 2>&1 || true
+    systemctl --user restart hermes-public-edge-canary.timer
+  changed_when: false

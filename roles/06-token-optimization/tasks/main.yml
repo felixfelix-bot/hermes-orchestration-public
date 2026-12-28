@@ -1,0 +1,54 @@
+---
+# 06-token-optimization — semantic cache, model cascade, local lint.
+# Reduces cloud API token consumption by ~70-90% via 5 strategies:
+# ① Semantic cache in zai_proxy (repeated queries = 0 tokens)
+# ② Model cascade (simple tasks → local Ollama, free)
+# ③ Prompt structure rules (static first → enables provider caching)
+# ④ Local AST-lint (fix trivial errors without cloud round-trip)
+#
+# NOTE: code_index.py REMOVED — replaced by graphify (role 06-graphify).
+# The nightly code index refresh cron is now graphify-refresh.
+
+# ── symlink scripts to ~/.hermes/scripts/ (required by hermes cron) ──────────
+
+- name: Symlink local_lint.py to scripts dir
+  file:
+    src: "{{ bot_dir }}/local_lint.py"
+    dest: "{{ scripts_dir }}/local_lint.py"
+    state: link
+    force: yes
+
+# ── ollama fallback config: REMOVED (2026-10-12, pr/retire-local-inference) ───
+# This role used to (re)create ollama_fallback.json {enabled:true} — a SECOND
+# writer of the on-box local fallback. On-box local inference is retired; role
+# 05-local-llm now owns ollama_fallback.json and writes it disabled.
+
+# ── restart zai_proxy to pick up cache + cascade code ────────────────────────
+
+- name: Restart zai_proxy (semantic cache + cascade now active)
+  systemd:
+    name: zai-proxy
+    scope: user
+    state: restarted
+  failed_when: false
+
+- name: Wait for proxy to come up
+  uri:
+    url: http://127.0.0.1:9099/health
+    method: GET
+  register: proxy_health
+  retries: 5
+  delay: 2
+  until: proxy_health.status == 200
+  failed_when: false
+
+# ── status ──────────────────────────────────────────────────────────────────
+
+- name: Token optimization status
+  debug:
+    msg: >-
+      Semantic cache: active in zai_proxy (92% similarity, 1h TTL).
+      Code index: replaced by graphify (role 06-graphify).
+      Model cascade: requests <4KB → local Ollama first (free).
+      Local lint: python3 {{ bot_dir }}/local_lint.py <file>.
+      Nightly graph refresh: 02:00 (graphify-refresh cron).

@@ -1,0 +1,11 @@
+[Unit]
+Description=Re-pin egress DNS after an uplink or gateway change
+
+[Timer]
+OnBootSec=30
+OnUnitActiveSec={{ fleet_egress_dns_interval_s }}
+AccuracySec=5
+Persistent=true
+
+[Install]
+WantedBy=timers.target

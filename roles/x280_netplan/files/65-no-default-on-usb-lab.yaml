@@ -1,0 +1,11 @@
+# The lab adapter must never provide a default route (2026-10-25 blackhole).
+network:
+  version: 2
+  ethernets:
+    lab-uplink:
+      match:
+        macaddress: "9c:69:d3:ca:3c:fe"
+      dhcp4: true
+      dhcp-identifier: mac
+      dhcp4-overrides:
+        use-routes: false

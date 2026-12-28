@@ -1,0 +1,22 @@
+[Unit]
+Description=Share the flat router over the FIPS mesh (token-authed)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=HOME=%h
+# SECURITY (audit 2026-12-04 C2): replaced router_share.py (a socat byte relay).
+# A raw relay cannot verify a credential AND re-dials from loopback, so the
+# router could not distinguish a mesh peer from a local process. This requires
+# the fleet router token at the mesh edge and forwards to loopback only.
+# The Ansible role templates --listen from this node's fips0 address; ::1 here is
+# the inert fallback for a manual start, which fails closed (no mesh reach).
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/router_mesh_relay.py --mode serve --listen ::1 --port 9099 --upstream 127.0.0.1 --upstream-port 9099
+NoNewPrivileges=true
+PrivateTmp=true
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

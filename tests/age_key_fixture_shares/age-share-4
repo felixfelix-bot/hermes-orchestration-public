@@ -1,0 +1,2 @@
+# DUMMY fixture share 4 — deliberately not a secret and not a key.
+# Committed only so roll 78's `copy src` has a source under --check.

@@ -1,0 +1,30 @@
+---
+- name: Restart relay strfry
+  ansible.builtin.systemd:
+    name: "{{ relay_strfry_unit }}"
+    state: restarted
+    daemon_reload: true
+  become: true
+
+- name: Restart nginx
+  # RESTART, not reload. On the first converge nginx is running the stock
+  # wildcard default site (installed moments earlier); a reload then cannot bind
+  # the address-specific mesh listen while the inherited wildcard socket is
+  # still held — the reload fails and nginx silently keeps the wildcard
+  # (observed on node-e, gate 6, 2026-10-13):
+  #   [emerg] bind() to [fd59:...]:80 failed (98: Address already in use)
+  #   ... still could not bind()
+  # Only a restart drops the inherited sockets. The cost (dropping live
+  # websockets on a config change) is paid once, at deploy time.
+  ansible.builtin.systemd:
+    name: nginx
+    state: restarted
+    daemon_reload: true
+  become: true
+
+- name: Reload fips firewall
+  ansible.builtin.systemd:
+    name: fips-firewall
+    state: reloaded
+  failed_when: false
+  become: true

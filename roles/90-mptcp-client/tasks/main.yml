@@ -1,0 +1,186 @@
+---
+# 90-mptcp-client — opportunistic per-host MPTCP bonding client.
+#
+# Self-gating on mptcp_client_enabled (default false; enabled for hosts in
+# [mptcp_clients]). The OMR Shadowsocks key is read from OpenBao in memory and
+# rendered to a 0600 root-only ss-local config; it is never in the repo.
+
+- name: MPTCP client | Fetch OMR credentials from OpenBao (in-memory)
+  when: mptcp_client_enabled | bool
+  block:
+    - name: MPTCP client | Fetch the Shadowsocks key
+      ansible.builtin.command:
+        argv:
+          - "{{ hermes_home }}/scripts/fleet_secret.py"
+          - get
+          - "{{ mptcp_client_secret_name }}"
+          - --field
+          - "{{ mptcp_client_key_field }}"
+      register: _mptcp_secret_key
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: MPTCP client | Fetch the Shadowsocks method
+      ansible.builtin.command:
+        argv:
+          - "{{ hermes_home }}/scripts/fleet_secret.py"
+          - get
+          - "{{ mptcp_client_secret_name }}"
+          - --field
+          - "{{ mptcp_client_method_field }}"
+      register: _mptcp_secret_method
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: MPTCP client | Assert the OMR secret is readable
+      ansible.builtin.assert:
+        that:
+          - _mptcp_secret_key.rc == 0
+          - _mptcp_secret_key.stdout | length > 0
+          - _mptcp_secret_method.rc == 0
+          - _mptcp_secret_method.stdout | length > 0
+        fail_msg: >-
+          Could not read {{ mptcp_client_secret_name }} from OpenBao.
+          Check the node's AppRole grant and fleet_secret.py.
+      no_log: true
+
+- name: MPTCP client | Install and configure
+  when: mptcp_client_enabled | bool
+  become: true
+  block:
+    - name: MPTCP client | Check MPTCP kernel support
+      ansible.builtin.stat:
+        path: /proc/sys/net/mptcp/enabled
+      register: _mptcp_kernel
+
+    - name: MPTCP client | Require kernel MPTCP
+      ansible.builtin.assert:
+        that:
+          - _mptcp_kernel.stat.exists
+        fail_msg: "No /proc/sys/net/mptcp/enabled; this kernel lacks MPTCP."
+
+    - name: MPTCP client | Enable net.mptcp.enabled at runtime
+      ansible.builtin.shell: |
+        if [ "$(cat /proc/sys/net/mptcp/enabled 2>/dev/null)" != "1" ]; then
+          echo 1 > /proc/sys/net/mptcp/enabled
+        fi
+      changed_when: false
+
+    - name: MPTCP client | Persist net.mptcp.enabled
+      ansible.builtin.copy:
+        content: "net.mptcp.enabled = 1\n"
+        dest: /etc/sysctl.d/90-mptcp-client.conf
+        mode: '0644'
+
+    - name: MPTCP client | Check for ss-local
+      ansible.builtin.command: command -v ss-local
+      register: _mptcp_ss_local
+      changed_when: false
+      failed_when: false
+
+    - name: MPTCP client | Install shadowsocks-libev when ss-local is missing
+      ansible.builtin.apt:
+        name: shadowsocks-libev
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: _mptcp_ss_local.rc != 0
+
+    - name: MPTCP client | Create config, state and helper directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+      loop:
+        - "{{ mptcp_client_config_dir }}"
+        - "{{ mptcp_client_state_dir }}"
+        - "{{ mptcp_client_helper_dir }}"
+
+    - name: MPTCP client | Install egress_health helper
+      ansible.builtin.copy:
+        src: "{{ role_path }}/../../scripts/fleet/egress_health.py"
+        dest: "{{ mptcp_client_helper_dir }}/egress_health.py"
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: MPTCP client | Install uplink selector
+      ansible.builtin.copy:
+        src: "{{ role_path }}/../../scripts/fleet/mptcp_uplink_select.py"
+        dest: "{{ mptcp_client_helper_dir }}/mptcp_uplink_select.py"
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: MPTCP client | Render ss-local config
+      ansible.builtin.template:
+        src: ss-local.json.j2
+        dest: "{{ mptcp_client_config_dir }}/ss-local.json"
+        owner: root
+        group: root
+        mode: '0600'
+      vars:
+        mptcp_client_key: "{{ _mptcp_secret_key.stdout | trim }}"
+        mptcp_client_method: "{{ _mptcp_secret_method.stdout | trim }}"
+      no_log: true
+      notify: Restart mptcp client
+
+    - name: MPTCP client | Render selector config
+      ansible.builtin.template:
+        src: selector.json.j2
+        dest: "{{ mptcp_client_config_dir }}/selector.json"
+        owner: root
+        group: root
+        mode: '0644'
+      notify: Run mptcp selector
+
+    - name: MPTCP client | Install mptcp-client service
+      ansible.builtin.template:
+        src: mptcp-client.service.j2
+        dest: /etc/systemd/system/mptcp-client.service
+        owner: root
+        group: root
+        mode: '0644'
+      notify: Reload systemd for mptcp client
+
+    - name: MPTCP client | Install selector service
+      ansible.builtin.template:
+        src: mptcp-client-select.service.j2
+        dest: /etc/systemd/system/mptcp-client-select.service
+        owner: root
+        group: root
+        mode: '0644'
+      notify: Reload systemd for mptcp client
+
+    - name: MPTCP client | Install selector timer
+      ansible.builtin.template:
+        src: mptcp-client-select.timer.j2
+        dest: /etc/systemd/system/mptcp-client-select.timer
+        owner: root
+        group: root
+        mode: '0644'
+      notify: Reload systemd for mptcp client
+
+    - name: MPTCP client | Enable and start mptcp-client
+      ansible.builtin.systemd:
+        name: mptcp-client
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: MPTCP client | Enable and start selector timer
+      ansible.builtin.systemd:
+        name: mptcp-client-select.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: MPTCP client | Run selector once
+      ansible.builtin.systemd:
+        name: mptcp-client-select.service
+        state: started
+        daemon_reload: true

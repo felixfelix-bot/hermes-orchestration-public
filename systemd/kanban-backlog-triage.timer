@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly backlog triage report
+[Timer]
+OnCalendar=Mon 04:15
+RandomizedDelaySec=600
+Persistent=true
+AccuracySec=60
+[Install]
+WantedBy=timers.target

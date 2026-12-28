@@ -1,0 +1,185 @@
+---
+# 99-public-edge-canary — install per-origin public-edge reachability canary.
+- name: Ensure canary directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ public_edge_canary_scripts_dir }}"
+    - "{{ public_edge_canary_bot_dir }}"
+    - "{{ public_edge_canary_home }}/.local/bin"
+    - "{{ public_edge_canary_home }}/.config/systemd/user"
+
+- name: Install public edge canary and dashboard helper
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "0755"
+  loop:
+    - { src: "public_edge_canary.py", dest: "{{ public_edge_canary_scripts_dir }}/public_edge_canary.py" }
+    - { src: "bond_dashboard.sh", dest: "{{ public_edge_canary_scripts_dir }}/bond_dashboard.sh" }
+    - { src: "bond_dashboard.sh", dest: "{{ public_edge_canary_home }}/.local/bin/bond-dashboard" }
+
+- name: Install optional fallback SSH tunnel unit (e.g. T14 -> observability Grafana)
+  ansible.builtin.copy:
+    dest: "{{ public_edge_canary_home }}/.config/systemd/user/hermes-bond-fallback-tunnel.service"
+    mode: "0644"
+    content: |
+      # Managed by role 99-public-edge-canary. Do not hand-edit.
+      [Unit]
+      Description=Hermes bond dashboard fallback SSH tunnel
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes \
+        -o AddressFamily=any \
+        -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+        -o StrictHostKeyChecking=accept-new \
+        {{ public_edge_canary_fallback_tunnel_proxy_args }}-L 127.0.0.1:{{ public_edge_canary_fallback_tunnel_local_port }}:127.0.0.1:{{ public_edge_canary_fallback_tunnel_remote_port }} \
+        {{ public_edge_canary_fallback_tunnel_host }}
+      Restart=always
+      RestartSec=10
+
+      [Install]
+      WantedBy=default.target
+  when:
+    - public_edge_canary_fallback_tunnel | bool
+    - public_edge_canary_fallback_tunnel_host | length > 0
+  register: pe_tunnel_unit
+
+- name: Stop fallback tunnel when disabled
+  ansible.builtin.systemd:
+    name: hermes-bond-fallback-tunnel.service
+    enabled: false
+    state: stopped
+    scope: user
+  failed_when: false
+  when: not (public_edge_canary_fallback_tunnel | bool)
+
+- name: Install public edge relay script when enabled
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/public_edge_relay.py"
+    dest: "{{ public_edge_canary_scripts_dir }}/public_edge_relay.py"
+    mode: "0755"
+  when:
+    - public_edge_relay_enabled | bool
+    - public_edge_relay_upstream | length > 0
+  register: pe_relay_script
+  notify: Restart public edge relay
+
+- name: Install public edge relay unit when enabled
+  ansible.builtin.copy:
+    dest: "{{ public_edge_canary_home }}/.config/systemd/user/hermes-bond-edge-relay.service"
+    mode: "0644"
+    content: |
+      # Managed by role 99-public-edge-canary. Do not hand-edit.
+      [Unit]
+      Description=Hermes bond dashboard loopback fallback relay
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      ExecStart=/usr/bin/python3 {{ public_edge_canary_scripts_dir }}/public_edge_relay.py \
+        --bind 127.0.0.1 --port {{ public_edge_relay_port }} \
+        --upstream {{ public_edge_relay_upstream }} \
+        --host-header {{ public_edge_relay_host_header }}
+      Restart=always
+      RestartSec=10
+
+      [Install]
+      WantedBy=default.target
+  when:
+    - public_edge_relay_enabled | bool
+    - public_edge_relay_upstream | length > 0
+  register: pe_relay_unit
+  notify: Restart public edge relay
+
+- name: Stop relay when disabled
+  ansible.builtin.systemd:
+    name: hermes-bond-edge-relay.service
+    enabled: false
+    state: stopped
+    scope: user
+  failed_when: false
+  when: not (public_edge_relay_enabled | bool)
+
+- name: Install public edge canary service unit
+  ansible.builtin.copy:
+    dest: "{{ public_edge_canary_home }}/.config/systemd/user/hermes-public-edge-canary.service"
+    mode: "0644"
+    content: |
+      # Managed by role 99-public-edge-canary. Do not hand-edit.
+      [Unit]
+      Description=Public dashboard edge canary (DNS/TCP/TLS/HTTP + fallback)
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart={{ public_edge_canary_exec }}
+  register: pe_canary_unit
+  notify: Restart public edge canary timer
+
+- name: Install public edge canary timer unit
+  ansible.builtin.copy:
+    dest: "{{ public_edge_canary_home }}/.config/systemd/user/hermes-public-edge-canary.timer"
+    mode: "0644"
+    content: |
+      # Managed by role 99-public-edge-canary. Do not hand-edit.
+      [Unit]
+      Description=Run the public dashboard edge canary every {{ public_edge_canary_interval_s }}s
+
+      [Timer]
+      OnBootSec=30
+      OnUnitActiveSec={{ public_edge_canary_interval_s }}
+      AccuracySec=15
+      Persistent=true
+
+      [Install]
+      WantedBy=timers.target
+  register: pe_canary_timer
+  notify: Restart public edge canary timer
+
+- name: Reload user systemd (public edge canary)
+  ansible.builtin.command: systemctl --user daemon-reload
+  changed_when: false
+  failed_when: false
+
+- name: Enable fallback tunnel when configured
+  ansible.builtin.systemd:
+    name: hermes-bond-fallback-tunnel.service
+    enabled: true
+    state: started
+    scope: user
+  when:
+    - public_edge_canary_fallback_tunnel | bool
+    - public_edge_canary_fallback_tunnel_host | length > 0
+  failed_when: false
+
+- name: Enable and start the public edge canary timer
+  ansible.builtin.systemd:
+    name: hermes-public-edge-canary.timer
+    enabled: true
+    state: started
+    scope: user
+  failed_when: false
+
+- name: Enable and start the public edge relay when configured
+  ansible.builtin.systemd:
+    name: hermes-bond-edge-relay.service
+    enabled: true
+    state: started
+    scope: user
+  when:
+    - public_edge_relay_enabled | bool
+    - public_edge_relay_upstream | length > 0
+  failed_when: false
+
+- name: Run the public edge canary once now
+  ansible.builtin.command: "{{ public_edge_canary_exec }}"
+  changed_when: false
+  failed_when: false

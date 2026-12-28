@@ -1,0 +1,454 @@
+---
+# 05-local-llm — on-box Ollama (install by RAM tier) + zai_proxy fallback +
+# local-secure profile for sensitive tasks.
+#
+# 2026-10-12 (pr/retire-local-inference + pr/retire-local-followup): RETIRED by
+# default. `ollama_local_enabled` (defaults/main.yml) is false → this role STOPS +
+# DISABLES the ollama service, REMOVES the orphaned ollama-warmup units + the
+# lastresort drop-in, disables the zai_proxy ollama fallback, and removes the
+# local-only `local-secure` profile. Set ollama_local_enabled=true to restore the
+# old behaviour (the opt-in block below is the verbatim prior role).
+#
+# Run: ansible-playbook playbook.yml --tags local-llm --ask-become-pass
+# (sudo needed only for the Ollama install / service mask)
+
+# ── CAPACITY GATE (2026-11-22) ──────────────────────────────────────────────
+# Evaluated BEFORE the retire block: a host that is opted in but cannot
+# residency-host the pinned model is RETIRED (ollama stopped/disabled), not left
+# running from whatever prior state it had. Read-only — no install, no pull.
+- name: Evaluate local-LLM eligibility (capacity gate)
+  tags: [local-llm-gate]
+  when:
+    - ollama_local_enabled | default(false) | bool
+    - local_llm_configured | default(false) | bool
+  block:
+    # check_mode: false so a --check run still evaluates the real gate.
+    - name: Read available memory (MiB)
+      ansible.builtin.command: awk '/^MemAvailable:/{printf "%.1f", $2/1024/1024}' /proc/meminfo
+      register: _llm_memavail
+      changed_when: false
+      check_mode: false
+
+    - name: Read free space on the model root
+      ansible.builtin.command: df -BG --output=avail {{ local_llm_root }}
+      register: _llm_disk
+      changed_when: false
+      check_mode: false
+
+    - name: Measure RAM and disk against the gate
+      ansible.builtin.set_fact:
+        local_llm_ram_total_gb: "{{ (ansible_facts.memtotal_mb | int / 1024) | round(1) }}"
+        local_llm_ram_avail_gb: "{{ _llm_memavail.stdout | float }}"
+        local_llm_disk_free_gb: "{{ _llm_disk.stdout_lines[-1] | trim | regex_replace('G$', '') | int }}"
+
+    - name: Evaluate the capacity gate
+      ansible.builtin.set_fact:
+        local_llm_ram_ok: "{{ (ansible_facts.memtotal_mb | int) >= (local_llm_min_ram_gb | int) * 1024 }}"
+        local_llm_avail_ok: >-
+          {{ true if not (local_llm_require_available_ram | default(true) | bool)
+             else ((local_llm_ram_avail_gb | float) >= (local_llm_min_available_gb | int)) }}
+        local_llm_disk_ok: "{{ (local_llm_disk_free_gb | int) >= (local_llm_min_disk_gb | int) }}"
+
+    - name: Summarize the gate
+      ansible.builtin.set_fact:
+        local_llm_gate_ok: "{{ (local_llm_ram_ok | bool) and (local_llm_avail_ok | bool) and (local_llm_disk_ok | bool) }}"
+        local_llm_gate_reason: >-
+          {{ 'ok' if (local_llm_ram_ok | bool and local_llm_avail_ok | bool and local_llm_disk_ok | bool)
+             else ([]
+                   + (['ram_total ' ~ local_llm_ram_total_gb ~ 'G < ' ~ local_llm_min_ram_gb ~ 'G']
+                      if not (local_llm_ram_ok | bool) else [])
+                   + (['ram_avail ' ~ local_llm_ram_avail_gb ~ 'G < ' ~ local_llm_min_available_gb ~ 'G']
+                      if not (local_llm_avail_ok | bool) else [])
+                   + (['disk_free ' ~ local_llm_disk_free_gb ~ 'G < ' ~ local_llm_min_disk_gb ~ 'G']
+                      if not (local_llm_disk_ok | bool) else [])) | join('; ') }}
+
+    - name: Capacity gate not met — this host stays retired
+      ansible.builtin.debug:
+        msg: >-
+          05-local-llm: SKIP {{ inventory_hostname }} — gate {{ local_llm_gate_reason }}.
+          No install, no pull; retirement is enforced instead.
+          (ram_total={{ local_llm_ram_total_gb }}G,
+          ram_avail={{ local_llm_ram_avail_gb }}G,
+          disk_free={{ local_llm_disk_free_gb }}G)
+      when: not (local_llm_gate_ok | bool)
+
+- name: Default eligibility to false when the gate was not evaluated
+  ansible.builtin.set_fact:
+    local_llm_gate_ok: "{{ local_llm_gate_ok | default(false) }}"
+
+# ── RETIRE (default): stop ollama, remove the local-warmup machinery ────────
+# 2026-10-12 (pr/retire-local-followup): the first retirement stopped ollama but
+# it CAME BACK. `ollama.service` ships as a real file with `Restart=always`, so
+# `systemctl mask` errored ("File '/etc/systemd/system/ollama.service' already
+# exists") — swallowed by failed_when:false — while the pre-retire
+# `ollama-warmup.{service,timer}` (`Requires=ollama.service`, re-runs every 5 min)
+# and the `ollama-local-lastresort.conf` drop-in kept resurrecting it. Retire now
+# = disable+stop ollama AND remove the warmup units + drop-in.
+- name: Retire on-box local LLM
+  tags: [local-llm-retire]
+  when: >-
+    (not (ollama_local_enabled | default(false) | bool))
+    or ((local_llm_configured | default(false) | bool)
+        and not (local_llm_gate_ok | bool))
+  block:
+    - name: Stop + disable the on-box ollama service
+      systemd:
+        name: ollama
+        enabled: no
+        state: stopped
+      become: yes
+      failed_when: false
+
+    - name: Stop + disable the (orphaned) ollama-warmup units
+      systemd:
+        name: "{{ item }}"
+        enabled: no
+        state: stopped
+      loop: [ollama-warmup.timer, ollama-warmup.service]
+      become: yes
+      failed_when: false
+
+    - name: Remove the orphaned ollama-warmup unit files
+      file:
+        path: "/etc/systemd/system/{{ item }}"
+        state: absent
+      loop: [ollama-warmup.service, ollama-warmup.timer]
+      become: yes
+      failed_when: false
+
+    - name: Remove the ollama-local-lastresort drop-in
+      file:
+        path: "/etc/systemd/system/ollama.service.d/ollama-local-lastresort.conf"
+        state: absent
+      become: yes
+      failed_when: false
+
+    - name: Reload systemd after removing the local-LLM units/drop-in
+      systemd:
+        daemon_reload: yes
+      become: yes
+      failed_when: false
+
+    - name: Disable the zai_proxy ollama fallback config
+      copy:
+        dest: "{{ bot_dir }}/ollama_fallback.json"
+        mode: "0644"
+        content: |
+          {
+            "enabled": false,
+            "model": null,
+            "tier": "none",
+            "cost": "free",
+            "retired": "2026-10-12 pr/retire-local-inference"
+          }
+
+    - name: Remove the local-only `local-secure` profile (retired)
+      file:
+        path: "{{ hermes_home }}/profiles/local-secure"
+        state: absent
+
+    - name: Remove the manager SOUL local-LLM block
+      blockinfile:
+        path: "{{ hermes_home }}/profiles/manager/SOUL.md"
+        marker: "# {mark} LOCAL LLM FALLBACK"
+        state: absent
+      failed_when: false
+
+    - name: Remove the throttled_daemon local-LLM note
+      blockinfile:
+        path: "{{ bot_dir }}/throttled_daemon.sh"
+        marker: "# {mark} LOCAL LLM FALLBACK"
+        state: absent
+      failed_when: false
+
+    - name: On-box local LLM retired
+      debug:
+        msg: >-
+          On-box local LLM RETIRED (ollama stopped+disabled, warmup units +
+          lastresort drop-in removed; ollama_fallback
+          disabled; local-secure removed). Set ollama_local_enabled=true to
+          restore.
+
+# ── OPT-IN: llama.cpp backend (x86, 2026-11-23) ─────────────────────────────
+# The gate is shared; the runtime is not. Ollama 0.40.17 refuses this model on
+# x86 ("requires MLX support"); llama.cpp b12600+ runs the GGUF.
+- name: Install + configure llama.cpp (capacity-gated)
+  when:
+    - ollama_local_enabled | default(false) | bool
+    - (local_llm_backend | default('none')) == 'llamacpp'
+    - local_llm_gate_ok | bool
+  block:
+    - name: llama.cpp backend
+      ansible.builtin.import_tasks: llamacpp.yml
+
+# ── OPT-IN: capacity-gated pinned model (Ollama, Apple silicon) ─────────────
+# A non-empty `local_llm_models` selects this branch. The capacity gate above
+# decided eligibility; an ineligible host never reaches this block and is
+# retired instead. Nothing here runs without `local_llm_gate_ok`.
+- name: Install + configure a pinned local model (capacity-gated)
+  when:
+    - ollama_local_enabled | default(false) | bool
+    - (local_llm_backend | default('none')) == 'ollama'
+    - local_llm_models | default([]) | length > 0
+    - local_llm_gate_ok | bool
+  block:
+    # ── install + configure ────────────────────────────────────────────────
+    - name: Install and configure the pinned model
+      tags: [local-llm-install]
+      block:
+        - name: Check whether Ollama is already installed
+          ansible.builtin.command: command -v ollama
+          register: _llm_which
+          failed_when: false
+          changed_when: false
+
+        - name: Install Ollama ({{ local_llm_ollama_version | default('installer default', true) }})
+          ansible.builtin.shell: |
+            set -o pipefail
+            {{ ('OLLAMA_VERSION=' ~ local_llm_ollama_version ~ ' ') if (local_llm_ollama_version | default('')) else '' }}curl -fsSL https://ollama.com/install.sh | sh
+          args:
+            executable: /bin/bash
+          become: true
+          when: _llm_which.rc != 0
+
+        - name: Ensure the Ollama drop-in directory exists
+          ansible.builtin.file:
+            path: /etc/systemd/system/ollama.service.d
+            state: directory
+            mode: "0755"
+          become: true
+
+        # A drop-in, never an edit of /etc/systemd/system/ollama.service: the
+        # installer owns that file and rewrites it on upgrade.
+        - name: Render the runtime drop-in (Vulkan + memory budget)
+          ansible.builtin.copy:
+            dest: /etc/systemd/system/ollama.service.d/10-local-llm.conf
+            mode: "0644"
+            content: |
+              # Managed by role 05-local-llm. Do not hand-edit.
+              [Service]
+              Environment="OLLAMA_HOST=127.0.0.1:11434"
+              Environment="OLLAMA_VULKAN={{ 1 if (local_llm_vulkan | bool) else 0 }}"
+              Environment="OLLAMA_FLASH_ATTENTION=1"
+              Environment="OLLAMA_KV_CACHE_TYPE={{ local_llm_kv_cache_type }}"
+              Environment="OLLAMA_CONTEXT_LENGTH={{ local_llm_ctx }}"
+              Environment="OLLAMA_MAX_LOADED_MODELS=1"
+              Environment="OLLAMA_NUM_PARALLEL=1"
+              Environment="OLLAMA_KEEP_ALIVE={{ local_llm_keep_alive }}"
+          become: true
+          notify: restart ollama
+
+        - name: Enable and start Ollama
+          ansible.builtin.systemd:
+            name: ollama
+            enabled: true
+            state: started
+            daemon_reload: true
+          become: true
+
+        - name: Wait for the Ollama API
+          ansible.builtin.uri:
+            url: http://127.0.0.1:11434/api/tags
+            return_content: true
+          register: _llm_tags
+          retries: 20
+          delay: 3
+          until: (_llm_tags.status | default(0)) == 200
+          changed_when: false
+
+        - name: Pull any missing pinned model
+          ansible.builtin.command: ollama pull {{ item }}
+          tags: [local-llm-fetch]
+          loop: "{{ local_llm_models }}"
+          when: item not in (_llm_tags.json.models | default([]) | map(attribute='name') | list)
+          async: 3600
+          poll: 15
+          changed_when: true
+
+        # Load + residency read-back. Skipped in --check: the POST loads weights,
+        # and asserting on an empty /api/ps would be a false failure.
+        - name: Load the model and verify residency
+          tags: [local-llm-residency]
+          when: not (ansible_check_mode | bool)
+          block:
+            - name: Warm the primary model
+              ansible.builtin.uri:
+                url: http://127.0.0.1:11434/api/generate
+                method: POST
+                body_format: json
+                body:
+                  model: "{{ local_llm_models[0] }}"
+                  prompt: "Reply with the single word: ready"
+                  stream: false
+                  options:
+                    num_predict: 8
+                return_content: true
+                timeout: 900
+              register: _llm_gen
+              changed_when: false
+
+            - name: Read model residency
+              ansible.builtin.uri:
+                url: http://127.0.0.1:11434/api/ps
+                return_content: true
+              register: _llm_ps
+              changed_when: false
+
+            - name: Report residency
+              ansible.builtin.debug:
+                msg:
+                  - "model: {{ local_llm_models[0] }}"
+                  - "size_vram: {{ (_llm_ps.json.models | default([]) | map(attribute='size_vram', default=0) | list | first) | default(0) }} bytes"
+                  - "eval_count: {{ _llm_gen.json.eval_count | default('n/a') }}"
+                  - "eval_duration_ns: {{ _llm_gen.json.eval_duration | default(0) }}"
+
+            - name: Assert GPU residency (no silent CPU fallback)
+              ansible.builtin.assert:
+                that:
+                  - (_llm_ps.json.models | default([]) | selectattr('size_vram', 'defined') | selectattr('size_vram', 'gt', 0) | list | length) > 0
+                fail_msg: >-
+                  {{ local_llm_models[0] }} loaded with size_vram=0 — the GPU
+                  backend did not engage and inference is CPU-only. Check the
+                  backend log; do not trust performance from this run.
+                success_msg: "GPU-resident: {{ local_llm_models[0] }}"
+              when: local_llm_requires_gpu | bool
+
+# ── OPT-IN: install + configure the on-box local LLM (legacy RAM tiers) ─────
+# Inert when an explicit `local_llm_models` pin is set — the managed branch
+# above owns that case.
+- name: Install + configure on-box local LLM (opt-in)
+  when:
+    - ollama_local_enabled | default(false) | bool
+    - local_llm_models | default([]) | length == 0
+    - local_llm_legacy_tiers | default(false) | bool
+  block:
+    - name: Detect RAM tier and fallback model
+      set_fact:
+        llm_tier: >-
+          {{ 'large' if ansible_facts["memtotal_mb"] >= 32768
+           else 'medium' if ansible_facts["memtotal_mb"] >= 16384
+           else 'small' if ansible_facts["memtotal_mb"] >= 8192
+           else 'tiny' }}
+        llm_fallback_model: >-
+          {{ 'deepseek-r1:32b' if ansible_facts["memtotal_mb"] >= 32768
+           else 'deepseek-r1:14b' if ansible_facts["memtotal_mb"] >= 16384
+           else 'deepseek-r1:7b' if ansible_facts["memtotal_mb"] >= 8192
+           else 'qwen2.5-coder:3b' }}
+
+    - name: Check if Ollama is installed
+      command: which ollama
+      register: ollama_check
+      failed_when: false
+      changed_when: false
+
+    - name: Install Ollama (official script)
+      shell: curl -fsSL https://ollama.com/install.sh | sh
+      become: yes
+      when: ollama_check.rc != 0
+
+    - name: Wait for Ollama binary
+      command: which ollama
+      register: ollama_path
+      retries: 5
+      delay: 2
+      until: ollama_path.rc == 0
+
+    - name: Ensure OLLAMA_HOST is set (skip if already configured or no sudo)
+      lineinfile:
+        path: /etc/systemd/system/ollama.service
+        regexp: '^Environment=OLLAMA_HOST'
+        line: 'Environment=OLLAMA_HOST=127.0.0.1:11434'
+      become: yes
+      register: ollama_host_set
+      failed_when: false
+      changed_when: false
+
+    - name: Reload systemd daemon (if changed)
+      systemd:
+        daemon_reload: yes
+      when: ollama_host_set.changed | default(false)
+
+    - name: Unmask + enable and start Ollama service
+      systemd:
+        name: ollama
+        masked: no
+        enabled: yes
+        state: started
+      become: yes
+      failed_when: false
+
+    - name: Wait for Ollama API
+      uri:
+        url: http://127.0.0.1:11434/api/tags
+        method: GET
+      register: ollama_api
+      retries: 10
+      delay: 3
+      until: ollama_api.status == 200
+
+    - name: Define model sets by tier
+      set_fact:
+        llm_models: >-
+          {{ ['deepseek-r1:32b'] if llm_tier == 'large'
+           else ['deepseek-r1:14b', 'qwen2.5-coder:14b'] if llm_tier == 'medium'
+           else ['deepseek-r1:7b', 'qwen2.5-coder:7b'] if llm_tier == 'small'
+           else ['qwen2.5-coder:3b', 'deepseek-coder:1.3b'] }}
+
+    - name: Check pulled models
+      set_fact:
+        pulled_models: "{{ (ollama_api.json.models | default([])) | map(attribute='name') | list }}"
+
+    - name: Pull models for detected tier
+      command: "ollama pull {{ item }}"
+      loop: "{{ llm_models }}"
+      when: item not in pulled_models
+      async: 600
+      poll: 15
+
+    - name: Write zai_proxy fallback config
+      copy:
+        dest: "{{ bot_dir }}/ollama_fallback.json"
+        mode: "0644"
+        content: |
+          {
+            "enabled": true,
+            "endpoint": "http://127.0.0.1:11434/v1",
+            "model": "{{ llm_fallback_model }}",
+            "tier": "{{ llm_tier }}",
+            "cost": "free"
+          }
+
+    - name: Create local-secure profile directory
+      file:
+        path: "{{ hermes_home }}/profiles/local-secure"
+        state: directory
+        mode: "0700"
+        owner: "{{ hermes_operator_user }}"
+        group: "{{ hermes_operator_user }}"
+
+    - name: Configure local-secure profile (local model, via the zai proxy)
+      copy:
+        dest: "{{ hermes_home }}/profiles/local-secure/config.yaml"
+        mode: "0644"
+        owner: "{{ hermes_operator_user }}"
+        group: "{{ hermes_operator_user }}"
+        content: |
+          model:
+            default: {{ llm_fallback_model }}
+            provider: ollama
+            base_url: http://localhost:9099
+          toolsets:
+            - hermes-cli
+          agent:
+            max_turns: 60
+            gateway_timeout: 1800
+            restart_drain_timeout: 180
+            api_max_retries: 1
+            task_completion_guidance: true
+
+    - name: Local LLM status
+      debug:
+        msg: >-
+          Ollama ready (tier={{ llm_tier }}, RAM={{ ansible_facts["memtotal_mb"] }}MB).
+          Models: {{ llm_models | join(', ') }}.
+          Fallback: {{ llm_fallback_model }} (FREE, local Ollama upstream).

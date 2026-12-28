@@ -1,0 +1,9 @@
+[Unit]
+Description=Materialize non-matrix OpenBao creds for the gateway (ADR-020)
+Documentation=file://%h/hermes-orchestration/docs/PLAN-secret-consolidation.md
+Before=hermes-gateway.service
+
+[Service]
+Type=oneshot
+Environment=HOME=%h
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/openbao_env_file.py --name providers --exclude-prefix MATRIX_ --out %t/hermes-openbao/gateway.env

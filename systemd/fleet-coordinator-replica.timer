@@ -1,0 +1,10 @@
+[Unit]
+Description=Relay coordinator snapshot every 5m
+[Timer]
+OnBootSec=90
+OnUnitActiveSec=300
+AccuracySec=15
+RandomizedDelaySec=15
+Persistent=true
+[Install]
+WantedBy=timers.target

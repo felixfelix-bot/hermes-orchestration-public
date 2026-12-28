@@ -1,0 +1,423 @@
+#!/usr/bin/env bash
+# Fleet pre-commit hook — three gates, in order:
+#   GATE 1  credential-LITERAL gate (CRED-H3/H7): fail-closed, exact retired
+#           literals from ~/.git-hooks/cred-needles.txt (vault password, the
+#           published nsecs bech32+hex, the published API keys). No false
+#           positives: exact fixed-string match only.  See cred_gate.sh.
+#   GATE 2  class-pattern scan (pre-existing): regex patterns from
+#           ~/.git-hooks/secret-patterns.txt + the markdown-table heuristic.
+#             * FINGERPRINT-ONLY REPORT (t_0d27779f): findings carry pattern id
+#               + sha256/12 + file + line (+ match length) — never the matched
+#               text. This output lands in terminals, `tee` logs and cron
+#               transcripts; a refusal must not reproduce the value it names.
+#             * FAIL-CLOSED: an unreadable catalogue, no PCRE support, an
+#               invalid pattern, or an unusable fingerprint facility (no
+#               `sha256sum`) refuses the commit and says so (a scan that
+#               silently matches nothing is worse than no scan).
+#           NOTE: the `# range:advisory` markers in the catalogue apply to the
+#           PRE-PUSH range pass only; on staged content every pattern blocks.
+#   GATE 3  chain: the repository's OWN hook (<git-common-dir>/hooks/pre-commit)
+#           is executed after the gates above pass.  This is why a global
+#           core.hooksPath is safe: repo-level hooks are no longer silently
+#           disabled by it (see git-secret-detection-hooks pitfall #0).
+#
+# Knobs: ~/.git-hooks/cred-gate.conf  (LITERAL_GATE / LEGACY_PATTERN_SCAN /
+# CHAIN_REPO_HOOKS / TREE_SCAN).  GATE 1 is fail-closed: if the needle table is
+# missing, short, or sha-mismatched this hook refuses the commit (exit 1) and
+# prints the repair command.  Deliberate exception: `git commit --no-verify`.
+set -uo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# CRED_PATTERNS_FILE lets a harness (or an operator testing a candidate catalogue)
+# point the scan at a SCRATCH copy, so a tamper/fail-closed probe never has to
+# move the fleet's own catalogue out from under every other user of the host
+# (t_65604182, review finding 9; hooktest.sh §10).
+PATTERNS_FILE="${CRED_PATTERNS_FILE:-$SELF_DIR/secret-patterns.txt}"
+ALLOWLIST_FILE="$SELF_DIR/secret-allowlist.txt"
+
+LITERAL_GATE=on
+LEGACY_PATTERN_SCAN=on
+CHAIN_REPO_HOOKS=on
+CONF="$SELF_DIR/cred-gate.conf"
+# shellcheck source=/dev/null
+[ -r "$CONF" ] && . "$CONF"
+# Opt-in per-invocation override. The bulk skills autosave sets this to off
+# because the legacy class-pattern scan (GATE 2) is unbounded on doc-heavy
+# trees; GATE 1 (literal), GATE 2.5 (wallet) and GATE 3 (repo hooks) still run.
+[ -n "${HERMES_LEGACY_PATTERN_SCAN:-}" ] && LEGACY_PATTERN_SCAN="$HERMES_LEGACY_PATTERN_SCAN"
+[ "$LITERAL_GATE" = "on" ] || \
+    echo "WARNING: fleet credential literal gate DISABLED by $CONF (CRED-H3) — rotated literals can be committed again." >&2
+
+FOUND=0
+
+# --------------------------------------------------------------- GATE 1
+if [ "$LITERAL_GATE" = "on" ]; then
+    if [ -x "$SELF_DIR/cred_gate.sh" ]; then
+        G1RC=0
+        "$SELF_DIR/cred_gate.sh" --staged --quiet || G1RC=$?
+        case "$G1RC" in
+            0) ;;
+            1) echo ""
+               echo "COMMIT BLOCKED: a retired credential literal is staged (CRED-GATE above)."
+               echo "Replace the value with RETRIEVE_FROM_VAULT before committing."
+               echo "(File whose purpose is to carry it? one scoped entry in ~/.git-hooks/cred-exempt.txt)"
+               FOUND=1 ;;
+            *) echo ""
+               echo "COMMIT BLOCKED: credential literal gate is unusable (fail-closed, rc=$G1RC)."
+               echo "Repair: python3 $SELF_DIR/build-cred-needles.py"
+               FOUND=1 ;;
+        esac
+    else
+        echo "COMMIT BLOCKED: credential literal gate missing (fail-closed): $SELF_DIR/cred_gate.sh"
+        FOUND=1
+    fi
+fi
+
+# --------------------------------------------------------------- GATE 2
+if [ "$LEGACY_PATTERN_SCAN" = "on" ]; then
+
+    CLASS_FAILED=""
+    class_unusable() {   # $1 = why; refuses the commit and says why
+        echo ""
+        echo "COMMIT BLOCKED: class-pattern scan unusable (fail-closed): $1"
+        echo "  The pre-existing class scan could not run, so this commit is refused."
+        echo "  Catalogue : $PATTERNS_FILE"
+        echo "  Repair    : scripts/security/cred-h3/install-cred-gate.sh  (installs the"
+        echo "              versioned catalogue from scripts/security/cred-h3/hooks/)"
+        echo "  A scan that matches nothing while appearing to run is worse than no"
+        echo "  scan, which is why this is refused rather than skipped. To run WITHOUT"
+        echo "  it deliberately: LEGACY_PATTERN_SCAN=off in $CONF (GATE 1 stays active)."
+        FOUND=1
+        CLASS_FAILED="yes"
+    }
+
+    if [ ! -r "$PATTERNS_FILE" ]; then
+        class_unusable "cannot read the pattern catalogue"
+    elif ! printf 'x\n' | grep -qP 'x' 2>/dev/null; then
+        class_unusable "grep -P (PCRE) is unavailable, so no pattern can be evaluated"
+    else
+        # catalogue preflight: every pattern must be a valid PCRE
+        __pid=0
+        while IFS= read -r __cand; do
+            case "$__cand" in
+                '# range:advisory'|'# range:block') continue ;;
+            esac
+            case "$__cand" in ''|'#'*) continue ;; esac
+            __pid=$((__pid + 1))
+            printf '' | grep -qP -- "$__cand" 2>/dev/null
+            if [ $? -gt 1 ]; then
+                class_unusable "pattern #$__pid in the catalogue is not a valid PCRE"
+                break
+            fi
+        done < "$PATTERNS_FILE"
+        [ "$__pid" -gt 0 ] || class_unusable "the pattern catalogue has no patterns"
+    fi
+
+    # ---- fingerprint facility (t_65604182).  A finding is reported as the
+    # sha256/12 of the matched value (and of the pattern): that IS the report.
+    # If `sha256sum` is missing or fails, the digest comes back EMPTY and the
+    # report degrades to `sha256/12=` — no fingerprint at all — while the scan
+    # keeps going, which is the exact opposite of the fingerprint-only contract
+    # this revision is built on.  Validate the digest shape once here, refuse if
+    # it is unusable, and route every digest through fp12 so no path can print
+    # an empty one.
+    fp12() {   # stdin -> 12 lowercase hex chars on stdout, or rc 1
+        local d
+        d="$(sha256sum 2>/dev/null | cut -c1-12)"
+        [ "${#d}" -eq 12 ] || return 1
+        case "$d" in *[!0-9a-f]*) return 1 ;; esac
+        printf '%s' "$d"
+    }
+    fp12_or_refuse() {   # stdin -> digest on stdout; refuse the commit + rc 1
+        local d
+        if ! d="$(fp12)"; then
+            class_unusable "sha256sum is unavailable or failed, so a finding cannot be fingerprinted"
+            return 1
+        fi
+        printf '%s' "$d"
+    }
+    if [ -z "$CLASS_FAILED" ] && ! printf 'fingerprint-probe\n' | fp12 >/dev/null 2>&1; then
+        class_unusable "sha256sum is unavailable or failed, so no finding can be fingerprinted"
+    fi
+
+    if [ $FOUND -eq 0 ]; then
+
+        # Load allowlist (one string per line, # for comments)
+        ALLOWLIST=""
+        if [ -f "$ALLOWLIST_FILE" ]; then
+            ALLOWLIST=$(grep -v '^#' "$ALLOWLIST_FILE" | grep -v '^$' | LC_ALL=C sort -u)
+        fi
+
+        is_allowlisted() {
+            local match_text="$1" allowed
+            while IFS= read -r allowed; do
+                [ -z "$allowed" ] && continue
+                # -e + -- : an allowlist entry may legitimately begin with '-'
+                # (e.g. the '-----BEGIN [A-Z ]*PRIVATE KEY' pattern text that the
+                # scanners quote). Without -e, grep reads such an entry as an
+                # OPTION, exits 2 (usage error), and the entry is silently inert —
+                # the hooks then block their own pattern catalogue. See
+                # tests/hooktest.sh §5.
+                if echo "$match_text" | grep -qF -e "$allowed" --; then
+                    return 0
+                fi
+            done <<< "$ALLOWLIST"
+            return 1
+        }
+
+        STAGED=$(git diff --cached --name-only --diff-filter=ACM 2>/dev/null)
+
+        if [ -n "$STAGED" ]; then
+            # --- Pattern-based scan (fingerprint-only findings) ---
+            # SINGLE-PASS (2026-10-08 perf fix). The previous form ran
+            # `grep -nP -- "$pattern" "$file"` inside a pattern x file double
+            # loop -- (N_patterns x N_files) greps, each re-reading a whole
+            # staged file. A 100+-file merge commit exceeded 9 MINUTES and had to
+            # be killed, blocking the merge train fleet-wide. Now the added lines
+            # of all staged files are extracted ONCE, and ONE combined
+            # `grep -P -f` decides whether any candidate exists; the per-pattern
+            # pass runs only when it does, over the small added-lines file rather
+            # than the whole tree. Cost is O(1) git walks + O(added lines), not
+            # O(N_patterns x N_files). ADDED lines only also stops DELETING a
+            # secret from being misreported as adding one (the design key the
+            # pre-push range pass and the markdown heuristic already use).
+            CLEAN_PATTERNS="$(mktemp "${TMPDIR:-/tmp}/fleet-clean-patterns.XXXXXX")" || CLEAN_PATTERNS=""
+            ADDED_FILE="$(mktemp "${TMPDIR:-/tmp}/fleet-staged-added.XXXXXX")" || ADDED_FILE=""
+            if [ -z "$CLEAN_PATTERNS" ] || [ -z "$ADDED_FILE" ]; then
+                rm -f "$CLEAN_PATTERNS" "$ADDED_FILE"
+                class_unusable "mktemp failed"
+            else
+                # Comment/blank-free catalogue for `grep -f` (same filter as the
+                # pre-push GATE 3 range pass).
+                grep -vE '^[[:space:]]*(#|$)' "$PATTERNS_FILE" > "$CLEAN_PATTERNS" || true
+
+                # Combined union for the ONE-pass fast path. grep -P accepts only
+                # a single pattern, so the catalogue is wrapped as an alternation
+                # `(?:p1)|(?:p2)|...`. The union is exact (it matches iff some
+                # pattern does), so a false "no candidate" is impossible; if the
+                # union cannot be compiled we fall back to the per-pattern pass.
+                COMBINED=""
+                if [ -s "$CLEAN_PATTERNS" ]; then
+                    COMBINED="$(sed 's/^/(?:/; s/$/)/' "$CLEAN_PATTERNS" 2>/dev/null | paste -sd'|' -)"
+                    printf '' | grep -qP -- "$COMBINED" 2>/dev/null
+                    if [ $? -gt 1 ]; then COMBINED=""; fi   # invalid union -> scan per pattern
+                fi
+
+                # ONE git walk: added lines as
+                #   <file> TAB <new-file line> TAB <added line text>
+                # The scan's own data files are dropped by basename (a catalogue
+                # quotes the very shapes it searches for).
+                if ! git diff --cached --no-color --unified=0 --no-ext-diff \
+                     --diff-filter=ACM -- . 2>/dev/null | awk '
+                         /^\+\+\+ / { f = substr($0, 7); sub(/^b\//, "", f);
+                                      b = f; sub(/.*\//, "", b);
+                                      skip = (b == "secret-patterns.txt" || b == ".secret-patterns.txt" || b == "secret-allowlist.txt");
+                                      next }
+                         /^@@/     { if (match($0, /\+[0-9]+/)) n = substr($0, RSTART + 1, RLENGTH - 1) + 0; next }
+                         /^\+/     { if (skip) next; printf "%s\t%d\t%s\n", f, n, substr($0, 2); n++; next }
+                       ' > "$ADDED_FILE"; then
+                    rm -f "$CLEAN_PATTERNS" "$ADDED_FILE"
+                    class_unusable "cannot extract the added lines of the staged change"
+                else
+                    # Fast path: with no candidate at all, do no per-pattern work.
+                    # An empty COMBINED (uncompilable union) means we cannot take
+                    # the shortcut, so scan per pattern (fail-safe, never skip).
+                    DO_SCAN=0
+                    if [ -s "$CLEAN_PATTERNS" ] && [ -s "$ADDED_FILE" ]; then
+                        if [ -z "$COMBINED" ] || grep -qP -- "$COMBINED" "$ADDED_FILE" 2>/dev/null; then
+                            DO_SCAN=1
+                        fi
+                    fi
+                    if [ "$DO_SCAN" = 1 ]; then
+                        while IFS= read -r pattern; do
+                            [ -z "$CLASS_FAILED" ] || break  # a refusal above stops the scan
+                            case "$pattern" in
+                                '# range:advisory'|'# range:block') continue ;;
+                            esac
+                            [ -z "$pattern" ] && continue
+                            [[ "$pattern" == \#* ]] && continue
+                            PSHA="$(printf '%s\n' "$pattern" | fp12_or_refuse)" || break
+
+                            # ONE grep for this pattern over the extracted added
+                            # lines; rows are "file TAB line TAB text" (grep's own
+                            # line number stripped). Hits are grouped by file so
+                            # the refusal keeps the historical shape.
+                            CUR=""; HITS=""
+                            while IFS=$'\t' read -r mfile mnum mtext; do
+                                [ -z "$CLASS_FAILED" ] || break
+                                [ -n "$mtext" ] || continue
+                                # re-verify against the TEXT field: the row also
+                                # carries the path and line number, and only a
+                                # match in the text is a finding.
+                                grep -qP -- "$pattern" <<< "$mtext" || continue
+                                if [ "$mfile" != "$CUR" ]; then
+                                    if [ -n "$HITS" ]; then
+                                        echo "BLOCKED: Potential secret found in $CUR"
+                                        echo "  pattern sha256/12=$PSHA: $pattern"
+                                        echo "  $(printf '%s' "$HITS" | grep -c .) hit(s), values withheld (fingerprint only):"
+                                        printf '%s' "$HITS"
+                                        FOUND=1
+                                    fi
+                                    CUR="$mfile"; HITS=""
+                                fi
+                                is_allowlisted "$mtext" && continue
+                                mval="$(printf '%s\n' "$mtext" | grep -oP -- "$pattern" 2>/dev/null | head -1)"
+                                [ -n "$mval" ] || continue
+                                msha="$(printf '%s\n' "$mval" | fp12_or_refuse)" || break
+                                HITS="${HITS}    line ${mnum}  match_len=${#mval}  sha256/12=${msha}"$'\n'
+                            done < <(grep -nP -- "$pattern" "$ADDED_FILE" 2>/dev/null | head -200 | sed 's/^[0-9]*://')
+
+                            if [ -z "$CLASS_FAILED" ] && [ -n "$HITS" ]; then
+                                echo "BLOCKED: Potential secret found in $CUR"
+                                echo "  pattern sha256/12=$PSHA: $pattern"
+                                echo "  $(printf '%s' "$HITS" | grep -c .) hit(s), values withheld (fingerprint only):"
+                                printf '%s' "$HITS"
+                                FOUND=1
+                            fi
+                        done < "$PATTERNS_FILE"
+                    fi
+                    rm -f "$CLEAN_PATTERNS" "$ADDED_FILE"
+                fi
+            fi
+
+            # --- Context-aware markdown table password scan (fingerprint-only) ---
+            # NEW CONTENT ONLY (t_9388d148): the scan runs over the lines this commit
+            # ADDS, never the whole file. One table row that merely mentions a
+            # credential word used to arm a whole-file scan, so a docs-only commit
+            # was refused because of PRE-EXISTING cells (`NDKCashuWallet`, `master`,
+            # `subscribe`, `auctions-surface` ...) — see PlebeianApp/market PR #1343.
+            # This is the documented design key of the pre-push gate too: new content
+            # only; already-committed content is the literal gate's and the nightly
+            # scanner's job.  Findings are fingerprint-only (t_0d27779f): the old
+            # form printed the matched table cells verbatim, which put the value
+            # back into commit-failure transcripts.
+            while IFS= read -r file; do
+                [ -z "$CLASS_FAILED" ] || break
+                [ -z "$file" ] && continue
+                [ "$(wc -c < "$file" 2>/dev/null)" -gt 500000 ] && continue
+
+                case "$file" in
+                    *.md|*.mdx) ;;
+                    *) continue ;;
+                esac
+
+                ADDED="$(git diff --cached -U0 -- "$file" 2>/dev/null | awk '
+                    /^@@/     { if (match($0, /\+[0-9]+/)) n = substr($0, RSTART + 1, RLENGTH - 1) + 0; next }
+                    /^\+\+\+/ { next }
+                    /^\+/     { printf "%d\t%s\n", n, substr($0, 2); n++ }')"
+                [ -n "$ADDED" ] || continue
+
+                # ARMING stays file-wide: the credential word usually sits in a table
+                # HEADER that this commit does not touch, so asking the added lines
+                # alone would disarm the scan (found by hooktest.sh §6c). Only the
+                # VALUE scan below is restricted to new content.
+                if ! grep -qiE '\|.*(password|credential|passwd|passphrase).*\|' "$file" 2>/dev/null; then
+                    continue
+                fi
+
+                while IFS=$'\t' read -r lnum line; do
+                    [ -z "$CLASS_FAILED" ] || break
+                    [ -n "$line" ] || continue
+                    # Skip header rows, separator rows, and placeholder rows
+                    # NOTE: use simple glob — avoid backslash-escaped patterns that cause
+                    # ".env: command not found" in some bash versions
+                    case "$line" in
+                        *Password*|*password*|*Credential*|*credential*|*---*) continue ;;
+                    esac
+                    # Skip lines containing .env reference (placeholder like "(see .env)")
+                    if printf '%s\n' "$line" | grep -qF '.env'; then
+                        continue
+                    fi
+
+                    # Runs in the hook's OWN shell (process substitution, not a
+                    # pipeline) so a digest failure can refuse the commit right
+                    # here instead of being trapped in a subshell (t_65604182).
+                    MATCHES=""
+                    while read -r val; do
+                        [ -z "$CLASS_FAILED" ] || break
+                        inner="${val:1:-1}"
+                        case "$inner" in
+                            *.*.*|*@*|*://*|*.env*|*true*|*false*|*yes*|*no*|*TODO*|*N/A*|*none*|*None*) continue ;;
+                        esac
+                        [[ "$inner" == *.* ]] && continue
+                        # Skip 7-char hex (commit hashes like c76aad7)
+                        [[ "$inner" =~ ^[0-9a-f]{7,40}$ ]] && continue
+                        # Identifier/word shape is not secret-shaped (t_9388d148): a
+                        # value whose '.', '_', ':', '/', '#', '-' separated segments
+                        # are each all-letters or all-digits carries no secret signal
+                        # (`NDKCashuWallet`, `NDKZapper`, `auctions-surface`,
+                        # `PlebeianApp/market#1005`, `master`). A value with a segment
+                        # mixing letters AND digits (`hunter2`, `«redacted:sk_live_…»`), or a
+                        # symbol outside that set (`Zq4!kLm9`, base64 '='/..'), is still
+                        # blocked — that is what a credential in a table looks like.
+                        if [[ "$inner" =~ ^[A-Za-z0-9]+([._:/#-][A-Za-z0-9]+)*$ ]]; then
+                            mixed="$(printf '%s' "$inner" | awk -F'[._:/#-]' \
+                                     '{for(i=1;i<=NF;i++) if ($i ~ /[A-Za-z]/ && $i ~ /[0-9]/) {print "mixed"; exit}}')"
+                            [ -z "$mixed" ] && continue
+                        fi
+                        # Skip allowlisted values
+                        if echo "$ALLOWLIST" | grep -qF -e "$inner" --; then
+                            continue
+                        fi
+                        msha="$(printf '%s\n' "$inner" | fp12_or_refuse)" || break
+                        # fingerprint only — never the value
+                        MATCHES="${MATCHES}    line ${lnum}  value_len=${#inner}  sha256/12=${msha}"$'\n'
+                    done < <(printf '%s\n' "$line" | grep -oP '`[^`]{6,}`')
+
+                    if [ -n "$MATCHES" ]; then
+                        echo "BLOCKED: Password-like value in markdown table ($file):"
+                        printf '%s\n' "$MATCHES"
+                        echo "  If this is a false positive, add it to ~/.git-hooks/secret-allowlist.txt"
+                        FOUND=1
+                    fi
+                done <<< "$ADDED"
+            done <<< "$STAGED"
+        fi
+
+        # A refusal (class_unusable) prints its own block: never follow it with
+        # the "Secrets detected" trailer, which would misattribute it.
+        if [ -z "$CLASS_FAILED" ] && [ $FOUND -eq 1 ]; then
+            echo ""
+            echo "COMMIT BLOCKED: Secrets detected in staged files."
+            echo "  False positive? add the string to ~/.git-hooks/secret-allowlist.txt"
+            echo "  Deliberate exception: git commit --no-verify"
+        fi
+    fi
+fi
+
+# --------------------------------------------------------------- GATE 2.5
+# Wallet material: REAL BIP-39 seed phrases (checksum-validated, all-zero test
+# vector excepted) and Cashu bearer tokens. Added 2026-09-20 after a live seed
+# shipped to a public branch inside a raw lab log — the configured
+# detect-secrets control has no mnemonic plugin and returned 0 findings for it.
+if [ $FOUND -eq 0 ] && [ -f "$SELF_DIR/detect_wallet_secrets.py" ]; then
+    WS_OUT=""
+    WS_RC=0
+    WS_OUT="$(python3 "$SELF_DIR/detect_wallet_secrets.py" --staged 2>/dev/null)" || WS_RC=$?
+    if [ "$WS_RC" -ne 0 ] || [ -n "$WS_OUT" ]; then
+        echo ""
+        [ -n "$WS_OUT" ] && echo "$WS_OUT"
+        echo "COMMIT BLOCKED: wallet material staged (BIP-39 seed phrase or Cashu bearer token)."
+        echo "  Redact the value (the surrounding line may stay) and re-stage."
+        echo "  The canonical public BIP-39 test vector is allowed and only noted."
+        echo "  Deliberate exception: git commit --no-verify"
+        FOUND=1
+    fi
+fi
+
+# --------------------------------------------------------------- GATE 3
+if [ $FOUND -eq 0 ] && [ "$CHAIN_REPO_HOOKS" = "on" ] && [ -z "${CRED_CHAIN_DEPTH:-}" ]; then
+    COMMON="$(git rev-parse --git-common-dir 2>/dev/null || echo .git)"
+    case "$COMMON" in /*) ;; *) COMMON="$PWD/$COMMON" ;; esac
+    REPO_HOOK="$COMMON/hooks/pre-commit"
+    if [ -x "$REPO_HOOK" ] && [ ! -d "$REPO_HOOK" ]; then
+        OURS="$(readlink -f "$SELF_DIR/pre-commit" 2>/dev/null || echo x)"
+        THEIRS="$(readlink -f "$REPO_HOOK" 2>/dev/null || echo y)"
+        if [ "$OURS" != "$THEIRS" ]; then
+            export CRED_CHAIN_DEPTH=1
+            exec "$REPO_HOOK" "$@"
+        fi
+    fi
+fi
+
+exit $FOUND

@@ -1,0 +1,4 @@
+---
+- name: driving-harness-restart-gateway
+  systemd: { name: hermes-gateway.service, state: restarted, scope: user }
+  failed_when: false

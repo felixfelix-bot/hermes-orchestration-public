@@ -1,0 +1,22 @@
+---
+# 90-mt6000-exporter — MT6000/NR7101 bond metrics exporter.
+#
+# Run this only on a host that can reach the MT6000 private LAN
+# (192.0.2.50.0/24). Cobrador is the current placement; node-f is retired because
+# its lab NIC moved to 192.0.2.98.0/24 and it can no longer reach 192.0.2.50.1.
+mt6000_exporter_enabled: true
+mt6000_exporter_user: "{{ ansible_user | default('fleet') }}"
+mt6000_exporter_group: "{{ ansible_user | default('fleet') }}"
+mt6000_exporter_home: "{{ ansible_env.HOME | default('/home/' ~ (ansible_user | default('fleet'))) }}"
+mt6000_exporter_scripts_dir: "{{ mt6000_exporter_home }}/.hermes/scripts"
+mt6000_exporter_port: 9101
+# Empty binds all interfaces; the FIPS rule below restricts who can scrape it.
+mt6000_exporter_bind: ""
+mt6000_exporter_key: "{{ mt6000_exporter_home }}/.ssh/id_ed25519"
+mt6000_exporter_known_hosts: /tmp/kh-mt6000-exporter
+mt6000_nr7101_host: 192.0.2.1.1
+mt6000_nr7101_key: "{{ mt6000_exporter_key }}"
+mt6000_nr7101_known_hosts: "{{ mt6000_exporter_home }}/.ssh/known_hosts_nr7101"
+# VictoriaMetrics on node-c. The role writes a source-scoped FIPS rule.
+mt6000_exporter_scrape_source: "fd00:db8::1"
+mt6000_exporter_manage_fips: true

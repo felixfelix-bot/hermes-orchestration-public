@@ -1,0 +1,6 @@
+# Managed by Ansible — role 91-fleet-relay. Mesh-only relay ingress.
+#
+# Defense-in-depth (R1 review): the accept is scoped to the mesh interface, so
+# the firewall itself — not only the nginx bind — enforces "mesh-only". If a
+# future change ever binds :80 on another interface, this rule does not open it.
+iifname "{{ relay_fips_iface }}" tcp dport {{ relay_http_port }} accept

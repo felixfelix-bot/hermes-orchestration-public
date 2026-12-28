@@ -1,0 +1,52 @@
+# Managed by Ansible — role 91-mt6000-fips. Do not edit in place.
+#
+# Leaf-only router policy: no routing/tree participation, no TUN/DNS/gateway,
+# conservative limits, longer rekey. The device identity stays in its
+# persistent key file; this file never carries an nsec.
+node:
+  identity:
+    persistent: true
+  leaf_only: {{ 'true' if mt6000_fips_leaf_only else 'false' }}
+  rendezvous:
+    lan:
+      enabled: {{ 'true' if mt6000_fips_lan_rendezvous else 'false' }}
+      scope: "{{ mt6000_fips_scope }}"
+  limits:
+    max_connections: {{ mt6000_fips_limits.max_connections }}
+    max_peers: {{ mt6000_fips_limits.max_peers }}
+    max_links: {{ mt6000_fips_limits.max_links }}
+    max_pending_inbound: {{ mt6000_fips_limits.max_pending_inbound }}
+    max_sessions: {{ mt6000_fips_limits.max_sessions }}
+  rekey:
+    after_secs: {{ mt6000_fips_rekey.after_secs }}
+    after_messages: {{ mt6000_fips_rekey.after_messages }}
+
+tun:
+  enabled: {{ 'true' if mt6000_fips_tun_enabled else 'false' }}
+  name: fips0
+  mtu: 1280
+
+dns:
+  enabled: {{ 'true' if mt6000_fips_dns_enabled else 'false' }}
+  bind_addr: "{{ mt6000_fips_dns_addr }}"
+  port: {{ mt6000_fips_dns_port }}
+
+transports:
+  udp:
+    bind_addr: "0.0.0.0:{{ mt6000_fips_udp_port }}"
+
+{% if mt6000_fips_peers | length > 0 %}
+peers:
+{% for p in mt6000_fips_peers %}
+  - npub: "{{ p.npub }}"
+    alias: "{{ p.alias }}"
+    addresses:
+{% for a in p.addresses %}
+      - transport: {{ a.transport }}
+        addr: "{{ a.addr }}"
+{% endfor %}
+    connect_policy: auto_connect
+{% endfor %}
+{% else %}
+peers: []
+{% endif %}

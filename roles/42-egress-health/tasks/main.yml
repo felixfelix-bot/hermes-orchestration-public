@@ -1,0 +1,67 @@
+---
+# 42-egress-health — D-136: pick + prefer the fastest healthy egress uplink.
+- name: Egress health enabled?
+  set_fact:
+    _egress_on: "{{ fleet_egress_health | default(true) | bool }}"
+
+- name: Ensure bot dir
+  file: { path: "{{ bot_dir }}", state: directory, mode: "0755" }
+  when: _egress_on
+
+- name: Install egress health script
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/egress_health.py"
+    dest: "{{ hermes_home }}/scripts/egress_health.py"
+    mode: "0755"
+    backup: yes
+  when: _egress_on
+  notify: egress-health-reload
+
+- name: Render egress health config
+  template:
+    src: egress_health.json.j2
+    dest: "{{ bot_dir }}/egress_health.json"
+    mode: "0644"
+    backup: yes
+  when: _egress_on
+  notify: egress-health-reload
+
+- name: Install egress health units
+  copy:
+    src: "{{ repo_dir }}/systemd/egress-health.{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/egress-health.{{ item }}"
+    mode: "0644"
+  loop: [service, timer]
+  when: _egress_on
+  notify: egress-health-reload
+
+- name: Reload user systemd
+  command: systemctl --user daemon-reload
+  when: _egress_on
+  changed_when: false
+  failed_when: false
+
+- name: Enable + start egress health timer
+  command: systemctl --user enable --now egress-health.timer
+  when: _egress_on
+  changed_when: false
+  failed_when: false
+
+- name: Evaluate egress now (idempotent)
+  command: "python3 {{ hermes_home }}/scripts/egress_health.py"
+  register: egress_now
+  when: _egress_on
+  changed_when: false
+  failed_when: false
+
+- name: Egress health status
+  command: systemctl --user is-active egress-health.timer
+  register: egress_tt
+  when: _egress_on
+  changed_when: false
+  failed_when: false
+
+- name: Egress health report
+  debug:
+    msg: "egress timer={{ egress_tt.stdout | default('n/a') }}; {{ (egress_now.stdout_lines | default([])) | last | default('') }}"
+  when: _egress_on

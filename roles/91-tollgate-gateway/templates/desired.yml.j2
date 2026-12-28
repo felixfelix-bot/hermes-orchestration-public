@@ -1,0 +1,80 @@
+# Rendered by role 91-tollgate-gateway. Contains secret REFERENCES only.
+host: {{ tollgate_gateway_host | to_json }}
+user: {{ tollgate_gateway_user | to_json }}
+ssh_key: {{ tollgate_gateway_ssh_key | to_json }}
+openbao_command: {{ tollgate_gateway_openbao_command | to_json }}
+
+artifact:
+  install: {{ tollgate_gateway_install_artifact | bool | to_json }}
+  path: {{ tollgate_gateway_artifact_path | to_json }}
+  sha256: {{ tollgate_gateway_artifact_sha256 | to_json }}
+  expected_commit: {{ tollgate_gateway_commit | to_json }}
+
+verify:
+  endpoint_timeout_s: 45
+  check_socks_egress: true
+
+secrets:
+  omr:
+    name: {{ tollgate_gateway_omr_secret | to_json }}
+    key_field: {{ tollgate_gateway_omr_key_field | to_json }}
+    method_field: {{ tollgate_gateway_omr_method_field | to_json }}
+    port_field: {{ tollgate_gateway_omr_port_field | to_json }}
+  wifi:
+    name: {{ tollgate_gateway_wifi_secret | to_json }}
+    ssid_field: {{ tollgate_gateway_wifi_ssid_field | to_json }}
+    psk_field: {{ tollgate_gateway_wifi_psk_field | to_json }}
+
+managed:
+  mptcp_bonding:
+    enabled: true
+    policy: {{ tollgate_gateway_mptcp_policy | to_json }}
+    transport: {{ tollgate_gateway_mptcp_transport | to_json }}
+    key_format: {{ tollgate_gateway_mptcp_key_format | to_json }}
+    server_host: {{ tollgate_gateway_mptcp_server_host | to_json }}
+    uplinks: {{ tollgate_gateway_mptcp_uplinks | to_json }}
+    subflows: {{ tollgate_gateway_mptcp_subflows | int }}
+    steering_cidr: {{ tollgate_gateway_mptcp_steering_cidr | to_json }}
+    trusted_steering_cidrs: {{ tollgate_gateway_mptcp_trusted_steering_cidrs | to_json }}
+    socks_port: {{ tollgate_gateway_mptcp_socks_port | int }}
+    tproxy_port: {{ tollgate_gateway_mptcp_tproxy_port | int }}
+    fwmark: {{ tollgate_gateway_mptcp_fwmark | to_json }}
+    fwmark_table: {{ tollgate_gateway_mptcp_fwmark_table | int }}
+    reconcile_interval_s: {{ tollgate_gateway_mptcp_reconcile_interval_s | int }}
+    _omr_secret:
+      name: "omr"
+      key_field: "key"
+      method_field: "method"
+      port_field: "port"
+  stealth_mode: {{ tollgate_gateway_stealth_mode | bool | to_json }}
+{% if tollgate_gateway_followons_manage | bool %}
+  transport_mode: {{ tollgate_gateway_transport_mode | to_json }}
+  fips_underlay: {{ tollgate_gateway_fips_underlay | to_json }}
+  fips_scope: {{ tollgate_gateway_fips_scope | to_json }}
+  mesh_underlay: {{ tollgate_gateway_mesh_underlay | to_json }}
+  stealth_ssid_mode: {{ tollgate_gateway_stealth_ssid_mode | to_json }}
+  guest_ssid: {{ tollgate_gateway_guest_ssid | to_json }}
+  cvm_read_policy: {{ tollgate_gateway_cvm_read_policy | to_json }}
+{% endif %}
+  upstream_wifi:
+    bonded_sta_names: {{ tollgate_gateway_bonded_sta_names | to_json }}
+{% if tollgate_gateway_mining_manage | bool %}
+  mining:
+    enabled: {{ tollgate_gateway_mining_enabled | bool | to_json }}
+    backend: {{ tollgate_gateway_mining_backend | to_json }}
+    listen_port: {{ tollgate_gateway_mining_listen_port | int }}
+    upstream_pool: {{ tollgate_gateway_mining_upstream_pool | to_json }}
+    pool_worker: {{ tollgate_gateway_mining_pool_worker | to_json }}
+    stratum_v1: {{ tollgate_gateway_mining_stratum_v1 | to_json }}
+    stratum_v2: {{ tollgate_gateway_mining_stratum_v2 | to_json }}
+{% if tollgate_gateway_mining_pool_password_secret | length > 0 %}
+    _mining_secret:
+      name: {{ tollgate_gateway_mining_pool_password_secret | to_json }}
+      field: {{ tollgate_gateway_mining_pool_password_field | to_json }}
+{% endif %}
+{% endif %}
+
+stealth_guest_sections: {{ tollgate_gateway_stealth_guest_sections | to_json }}
+stealth_private_sections: {{ tollgate_gateway_stealth_private_sections | to_json }}
+uci:
+{{ tollgate_gateway_uci | to_nice_yaml(indent=2) | indent(2, true) }}

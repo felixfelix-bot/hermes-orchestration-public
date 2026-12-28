@@ -1,0 +1,5 @@
+#!/bin/sh
+# Managed by role 90-mt6000-exporter.
+# VictoriaMetrics on node-c scrapes the MT6000 exporter over FIPS.
+# Source-scoped: only the observability host may reach the exporter port.
+ip6 saddr {{ mt6000_exporter_scrape_source }}/128 tcp dport {{ mt6000_exporter_port }} ct state new accept

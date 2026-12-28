@@ -1,0 +1,246 @@
+---
+# 92-ephemeral-buildbox — install the pinned Node + Bun toolchain and the
+# serialized build root on an ephemeral off-box build host.
+#
+# Idempotent and blast-radius-free: no service is restarted, nothing fleet-role-
+# shaped runs. Deploy alone (see README) — never through playbook-governance.yml.
+#
+# check-mode (deploy.sh runs a mandatory --check first): every mutating task is
+# guarded with `not ansible_check_mode`; asserts are always evaluated. See
+# roles/49-sqlite for the same idiom.
+
+- name: Ensure Debian/Ubuntu build box
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] == "Debian"
+    fail_msg: "92-ephemeral-buildbox supports Debian/Ubuntu only."
+
+# Arch maps are keyed by `ansible_facts['architecture']` (= uname -m). Checking
+# the key BEFORE any lookup is what makes the fail-closed path work.
+- name: Fail closed on an unsupported architecture (checksum must be pinned)
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['architecture'] in build_runner_node_arch
+      - ansible_facts['architecture'] in build_runner_bun_arch
+      - ansible_facts['architecture'] in build_runner_node_sha256
+      - ansible_facts['architecture'] in build_runner_bun_sha256
+    fail_msg: >-
+      Unsupported architecture {{ ansible_facts['architecture'] }} (uname -m):
+      no pinned build_runner_node_arch / build_runner_bun_arch /
+      build_runner_node_sha256 / build_runner_bun_sha256 entry. Download the
+      release assets, verify them against the upstream SHASUMS256.txt, and add
+      the checksums to roles/92-ephemeral-buildbox/defaults/main.yml — never
+      install an unverified toolchain on a build box.
+    quiet: true
+
+- name: Gather the pinned download facts for this architecture
+  ansible.builtin.set_fact:
+    build_runner_node_tarball_arch: "{{ build_runner_node_arch[ansible_facts['architecture']] }}"
+    build_runner_bun_tarball_arch: "{{ build_runner_bun_arch[ansible_facts['architecture']] }}"
+    build_runner_node_sha: "{{ build_runner_node_sha256[ansible_facts['architecture']] }}"
+    build_runner_bun_sha: "{{ build_runner_bun_sha256[ansible_facts['architecture']] }}"
+    build_runner_user: "{{ ansible_user | default('ubuntu') }}"
+
+# ── ephemeral spec discovery (recorded + surfaced, never assumed) ───────────
+# The box is rebuilt frequently and its shape is subject to change ("more RAM and
+# disk later"); record what it actually is at converge so the fleet can see it.
+- name: Record the discovered specs for this ephemeral box
+  ansible.builtin.set_fact:
+    ephemeral_specs:
+      node: "{{ ephemeral_node | default(inventory_hostname) }}"
+      arch: "{{ ansible_facts['architecture'] }}"
+      nproc: "{{ ansible_facts['processor_vcpus'] | default(ansible_facts['processor_count']) | default(0) }}"
+      mem_total_mb: "{{ ansible_facts['memtotal_mb'] | default(0) }}"
+      virt: "{{ ansible_facts['virtualization_type'] | default('unknown') }}"
+      kernel: "{{ ansible_facts['kernel'] | default('') }}"
+
+- name: Write the discovered specs to the box home (informational)
+  ansible.builtin.copy:
+    dest: "/home/{{ build_runner_user }}/ephemeral-buildbox-specs.json"
+    mode: "0644"
+    owner: "{{ build_runner_user }}"
+    content: "{{ ephemeral_specs | to_nice_json }}\n"
+  when: not ansible_check_mode
+
+# ── unpack prerequisites, verified not assumed ──────────────────────────────
+# bun ships as a .zip (needs `unzip`) and node as a .tar.xz (needs `xz`). Do not
+# trust host state — install what is missing and re-verify on PATH.
+- name: Probe for the unpack prerequisites
+  ansible.builtin.command:
+    argv: ["sh", "-c", "command -v unzip >/dev/null && command -v xz >/dev/null"]
+  register: build_runner_unpack_prereqs
+  changed_when: false
+  failed_when: false
+
+- name: Install the unpack prerequisites (bun ships as .zip, node as .tar.xz)
+  ansible.builtin.package:
+    name:
+      - unzip
+      - xz-utils
+    state: present
+  become: true
+  when: build_runner_unpack_prereqs.rc != 0
+
+- name: Verify the unpack prerequisites are on PATH (fail closed)
+  ansible.builtin.command:
+    argv: ["sh", "-c", "command -v unzip >/dev/null && command -v xz >/dev/null"]
+  changed_when: false
+
+# ── build root + lock + versioned prefixes ──────────────────────────────────
+# The build root belongs to the RUNNER USER: `flock <path>` creates the lock file
+# as the invoking user, so a root-owned root would break every serialized build.
+- name: Ensure the build root exists and is writable by the runner user
+  ansible.builtin.file:
+    path: "{{ build_runner_root }}"
+    state: directory
+    owner: "{{ build_runner_user }}"
+    mode: "0775"
+  become: true
+
+- name: Ensure the serialized build lock exists
+  ansible.builtin.file:
+    path: "{{ build_runner_root }}/.lock"
+    state: touch
+    owner: "{{ build_runner_user }}"
+    mode: "0664"
+    modification_time: preserve
+    access_time: preserve
+  become: true
+
+- name: Ensure the versioned toolchain prefixes exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  become: true
+  loop:
+    - "{{ build_runner_node_root }}"
+    - "{{ build_runner_bun_root }}"
+
+# ── Node.js + Bun (pinned, checksum-verified) ───────────────────────────────
+# Guarded by `not ansible_check_mode`: on a fresh box the archives are absent, so
+# an unarchive would fail the mandatory --check pre-flight.
+- name: Install the pinned Node.js + Bun toolchain
+  when: not ansible_check_mode
+  block:
+    - name: Download the pinned Node.js archive (checksum verified)
+      ansible.builtin.get_url:
+        url: >-
+          https://nodejs.org/dist/v{{ build_runner_node_version }}/node-v{{
+          build_runner_node_version }}-{{ build_runner_os }}-{{
+          build_runner_node_tarball_arch }}.tar.xz
+        dest: "{{ build_runner_root }}/node-v{{ build_runner_node_version }}.tar.xz"
+        checksum: "sha256:{{ build_runner_node_sha }}"
+        mode: "0644"
+
+    - name: Unpack Node.js into its versioned prefix
+      ansible.builtin.unarchive:
+        src: "{{ build_runner_root }}/node-v{{ build_runner_node_version }}.tar.xz"
+        dest: "{{ build_runner_node_root }}"
+        remote_src: true
+        extra_opts:
+          - --strip-components=1
+        creates: "{{ build_runner_node_root }}/bin/node"
+
+    - name: Link the Node.js toolchain into the prefix used by the dispatcher
+      ansible.builtin.file:
+        src: "{{ build_runner_node_root }}/bin/{{ item }}"
+        dest: "{{ build_runner_prefix }}/bin/{{ item }}"
+        state: link
+        force: true
+      become: true
+      loop:
+        - node
+        - npm
+        - npx
+
+    - name: Download the pinned Bun archive (checksum verified)
+      ansible.builtin.get_url:
+        url: >-
+          https://github.com/oven-sh/bun/releases/download/bun-v{{
+          build_runner_bun_version }}/bun-{{ build_runner_os }}-{{
+          build_runner_bun_tarball_arch }}.zip
+        dest: "{{ build_runner_root }}/bun-{{ build_runner_bun_version }}.zip"
+        checksum: "sha256:{{ build_runner_bun_sha }}"
+        mode: "0644"
+
+    - name: Unpack Bun into its versioned prefix
+      ansible.builtin.unarchive:
+        src: "{{ build_runner_root }}/bun-{{ build_runner_bun_version }}.zip"
+        dest: "{{ build_runner_bun_root }}"
+        remote_src: true
+        # `-j` (junk paths): the bun zip nests the binary as
+        # bun-<os>-<arch>/bun. `--strip-components` is a TAR option and is
+        # rejected by the system `unzip` (6.00) on a remote_src unarchive; use
+        # `-j` so the binary lands directly in the versioned prefix.
+        extra_opts:
+          - -j
+        creates: "{{ build_runner_bun_root }}/bun"
+
+    - name: Make the Bun binary executable and link it into the dispatcher prefix
+      ansible.builtin.file:
+        src: "{{ build_runner_bun_root }}/bun"
+        dest: "{{ build_runner_prefix }}/bin/bun"
+        state: link
+        force: true
+        mode: "0755"
+        follow: true
+      become: true
+
+# ── the serialized runner helper + the abandoned-stage reaper ───────────────
+- name: Install the build runner helper (serialized lock + low priority)
+  ansible.builtin.copy:
+    src: hermes-build-run
+    dest: "{{ build_runner_prefix }}/bin/hermes-build-run"
+    mode: "0755"
+  become: true
+
+- name: Install the abandoned-stage reaper
+  ansible.builtin.copy:
+    src: hermes-build-reap
+    dest: "{{ build_runner_prefix }}/bin/hermes-build-reap"
+    mode: "0755"
+  become: true
+
+# A controller killed mid-dispatch leaves /srv/hermes-build/<label> behind; the
+# reaper takes the build lock non-blocking, so it only ever deletes while no
+# build is in flight. Especially likely on an ephemeral box.
+- name: Reap abandoned build stages hourly
+  ansible.builtin.cron:
+    name: "hermes-build reaper"
+    user: root
+    minute: "23"
+    hour: "*"
+    job: >-
+      {{ build_runner_prefix }}/bin/hermes-build-reap
+      {{ build_runner_root }} {{ build_runner_reap_age_minutes }} >/dev/null 2>&1
+  become: true
+
+# ── honest verification (installing is not proof) ───────────────────────────
+- name: Read the installed versions back
+  when: not ansible_check_mode
+  block:
+    - name: Probe the installed toolchain
+      ansible.builtin.shell: |
+        set -eu
+        printf 'node=%s\n' "$({{ build_runner_prefix }}/bin/node --version)"
+        printf 'bun=%s\n' "$({{ build_runner_prefix }}/bin/bun --version)"
+      register: build_runner_probe
+      changed_when: false
+      failed_when: >-
+        ('node=v' ~ build_runner_node_version) not in build_runner_probe.stdout
+        or build_runner_bun_version not in build_runner_probe.stdout
+
+    - name: Verify the build root is writable by the runner user, not just by root
+      ansible.builtin.command:
+        argv: ["sh", "-c", "test -w {{ build_runner_root }}"]
+      become: true
+      become_user: "{{ build_runner_user }}"
+      changed_when: false
+
+    - name: Report the toolchain the dispatcher will use
+      ansible.builtin.debug:
+        msg: >-
+          92-ephemeral-buildbox ready: {{ build_runner_probe.stdout_lines | join(' ') }}
+          (build root {{ build_runner_root }} writable by {{ build_runner_user }};
+          lock {{ build_runner_root }}/.lock, nice {{ build_runner_nice }})

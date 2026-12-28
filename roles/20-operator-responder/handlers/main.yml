@@ -1,0 +1,20 @@
+---
+# Every config/unit change reloads and restarts the responder.
+- name: Reload user systemd
+  command: systemctl --user daemon-reload
+  listen: buzz-reload
+  changed_when: false
+  failed_when: false
+
+- name: Restart buzz-responder
+  command: systemctl --user restart buzz-responder.service
+  listen: buzz-reload
+  changed_when: false
+  failed_when: false
+
+- name: Restart fleet telemetry (drop-ins changed)
+  command: "systemctl --user restart {{ item }}.service"
+  loop: [fleet-health, fleet-digest]
+  listen: buzz-reload
+  changed_when: false
+  failed_when: false

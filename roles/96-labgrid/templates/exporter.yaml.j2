@@ -1,0 +1,21 @@
+{# Managed by Ansible. Stable identities, not enumeration-order ttyUSB names.
+
+   Do NOT write a hash comment in this file. labgrid loads its config through
+   jinja2 with line_statement_prefix set to a single hash
+   (labgrid/remote/config.py:22), so a line that merely STARTS with a hash is
+   parsed as a STATEMENT, not a comment. A header reading "Managed by Ansible"
+   made the exporter die at startup with TemplateSyntaxError: unknown tag
+   "Managed" -- the comment itself was the crash. Use jinja block comments, as
+   this one, and never a bare leading hash. #}
+{% for router in labgrid_registry.routers %}
+{{ router.name }}:
+{% if router.serial %}
+  RawSerialPort:
+    port: /dev/serial/by-id/usb-FTDI_FT232R_USB_UART_{{ router.serial }}-if00-port0
+    speed: {{ router.baud }}
+{% endif %}
+  NetworkService:
+    address: {{ router.lan_ip }}
+    port: 22
+    username: root
+{% endfor %}

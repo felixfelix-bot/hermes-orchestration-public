@@ -1,0 +1,13 @@
+---
+# 82-git-hygiene defaults (L8 follow-up, 2026-10-05).
+git_hygiene_enabled: true
+# Tooling installed to the fleet + cron script dirs and scheduled.
+git_hygiene_scripts:
+  - worktree-reaper.sh
+  - land-and-reap.sh
+  - branch-retention.sh
+git_hygiene_dirs:
+  - "{{ hermes_home }}/scripts"
+  - "{{ cron_hermes_home }}/scripts"
+# backup/<host>/dirty-* branches to keep (repo_drift_check quarantine litter).
+git_hygiene_backup_keep: 5

@@ -1,0 +1,14 @@
+[Unit]
+Description=Hermes profile state.db integrity probe + loss-aware auto-repair
+Documentation=file://%h/hermes-orchestration/docs/PLAN-state-health-role-2026-09-28.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=%h
+Environment=PATH=%h/.hermes/hermes-agent/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Probe every profile's state.db (snapshot quick_check), then repair what is
+# corrupt. state_db_health exits 1 on corruption but we always want the repair
+# pass to run, so join with ';' (the service result is the repair's).
+ExecStart=/bin/bash -lc '%h/.hermes/scripts/state_db_health.py >/dev/null 2>&1; %h/.hermes/scripts/state_db_autorepair.py --apply --json'

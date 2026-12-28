@@ -1,0 +1,43 @@
+model:
+  default: {{ reviewer_model }}
+  provider: zai
+  base_url: {{ reviewer_base_url }}
+  # Generous output cap ON PURPOSE — do not lower it without re-measuring.
+  # Every live cross-family reviewer lane is a verbose reasoner whose visible
+  # output IS its reasoning, so the gateway default (4096) is spent deliberating
+  # and the completion ends `finish_reason=length` with no verdict at all.
+  # Measured 2026-09-30 (PR #625): six attempts at 3000/4000/6000 produced zero
+  # `VERDICT:` lines; the same lane given 20000 answered in 2 697 tokens with a
+  # complete verdict. Tier/review-tencent needs >=12000 (empty content below it).
+  # Tests: tests/test_reviewer_profile_max_tokens.py
+  max_tokens: 20000
+skills:
+  # Inherit the canonical review skills (sdlc-review, linus-review, …) from the
+  # manager skill dir instead of a stale per-profile physical copy.
+  external_dirs:
+    - {{ reviewer_skills_dir }}
+
+agent:
+  # Prompt-budget floor (2026-10-07 fleet plan): reviewers keep vision,
+  # file, terminal, code_execution and session_search; the chatty/UI
+  # toolsets are disabled. Disabling vision would break the visual
+  # reviewer lanes (worker-reviewer-openai), so it stays ON.
+  disabled_toolsets:
+    - discord
+    - discord_admin
+    - feishu_doc
+    - feishu_drive
+    - homeassistant
+    - spotify
+    - yuanbao
+    - rl
+    - moa
+    - image_gen
+    - video
+    - video_gen
+    - tts
+    - stt
+    - x_search
+    - browser
+    - computer_use
+    - bfl

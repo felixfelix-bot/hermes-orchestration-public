@@ -1,0 +1,21 @@
+[Unit]
+Description=Hermes profile state.db rolling snapshots
+Documentation=file://%h/hermes-orchestration/docs/PLAN-disk-budget-iac.md
+
+[Service]
+Type=oneshot
+Environment=HOME=%h
+Environment=PATH=%h/.hermes/hermes-agent/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Config-as-code: these values come from roles/23-state-health/defaults/main.yml
+# (mirroring state/fleet/disk_budget.json, per-node overridable). Counting
+# snapshots is not a disk budget: KEEP_RECENT x a 650 MB manager state.db is
+# ~5.2 GB/profile. The byte cap scales with the database and the free-space
+# guard refuses a new snapshot when the disk is already low (it still prunes).
+Environment=STATE_DB_SNAPSHOT_KEEP_RECENT={{ state_db_snapshot_keep_recent }}
+Environment=STATE_DB_SNAPSHOT_DAILY_KEEP={{ state_db_snapshot_daily_keep }}
+Environment=STATE_DB_SNAPSHOT_MAX_BYTES={{ state_db_snapshot_max_bytes }}
+Environment=STATE_DB_SNAPSHOT_MIN_FREE_GB={{ state_db_snapshot_min_free_gb }}
+# 1 = do not re-copy a profile that has not been written since its newest snapshot
+# (and collapse its surplus copies to one restore point). See the role default.
+Environment=STATE_DB_SNAPSHOT_SKIP_IDLE={{ state_db_snapshot_skip_idle | int }}
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/state_db_snapshot.py

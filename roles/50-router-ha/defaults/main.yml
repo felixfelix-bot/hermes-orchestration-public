@@ -1,0 +1,29 @@
+---
+# 50-router-ha (ADR-014): single-active shared flat router with a pre-staged
+# standby and a stable local endpoint.
+#
+# Topology (per node):
+#   leader  -> runs zai-proxy-shared.service bound to the NetBird IP
+#   standby -> runs router-forward.service (relay: 127.0.0.1:9099 -> leader:9099,
+#              adding the fleet router token — socat could not, see C2)
+# router_lease.py apply reconciles both from the fleet heartbeats, so
+# model.base_url stays http://127.0.0.1:9099 and failover is transparent.
+#
+# Default OFF: enabling shared mode stops the local zai-proxy.service. Turn on
+# at onboarding (Phase 6) once the mesh + lease are verified.
+router_ha_shared_enabled: false
+router_ha_port: 9099
+# The node's NetBird IP; the shared proxy binds here (firewall keeps it mesh-only).
+router_ha_netbird_ip: "{{ fleet_netbird_ip | default('') }}"
+
+# ── Mesh router bearer token (audit 2026-12-04 C2) ───────────────────────────
+# Same secret file as roles 16/17. This role does NOT mint it: role 17-root-active
+# is the single provisioning authority (the leader mints, the controller
+# distributes). A second minter would put a DIFFERENT token on some nodes and
+# 401 the mesh while the converge still reported green — the exact defect the
+# first draft of role 17 had.
+router_ha_token_file: "{{ hermes_home }}/bot/router_token"
+router_ha_token: ""
+# The leader pin (config-as-code, same source fleet_root.py reads).
+router_ha_leader: "{{ (lookup('file', (repo_root | default((role_path | dirname | dirname))) + '/state/fleet/router.json') | from_json).active }}"
+

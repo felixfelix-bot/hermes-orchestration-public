@@ -1,0 +1,43 @@
+---
+- name: Require a host and user when the reverse tunnel is enabled
+  ansible.builtin.assert:
+    that:
+      - fleet_reverse_tunnel_host | length > 0
+      - fleet_reverse_tunnel_user | length > 0
+  when: fleet_reverse_tunnel_enabled | bool
+
+- name: Install the break-glass reverse tunnel unit
+  ansible.builtin.template:
+    src: fleet-reverse-tunnel.service.j2
+    dest: /etc/systemd/system/fleet-reverse-tunnel.service
+    owner: root
+    group: root
+    mode: '0644'
+  become: true
+  notify: reload systemd
+  when: fleet_reverse_tunnel_enabled | bool
+
+- name: Enable and start the break-glass reverse tunnel
+  ansible.builtin.systemd:
+    name: fleet-reverse-tunnel
+    enabled: true
+    state: started
+    daemon_reload: true
+  become: true
+  when: fleet_reverse_tunnel_enabled | bool
+
+- name: Stop and disable the break-glass reverse tunnel when disabled
+  ansible.builtin.systemd:
+    name: fleet-reverse-tunnel
+    enabled: false
+    state: stopped
+  become: true
+  when: not (fleet_reverse_tunnel_enabled | bool)
+
+- name: Remove the break-glass reverse tunnel unit when disabled
+  ansible.builtin.file:
+    path: /etc/systemd/system/fleet-reverse-tunnel.service
+    state: absent
+  become: true
+  notify: reload systemd
+  when: not (fleet_reverse_tunnel_enabled | bool)

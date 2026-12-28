@@ -1,0 +1,275 @@
+---
+# 25-worker-cascade — D-130 hybrid model cascade, tier-alias form (T1).
+# Worker profiles resolve `model.default` from a tier/* alias declared in
+# state/fleet/worker_tier_map.json (config-as-code). This replaces the old
+# concrete-model pinning, which silently reverted the T1 tier adoption on every
+# playbook run. Apply is idempotent; --check is the drift assertion.
+
+- name: Create worker-heavy profile (clone of this node's worker profile)
+  command: >-
+    {{ hermes_bin }} profile create worker-heavy
+    --clone-from {{ fleet_worker_profile | default('worker-base') }}
+    --description "heavy/coding worker (tier/worker-heavy)"
+  register: wh
+  changed_when: "'created' in ((wh.stdout ~ wh.stderr) | lower)"
+  failed_when: false
+
+# 2026-10-09: `_profile_for()` returns a card's explicit `worker-*` assignee (e.g.
+# worker-admin, worker-routing, worker-merchant) so an offloaded card runs on the
+# right lane. Those profiles existed only on the manager; a worker node spawned
+# `hermes -p worker-admin`, which failed with rc=78 (missing profile) and the card
+# was written back `blocked`. Create every cascade profile named by the committed
+# desired-state delta set that is not already present.
+- name: Discover cascade worker profile deltas (controller)
+  ansible.builtin.find:
+    paths: "{{ repo_dir }}/config/desired/profiles"
+    patterns: "worker-*.delta.yaml"
+  delegate_to: localhost
+  become: false
+  register: _cascade_deltas
+  run_once: true
+  failed_when: false
+
+- name: Create missing cascade worker profiles
+  ansible.builtin.command: >-
+    {{ hermes_bin }} profile create {{ item }}
+    --clone-from {{ fleet_worker_profile | default('worker-base') }}
+  args:
+    creates: "{{ hermes_home }}/profiles/{{ item }}"
+  loop: >-
+    {{ _cascade_deltas.files | default([]) | map(attribute='path')
+       | map('basename') | map('regex_replace', '\.delta\.yaml$', '')
+       | reject('search', 'reviewer') | list }}
+  loop_control: { label: "{{ item }}" }
+  failed_when: false
+
+- name: Install apply_worker_tiers.py (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/apply_worker_tiers.py"
+    dest: "{{ item }}/apply_worker_tiers.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+# 2026-10-17 (spatial-capability enforcement): the spatial-worker drift
+# watchdog. It imports apply_worker_tiers (above), so it installs beside it.
+# A manual `restore-worker-model-config.sh` run pinned every spatial worker to
+# a concrete non-spatial model, overriding the tier map; role 25's --check only
+# runs on a converge, so this independent alarm surfaces out-of-band drift.
+- name: Install worker_tier_drift_alert.py (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/state/manager/scripts/worker_tier_drift_alert.py"
+    dest: "{{ item }}/worker_tier_drift_alert.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+# 2026-10-18: the served-model canary. The drift guard proves the tier alias is
+# pinned; this proves the lane still SERVES Astra (a 503 fall-through to a
+# text-only model is otherwise silent while the Codex quota bridge is blind).
+- name: Install spatial_tier_resolution_alert.py (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/spatial_tier_resolution_alert.py"
+    dest: "{{ item }}/spatial_tier_resolution_alert.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+# 2026-10-18: early misassignment guard. The completion gate only fires when a
+# card is evaluated; a spatial card claimed by a non-spatial worker can burn a
+# full run first. This hourly scan alerts while it can still be reassigned.
+- name: Install spatial_assignment_alert.py (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/spatial_assignment_alert.py"
+    dest: "{{ item }}/spatial_assignment_alert.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+# 2026-10-18: the live manager copy is the state-sync AUTHORITY
+# (state/manager/scripts/ <- ~/.hermes/profiles/manager/scripts/). The PR1
+# tier-aware fix and the in-repo test were both reverted by the 2026-10-17
+# state-sync (e91e8f3c) because role 25 never deployed this script, so the
+# stale hardcoded live copy kept winning. Deploy it so the fix survives.
+- name: Install tier-aware restore-worker-model-config.sh (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/state/manager/scripts/restore-worker-model-config.sh"
+    dest: "{{ item }}/restore-worker-model-config.sh"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+
+# Cold review (2026-10-18): a suppressed copy failure would leave the stale
+# hardcoded live script in place and state-sync would silently revert the repo
+# again. Assert the POST-CONDITION on every destination (tier-aware marker).
+- name: Assert the installed restore script is tier-aware
+  ansible.builtin.command: >-
+    grep -q resolve_tier {{ item }}/restore-worker-model-config.sh
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  changed_when: false
+
+# 2026-10-18: the desired-state applier only UPDATES existing jobs; it never
+# creates one ("not present; skipped"). So a desired entry alone left the drift
+# guard unregistered. ensure_cron --create-if-missing is the fleet's idempotent
+# registrar. Scope to the node that actually owns the manager cron store.
+- name: Stat the manager cron store (drift-guard registration guard)
+  ansible.builtin.stat:
+    path: "{{ hermes_home }}/profiles/manager/cron/jobs.json"
+  register: manager_cron_store
+  failed_when: false
+
+- name: Install ensure_cron.py (manager scripts)
+  copy:
+    src: "{{ repo_dir }}/scripts/governance/ensure_cron.py"
+    dest: "{{ hermes_home }}/profiles/manager/scripts/ensure_cron.py"
+    mode: "0755"
+  when: manager_cron_store.stat.exists
+
+- name: Stat the hermes binary (drift-guard prereq)
+  ansible.builtin.stat:
+    path: "{{ hermes_bin }}"
+  register: hermes_bin_stat
+  when: manager_cron_store.stat.exists
+  failed_when: false
+
+- name: Assert the hermes binary is executable where the manager store exists
+  ansible.builtin.assert:
+    that:
+      - hermes_bin_stat.stat.exists | default(false)
+      - hermes_bin_stat.stat.executable | default(false)
+    fail_msg: >-
+      manager cron store present but hermes_bin {{ hermes_bin }} is missing or
+      not executable; cannot register the drift guard (cold review)
+  when: manager_cron_store.stat.exists
+
+- name: Register the spatial-worker tier drift guard (idempotent)
+  ansible.builtin.command: >-
+    python3 {{ hermes_home }}/profiles/manager/scripts/ensure_cron.py
+    --name spatial-tier-drift-guard
+    --script worker_tier_drift_alert.py
+    --schedule "*/30 * * * *"
+    --deliver local
+    --hermes-home {{ hermes_home }}/profiles/manager
+    --hermes-bin {{ hermes_bin }}
+    --create-if-missing
+  register: drift_cron
+  changed_when: "'created' in (drift_cron.stdout | default(''))"
+  when: manager_cron_store.stat.exists
+
+- name: Register the spatial tier resolution canary (idempotent)
+  ansible.builtin.command: >-
+    python3 {{ hermes_home }}/profiles/manager/scripts/ensure_cron.py
+    --name spatial-tier-resolution-alert
+    --script spatial_tier_resolution_alert.py
+    --schedule "17 * * * *"
+    --deliver local
+    --hermes-home {{ hermes_home }}/profiles/manager
+    --hermes-bin {{ hermes_bin }}
+    --create-if-missing
+  register: resolution_cron
+  changed_when: "'created' in (resolution_cron.stdout | default(''))"
+  when: manager_cron_store.stat.exists
+
+- name: Register the spatial assignment alert (idempotent)
+  ansible.builtin.command: >-
+    python3 {{ hermes_home }}/profiles/manager/scripts/ensure_cron.py
+    --name spatial-assignment-alert
+    --script spatial_assignment_alert.py
+    --schedule "23 * * * *"
+    --deliver local
+    --hermes-home {{ hermes_home }}/profiles/manager
+    --hermes-bin {{ hermes_bin }}
+    --create-if-missing
+  register: assignment_cron
+  changed_when: "'created' in (assignment_cron.stdout | default(''))"
+  when: manager_cron_store.stat.exists
+
+- name: Install worker_tier_map.json (bot state)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/worker_tier_map.json"
+    dest: "{{ hermes_home }}/bot/worker_tier_map.json"
+    mode: "0644"
+  failed_when: false
+
+- name: Converge worker tiers (idempotent)
+  command: >-
+    python3 {{ hermes_home }}/scripts/apply_worker_tiers.py
+    --map {{ hermes_home }}/bot/worker_tier_map.json --apply
+  register: tierapply
+  changed_when: "'0 drifted' not in tierapply.stdout"
+  failed_when: false
+  when: worker_tier_apply | default(true)
+
+- name: Tier drift assertion (fails if any worker is off-map)
+  command: >-
+    python3 {{ hermes_home }}/scripts/apply_worker_tiers.py
+    --map {{ hermes_home }}/bot/worker_tier_map.json --check
+  register: tiercheck
+  changed_when: false
+  failed_when: "worker_tier_strict | default(true) and tiercheck.rc != 0"
+
+# 2026-10-17: a spatial worker pinned to a concrete (non-tier) model silently
+# routes spatial work to a non-spatial lane. Assert it never holds after a
+# converge — a stricter sibling of the --check above.
+- name: Spatial-worker drift assertion (fails if a spatial worker is off-tier)
+  command: >-
+    python3 {{ hermes_home }}/scripts/apply_worker_tiers.py
+    --map {{ hermes_home }}/bot/worker_tier_map.json --check-spatial
+  register: spatialcheck
+  changed_when: false
+  failed_when: "worker_tier_strict | default(true) and spatialcheck.rc != 0"
+
+- name: Report cascade
+  debug: { msg: "{{ tiercheck.stdout_lines | default([]) }}" }
+
+# Config-as-code for the worker iteration cap (2026-10-06). A single-shot/offload
+# worker is bounded by agent.max_turns; below the floor it dies after verification
+# but before commit/push/PR ("iteration budget exhausted"). worker_caps.json sets
+# the floor; apply_worker_caps.py converges + asserts drift.
+- name: Install apply_worker_caps.py (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/apply_worker_caps.py"
+    dest: "{{ item }}/apply_worker_caps.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Install worker_caps.json (bot state)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/worker_caps.json"
+    dest: "{{ hermes_home }}/bot/worker_caps.json"
+    mode: "0644"
+  failed_when: false
+
+- name: Converge worker caps (idempotent)
+  command: >-
+    python3 {{ hermes_home }}/scripts/apply_worker_caps.py
+    --map {{ hermes_home }}/bot/worker_caps.json --apply
+  register: capapply
+  changed_when: "'0 drifted' not in capapply.stdout"
+  failed_when: false
+  when: worker_caps_apply | default(true)
+
+- name: Cap drift assertion (report)
+  command: >-
+    python3 {{ hermes_home }}/scripts/apply_worker_caps.py
+    --map {{ hermes_home }}/bot/worker_caps.json --check
+  register: capcheck
+  changed_when: false
+  failed_when: "worker_caps_strict | default(false) and capcheck.rc != 0"
+
+- name: Report worker caps
+  debug: { msg: "{{ capapply.stdout_lines | default(capcheck.stdout_lines | default([])) }}" }

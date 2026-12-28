@@ -1,0 +1,210 @@
+---
+# 79-build-runner — install the pinned Node + Bun toolchain and the serialized
+# build root on a dedicated build host.
+#
+# Idempotent and blast-radius-free: no service is restarted, nothing on the
+# Hermes host is touched. Deploy alone (see README) — never through
+# playbook-governance.yml, whose 29-live-router converge restarts zai-proxy.
+
+- name: Ensure Debian/Ubuntu build runner
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] == "Debian"
+    fail_msg: "79-build-runner supports Debian/Ubuntu only."
+
+# Every arch map is keyed by `ansible_facts['architecture']` (= `uname -m`,
+# x86_64/aarch64 on Debian/Ubuntu). Checking the key BEFORE any lookup is what
+# makes the fail-closed path work: an unknown architecture aborts here with an
+# actionable message instead of blowing up on a bare dict lookup.
+- name: Fail closed on an unsupported architecture (checksum must be pinned)
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['architecture'] in build_runner_node_arch
+      - ansible_facts['architecture'] in build_runner_bun_arch
+      - ansible_facts['architecture'] in build_runner_node_sha256
+      - ansible_facts['architecture'] in build_runner_bun_sha256
+    fail_msg: >-
+      Unsupported architecture {{ ansible_facts['architecture'] }} (uname -m):
+      no pinned build_runner_node_arch / build_runner_bun_arch /
+      build_runner_node_sha256 / build_runner_bun_sha256 entry. Download the
+      release assets, verify them against the upstream SHASUMS256.txt, and add
+      the checksums to roles/79-build-runner/defaults/main.yml — never install
+      an unverified toolchain on a build runner.
+    quiet: true
+
+- name: Gather the pinned download facts for this architecture
+  ansible.builtin.set_fact:
+    build_runner_node_tarball_arch: "{{ build_runner_node_arch[ansible_facts['architecture']] }}"
+    build_runner_bun_tarball_arch: "{{ build_runner_bun_arch[ansible_facts['architecture']] }}"
+    build_runner_node_sha: "{{ build_runner_node_sha256[ansible_facts['architecture']] }}"
+    build_runner_bun_sha: "{{ build_runner_bun_sha256[ansible_facts['architecture']] }}"
+    build_runner_user: "{{ hermes_operator_user | default('root') }}"
+
+# ── unpack prerequisites, verified not assumed ──────────────────────────────
+# The bun release ships as a .zip (needs `unzip`) and node as a .tar.xz (needs
+# `xz`). Measured 2026-10-01: node-g had no `unzip`; node-c had both. Do not
+# trust host state — install what is missing and re-verify on PATH, failing the
+# converge if either is still absent.
+- name: Probe for the unpack prerequisites
+  ansible.builtin.command:
+    argv: ["sh", "-c", "command -v unzip >/dev/null && command -v xz >/dev/null"]
+  register: build_runner_unpack_prereqs
+  changed_when: false
+  failed_when: false
+
+- name: Install the unpack prerequisites (bun ships as .zip, node as .tar.xz)
+  ansible.builtin.package:
+    name:
+      - unzip
+      - xz-utils
+    state: present
+  when: build_runner_unpack_prereqs.rc != 0
+
+- name: Verify the unpack prerequisites are on PATH (fail closed)
+  ansible.builtin.command:
+    argv: ["sh", "-c", "command -v unzip >/dev/null && command -v xz >/dev/null"]
+  changed_when: false
+
+# The build root belongs to the RUNNER USER, not root: `flock <path>` creates the
+# lock file as the invoking user, so a root-owned 0775 root would make every
+# serialized build fail to take the lock.
+- name: Ensure the build root exists and is writable by the runner user
+  ansible.builtin.file:
+    path: "{{ build_runner_root }}"
+    state: directory
+    owner: "{{ build_runner_user }}"
+    mode: "0775"
+
+- name: Ensure the serialized build lock exists
+  ansible.builtin.file:
+    path: "{{ build_runner_root }}/.lock"
+    state: touch
+    owner: "{{ build_runner_user }}"
+    mode: "0664"
+    modification_time: preserve
+    access_time: preserve
+
+- name: Ensure the versioned toolchain prefixes exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ build_runner_node_root }}"
+    - "{{ build_runner_bun_root }}"
+
+# ── Node.js ─────────────────────────────────────────────────────────────────
+- name: Download the pinned Node.js archive (checksum verified)
+  ansible.builtin.get_url:
+    url: >-
+      https://nodejs.org/dist/v{{ build_runner_node_version }}/node-v{{
+      build_runner_node_version }}-{{ build_runner_os }}-{{
+      build_runner_node_tarball_arch }}.tar.xz
+    dest: "{{ build_runner_root }}/node-v{{ build_runner_node_version }}.tar.xz"
+    checksum: "sha256:{{ build_runner_node_sha }}"
+    mode: "0644"
+
+- name: Unpack Node.js into its versioned prefix
+  ansible.builtin.unarchive:
+    src: "{{ build_runner_root }}/node-v{{ build_runner_node_version }}.tar.xz"
+    dest: "{{ build_runner_node_root }}"
+    remote_src: true
+    extra_opts:
+      - --strip-components=1
+    creates: "{{ build_runner_node_root }}/bin/node"
+
+- name: Link the Node.js toolchain into the prefix used by the dispatcher
+  ansible.builtin.file:
+    src: "{{ build_runner_node_root }}/bin/{{ item }}"
+    dest: "{{ build_runner_prefix }}/bin/{{ item }}"
+    state: link
+    force: true
+  loop:
+    - node
+    - npm
+    - npx
+
+# ── Bun ─────────────────────────────────────────────────────────────────────
+- name: Download the pinned Bun archive (checksum verified)
+  ansible.builtin.get_url:
+    url: >-
+      https://github.com/oven-sh/bun/releases/download/bun-v{{
+      build_runner_bun_version }}/bun-{{ build_runner_os }}-{{
+      build_runner_bun_tarball_arch }}.zip
+    dest: "{{ build_runner_root }}/bun-{{ build_runner_bun_version }}.zip"
+    checksum: "sha256:{{ build_runner_bun_sha }}"
+    mode: "0644"
+
+- name: Unpack Bun into its versioned prefix
+  ansible.builtin.unarchive:
+    src: "{{ build_runner_root }}/bun-{{ build_runner_bun_version }}.zip"
+    dest: "{{ build_runner_bun_root }}"
+    remote_src: true
+    extra_opts:
+      - --strip-components=1
+    creates: "{{ build_runner_bun_root }}/bun"
+
+- name: Make the Bun binary executable and link it into the dispatcher prefix
+  ansible.builtin.file:
+    src: "{{ build_runner_bun_root }}/bun"
+    dest: "{{ build_runner_prefix }}/bin/bun"
+    state: link
+    force: true
+    mode: "0755"
+    follow: true
+
+# ── the serialized runner helper + the abandoned-stage reaper ───────────────
+- name: Install the build runner helper (serialized lock + low priority)
+  ansible.builtin.copy:
+    src: hermes-build-run
+    dest: "{{ build_runner_prefix }}/bin/hermes-build-run"
+    mode: "0755"
+
+- name: Install the abandoned-stage reaper
+  ansible.builtin.copy:
+    src: hermes-build-reap
+    dest: "{{ build_runner_prefix }}/bin/hermes-build-reap"
+    mode: "0755"
+
+# A controller killed mid-dispatch leaves /srv/hermes-build/<label> behind, whole
+# rsynced tree and node_modules included; the dispatcher's own EXIT trap cannot
+# run then. The reaper takes the build lock non-blocking, so it only ever deletes
+# while no build is in flight.
+- name: Reap abandoned build stages hourly
+  ansible.builtin.cron:
+    name: "hermes-build reaper"
+    user: root
+    minute: "23"
+    hour: "*"
+    job: >-
+      {{ build_runner_prefix }}/bin/hermes-build-reap
+      {{ build_runner_root }} {{ build_runner_reap_age_minutes }} >/dev/null 2>&1
+
+# ── honest verification ─────────────────────────────────────────────────────
+- name: Read the installed versions back (installing is not proof)
+  ansible.builtin.shell: |
+    set -eu
+    printf 'node=%s\n' "$({{ build_runner_prefix }}/bin/node --version)"
+    printf 'bun=%s\n' "$({{ build_runner_prefix }}/bin/bun --version)"
+  register: build_runner_probe
+  changed_when: false
+  failed_when: >-
+    ('node=v' ~ build_runner_node_version) not in build_runner_probe.stdout
+    or build_runner_bun_version not in build_runner_probe.stdout
+
+# Run this AS the runner user: the converge is root (become: true), and
+# `test -w` as root only proves ROOT writability — a root-owned 0755 build root
+# would pass and every serialized build would then fail to take the lock.
+- name: Verify the build root is writable by the runner user, not just by root
+  ansible.builtin.command:
+    argv: ["sh", "-c", "test -w {{ build_runner_root }}"]
+  become: true
+  become_user: "{{ build_runner_user }}"
+  changed_when: false
+
+- name: Report the toolchain the dispatcher will use
+  ansible.builtin.debug:
+    msg: >-
+      79-build-runner ready: {{ build_runner_probe.stdout_lines | join(' ') }}
+      (build root {{ build_runner_root }} writable by {{ build_runner_user }};
+      lock {{ build_runner_root }}/.lock, nice {{ build_runner_nice }})

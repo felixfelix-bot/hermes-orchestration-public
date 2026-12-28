@@ -1,0 +1,25 @@
+---
+# 49-indiamart-decommission — install the IndiaMART decommission/restore scripts
+# and (optionally, gated) run the decommission. Recoverable by design; the
+# archive is written before anything is stopped.
+- name: Install IndiaMART decommission/restore scripts
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [indiamart_decommission.sh, indiamart_restore.sh]
+  failed_when: false
+
+- name: Decommission IndiaMART on VPS2 (dry-run unless explicitly enabled)
+  command: >-
+    {{ hermes_home }}/scripts/indiamart_decommission.sh
+    {{ '--apply' if indiamart_decommission_apply | bool else '' }}
+  environment:
+    VPS2_HOST: "{{ indiamart_vps2_host }}"
+  register: imd
+  changed_when: "'done.' in (imd.stdout | default('')) and (indiamart_decommission_apply | bool)"
+  failed_when: false
+
+- name: IndiaMART decommission status
+  debug:
+    msg: "apply={{ indiamart_decommission_apply }}; {{ imd.stdout_lines | default([]) | join(' ') }}"

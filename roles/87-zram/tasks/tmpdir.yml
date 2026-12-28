@@ -1,0 +1,34 @@
+---
+# Build scratch off the RAM disk. Gated by memory_tmpdir_enabled (default off).
+#
+# /var/tmp survives reboots and /tmp may not, so pointing TMPDIR here also means
+# an interrupted build is not lost. The tool-cache exports (GOCACHE, GOTMPDIR,
+# CARGO_TARGET_DIR) are a SEPARATE flag: relocating where every user's toolchain
+# writes is not a memory decision, so it does not ride along silently.
+
+- name: Create the build scratch directory
+  ansible.builtin.file:
+    path: "{{ memory_build_root }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "1777"
+  become: true
+  when: memory_tmpdir_enabled | bool
+
+- name: Install the TMPDIR profile snippet
+  ansible.builtin.template:
+    src: 00-tmpdir.sh.j2
+    dest: /etc/profile.d/00-tmpdir.sh
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  when: memory_tmpdir_enabled | bool
+
+- name: Remove the TMPDIR profile snippet
+  ansible.builtin.file:
+    path: /etc/profile.d/00-tmpdir.sh
+    state: absent
+  become: true
+  when: not (memory_tmpdir_enabled | bool)

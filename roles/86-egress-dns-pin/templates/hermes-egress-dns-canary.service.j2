@@ -1,0 +1,9 @@
+[Unit]
+Description=Canary for the egress DNS pin
+Documentation=file://{{ fleet_egress_dns_canary_script_path }}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 {{ fleet_egress_dns_canary_script_path }} --json --pin-script {{ fleet_egress_dns_script_path }} --pin-config {{ fleet_egress_dns_config_path }} --status-file {{ fleet_egress_dns_canary_status_file }}

@@ -1,0 +1,27 @@
+[Unit]
+Description=Hermes network topology metrics exporter (Grafana canvas)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ topology_exporter_user }}
+Group={{ topology_exporter_group }}
+Environment=HOME={{ topology_exporter_home }}
+Environment=TOPOLOGY_EXPORTER_PORT={{ topology_exporter_port }}
+Environment=TOPOLOGY_EXPORTER_BIND={{ topology_exporter_bind }}
+Environment=TOPOLOGY_MT6000_HOST={{ topology_exporter_mt6000_host }}
+Environment=TOPOLOGY_MT6000_KEY={{ topology_exporter_mt6000_key }}
+Environment=TOPOLOGY_MT6000_KNOWN_HOSTS={{ topology_exporter_known_hosts }}
+Environment=TOPOLOGY_9BD4_HOST={{ topology_exporter_9bd4_host }}
+Environment=TOPOLOGY_9BD4_KEY={{ topology_exporter_9bd4_key }}
+Environment=TOPOLOGY_WE84_HOST={{ topology_exporter_we84_host }}
+Environment=TOPOLOGY_X280_HOST={{ topology_exporter_node-f_host }}
+Environment=TOPOLOGY_X280_USER={{ topology_exporter_node-f_user }}
+Environment=TOPOLOGY_X280_KEY={{ topology_exporter_node-f_key }}
+ExecStart=/usr/bin/python3 {{ topology_exporter_scripts_dir }}/topology_exporter.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

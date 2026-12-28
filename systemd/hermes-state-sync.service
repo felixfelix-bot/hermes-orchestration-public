@@ -1,0 +1,20 @@
+[Unit]
+Description=Hermes daily state sync (live→repo→ngit backup)
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=%h/hermes-orchestration/scripts/sync/state-sync-cron.sh
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# I1: commit in the dedicated state worktree on branch state/<node>, never in the
+# primary. The manager merges state/<node> -> master (I3); the primary stays a
+# clean mirror (I4). Create/refresh the worktree with scripts/fleet/state_worktree.sh.
+Environment=HERMES_ORCHESTRATION_REPO=%h/worktrees/ho-state
+Environment=STATE_SYNC_OK=1
+# Bulk state commit (~700 files): GATE 2 is unbounded on doc-heavy trees and
+# would stall the commit. GATE 1 (cred literal) + GATE 3 (gitleaks) still run.
+Environment=HERMES_LEGACY_PATTERN_SCAN=off
+WorkingDirectory=%h/worktrees/ho-state
+StandardOutput=journal
+StandardError=journal

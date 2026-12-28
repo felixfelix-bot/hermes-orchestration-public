@@ -1,0 +1,13 @@
+{
+ "enabled": true,
+ "trusted_ssids": {{ wifi_trusted_ssids | to_json }},
+ "trusted_patterns": {{ wifi_trusted_patterns | to_json }},
+ "open_patterns": {{ wifi_open_patterns | to_json }},
+ "trusted_priority": {{ wifi_trusted_priority }},
+ "open_priority": {{ wifi_open_priority }},
+ "providers": {{ wifi_guard_providers | to_json }},
+ "tls_timeout_s": {{ wifi_guard_tls_timeout_s }},
+ "settle_s": {{ wifi_guard_settle_s }},
+ "alert_cmd": {{ wifi_guard_alert_cmd | to_json }},
+ "alert_cooldown_s": {{ wifi_guard_alert_cooldown_s }}
+}

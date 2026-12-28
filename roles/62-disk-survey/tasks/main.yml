@@ -1,0 +1,31 @@
+---
+# 61-disk-survey — read-only disk overview + low-hanging-fruit finder.
+#
+# Targets any fleet node (playbook uses `hosts: hermes`, so `--limit <host>`
+# works). Changes nothing: it installs the survey script + policy, runs the
+# survey, and surfaces the summary. Output JSON lands in
+# {{ hermes_home }}/bot/disk_survey.json for the controller to aggregate.
+- name: Install disk_survey.py
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/disk_survey.py"
+    dest: "{{ hermes_home }}/scripts/disk_survey.py"
+    mode: "0755"
+
+- name: Deploy disk-survey policy (state/fleet -> ~/.hermes/bot)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/disk_survey.json"
+    dest: "{{ hermes_home }}/bot/disk_survey.json"
+    mode: "0644"
+  failed_when: false
+
+- name: Run disk survey (read-only)
+  command: >-
+    python3 {{ hermes_home }}/scripts/disk_survey.py
+    --out {{ hermes_home }}/bot/disk_survey.json
+  register: ds_survey
+  changed_when: false
+  failed_when: false
+
+- name: Disk survey summary
+  debug:
+    msg: "{{ ds_survey.stdout_lines | default(['(no output)']) }}"

@@ -1,0 +1,8 @@
+[Unit]
+Description=node-f multi-gateway egress supervisor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/node-f-egress-supervisor.sh tick

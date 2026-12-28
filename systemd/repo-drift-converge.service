@@ -1,0 +1,12 @@
+[Unit]
+Description=Auto-converge deploy-only repo drift (queue one converge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/hermes-orchestration/scripts/fleet/repo_drift_check.py --auto-converge --converge-playbook playbook.yml
+Environment=HOME=%h
+WorkingDirectory=%h/hermes-orchestration
+StandardOutput=journal
+StandardError=journal

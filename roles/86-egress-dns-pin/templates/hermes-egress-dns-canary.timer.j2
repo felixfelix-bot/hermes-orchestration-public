@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the egress DNS pin and resolver health
+
+[Timer]
+OnBootSec=90
+OnUnitActiveSec={{ fleet_egress_dns_canary_interval_s }}
+AccuracySec=10
+Persistent=true
+
+[Install]
+WantedBy=timers.target

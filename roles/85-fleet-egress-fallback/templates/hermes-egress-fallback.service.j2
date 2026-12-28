@@ -1,0 +1,17 @@
+[Unit]
+Description=Hermes egress fallback to a working WiFi uplink
+Documentation=file:///usr/local/sbin/fleet_egress_fallback.py
+After=network.target
+Wants=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 {{ fleet_egress_fallback_script_path }} \
+  --once \
+  --config {{ fleet_egress_fallback_config_path }} \
+  --state {{ fleet_egress_fallback_state_file }} \
+  --lock {{ fleet_egress_fallback_lock_file }}
+User=root
+Environment=HOME=/root
+Nice=5
+TimeoutStartSec=180

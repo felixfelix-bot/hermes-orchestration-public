@@ -1,0 +1,48 @@
+---
+# 20-operator-responder — Buzz responder + D-129 responder election.
+# Reproducible for new nodes: an inventory [fleet] line is all that is required.
+- name: Install responder + election modules
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop:
+    - buzz_responder.py
+    - responder_election.py
+    - fleet_claim.py
+    - provision_coordination_group.py
+    - join_board_groups.py
+    - fleet_heartbeat.py
+
+- name: Ensure bot dir
+  file: { path: "{{ bot_dir }}", state: directory, mode: "0755" }
+
+# The heartbeat unit runs ~/.hermes/bot/fleet_heartbeat.py (not scripts/); keep
+# that copy current so peers learn this node's identity pubkey (D-129).
+- name: Install heartbeat to the service path
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/fleet_heartbeat.py"
+    dest: "{{ bot_dir }}/fleet_heartbeat.py"
+    mode: "0755"
+  # This IS the file the unit execs. It previously carried failed_when:false, which is how
+  # the fleet kept running 16-18 KB Oct-6/Oct-12 copies while the repo was at 68 KB: the
+  # deploy "succeeded" without ever replacing the script.
+  register: hb_script
+
+- name: Publish a heartbeat now (peers learn this node's pubkey)
+  command: "timeout 60 python3 {{ bot_dir }}/fleet_heartbeat.py --push"
+  changed_when: false
+  failed_when: false
+
+# WS1: the timer was disabled fleet-wide after the 2026-10-20 restart, so
+# fleet_root saw fresh_count=0 and followed a stale pin. The SERVICE and TIMER
+# are owned by the template tasks below (the repo ships .service.j2 and a
+# templated .timer). Do not copy the raw units here: there is no
+# systemd/fleet-heartbeat.service in the tree, and copying the timer raw would
+# deploy the literal {{ fleet_heartbeat_interval_s }}.
+- name: Enable + start the fleet heartbeat timer
+  systemd:
+    name: fleet-heartbeat.timer
+    enabled: true
+    state: started
+    scope: user

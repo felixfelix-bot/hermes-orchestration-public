@@ -1,0 +1,13 @@
+---
+# Some nodes (node-a, node-d) do not run the openbao-env unit; they use
+# fleet_secret.py directly. The env file is still written, so a missing unit is
+# not a rollout failure. The node health check is the authority.
+- name: restart openbao-env
+  ansible.builtin.systemd:
+    name: openbao-env.service
+    scope: user
+    state: restarted
+  register: _openbao_env_restart
+  failed_when: false
+  changed_when: _openbao_env_restart.changed | default(false)
+  listen: restart openbao-env

@@ -1,0 +1,5 @@
+# Stable console names for fleet serial adapters.
+# Install on the host that owns the adapters (currently node-f):
+#   sudo cp 99-hermes-serial.rules /etc/udev/rules.d/ && sudo udevadm control --reload
+SUBSYSTEM=="tty", ATTRS{serial}=="BG02QAPG", SYMLINK+="ttyMT6000", GROUP="plugdev", MODE="0660"
+SUBSYSTEM=="tty", ATTRS{serial}=="BH00DL3M", SYMLINK+="ttyE750", GROUP="plugdev", MODE="0660"

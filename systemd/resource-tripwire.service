@@ -1,0 +1,6 @@
+[Unit]
+Description=Resource tripwire (disk/inode/load/fleet_lkg/kanban exhaustion preconditions)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/resource_tripwire.py --quiet --alert

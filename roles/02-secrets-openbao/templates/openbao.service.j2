@@ -1,0 +1,19 @@
+[Unit]
+Description=OpenBao secrets service
+Documentation=https://openbao.org/docs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User={{ openbao_user }}
+Group={{ openbao_group }}
+ExecStart=/usr/local/bin/bao server -config={{ openbao_config_dir }}/openbao.hcl
+ExecReload=/bin/kill -HUP $MAINPID
+KillMode=process
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

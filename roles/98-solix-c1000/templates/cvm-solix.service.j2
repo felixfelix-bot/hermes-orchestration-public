@@ -1,0 +1,20 @@
+# Managed by role 98-solix-c1000. Do not hand-edit.
+[Unit]
+Description=ContextVM SOLIX C1000 relay/control service (OpenBao-gated)
+After=network-online.target solix-collector.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{ solix_c1000_services_dir }}
+Environment=HOME={{ solix_c1000_home }}
+Environment=SOLIX_OPENBAO_ENV={{ solix_c1000_openbao_env }}
+Environment=SOLIX_CONTROL_URL=http://127.0.0.1:{{ solix_c1000_control_port }}
+Environment=SOLIX_RELAYS={{ solix_c1000_relays }}
+Environment=HEALTH_PORT={{ solix_c1000_health_port }}
+ExecStart={{ solix_c1000_home }}/.local/bin/bun run {{ solix_c1000_services_dir }}/cvm-solix.js
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

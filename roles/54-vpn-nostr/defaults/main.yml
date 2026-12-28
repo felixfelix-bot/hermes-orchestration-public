@@ -1,0 +1,17 @@
+---
+# 54-vpn-nostr (ADR-017): nostr-vpn mesh as the fleet transport, replacing
+# NetBird. Enrollment is via each node's Nostr key + an admin-signed roster —
+# no setup keys, no account. Default OFF: enable per node once the canary is
+# validated (NetBird remains the fallback backend in 01-node-hardening).
+vpn_nostr_enabled: false
+vpn_nostr_version: "4.1.14"
+vpn_nostr_bin: /usr/local/bin/nvpn
+# Linux TUN iface (nvpn's `service install` defaults are macOS: utun100 + root
+# config, which the CLI can't reach — we install a Linux unit instead).
+vpn_nostr_iface: nvpn0
+# The daemon (root) reads the LOGIN user's config so the user CLI can talk to it.
+nvpn_user_config: "{{ hermes_operator_home | default('/home/' + hermes_operator_user) }}/.config/nvpn/config.toml"
+# One network for the fleet; set `network_id` in state/fleet/nodes.json.
+vpn_nostr_network_id: "{{ (lookup('file', repo_dir + '/state/fleet/nodes.json') | from_json).get('network_id', '') }}"
+# Boot persistence via `nvpn service install` (systemd).
+vpn_nostr_service: true

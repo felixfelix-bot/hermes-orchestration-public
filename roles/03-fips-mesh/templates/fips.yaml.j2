@@ -1,0 +1,62 @@
+# Managed by Ansible — role 03-fips-mesh. Do not edit in place.
+#
+# PRIVATE fleet mesh. Public Nostr rendezvous is intentionally ABSENT:
+# `node.rendezvous.nostr` defaults to enabled:false, so this node never
+# subscribes to or advertises on the public FIPS relays (avoiding the public
+# bloom-filter scalability limits). Same-LAN pairing is via mDNS rendezvous
+# scoped to the fleet; off-LAN nodes are reached through static peers.
+node:
+  identity:
+    persistent: true
+  rendezvous:
+    lan:
+      enabled: true
+      scope: "{{ fips_scope }}"
+
+tun:
+  enabled: true
+  name: fips0
+  mtu: 1280
+
+dns:
+  enabled: true
+  bind_addr: "{{ fips_dns_addr }}"
+  port: {{ fips_dns_port }}
+
+transports:
+  udp:
+    bind_addr: "0.0.0.0:{{ fips_udp_port }}"
+{% if fips_tcp_enabled | bool %}
+  tcp:
+    bind_addr: "0.0.0.0:{{ fips_tcp_port }}"
+{% endif %}
+
+peers:
+{% for n in fips_nodes %}
+{% if n.id != fips_self and n.fips_npub is defined and n.fips_npub and n.fips_addr is defined and n.fips_addr %}
+  - npub: "{{ n.fips_npub }}"
+    alias: "{{ n.id }}"
+    addresses:
+      - transport: udp
+        addr: "{{ n.fips_addr }}"
+      # TCP fallback on the same public host (fips_tcp_port; opened by fips-firewall)
+      # so off-LAN peers survive UDP-hostile networks.
+      - transport: tcp
+        addr: "{{ n.fips_addr.rsplit(':', 1)[0] }}:{{ fips_tcp_port }}"
+    connect_policy: auto_connect
+{% endif %}
+{% endfor %}
+{% for p in fips_policy.external_peers | default([]) %}
+{# A peer must carry >=1 address (FIPS rejects empty). An address-less peer is
+   LAN-rendezvous-only and is admitted via peers.allow, not listed here. #}
+{% if p.addresses | default([]) %}
+  - npub: "{{ p.npub }}"
+    alias: "{{ p.alias }}"
+    addresses:
+{% for a in p.addresses %}
+      - transport: {{ a.transport }}
+        addr: "{{ a.addr }}"
+{% endfor %}
+    connect_policy: auto_connect
+{% endif %}
+{% endfor %}

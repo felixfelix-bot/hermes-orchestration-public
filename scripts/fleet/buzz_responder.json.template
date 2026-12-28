@@ -1,0 +1,13 @@
+{
+ "relay": "wss://relay.orangesync.tech",
+ "group": "1389391e-6721-4a3f-9e44-2bbd2f26ddf0",
+ "groups": [],
+ "all_groups": true,
+ "operator_pubkey": "redacted-pubkey",
+ "nsec_path": "~/.hermes/keys/hermes-ops/node-a.nsec",
+ "profile": "manager",
+ "poll_s": 20,
+ "reply_timeout_s": 240,
+ "max_reply_chars": 4000,
+ "enabled": true
+}

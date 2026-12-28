@@ -1,0 +1,24 @@
+---
+# 98-approval-queue — durable spool for capabilities only the trust root can
+# grant (ngit publishes, high-value secrets, destructive ops).
+#
+# Why a role and not just a script: the failure mode that motivated this queue
+# was a request that existed only in a chat message. An installed script with no
+# timer is the same class of problem one step later — it needs a converge to
+# exist at all, and nothing calls it. Role = script + env + timer + verified.
+#
+# The broker address is config, not a literal: T14's mesh /128 changes when the
+# host is re-keyed, and a hardcoded address is how the 2026-11-27 publish ended
+# up pointing at an unrouted prefix.
+approval_broker_addr: "[fd00:db8::1]:8090"
+
+# Where the spool lives. Under the operator's ~/.hermes so it is covered by the
+# same backups/retention as the rest of the node's state, and never inside a
+# worktree (which may be GC'd).
+approval_queue_root: "{{ hermes_home }}/state/approval-queue"
+
+# Drain cadence. 15 min is deliberately slower than the broker's own retry
+# budget: a wake that finds the T14 still asleep should cost one connect, not a
+# tick per queued item.
+approval_queue_drain_calendar: "*:0/15"
+approval_queue_drain_jitter_s: 120

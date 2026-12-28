@@ -1,0 +1,17 @@
+---
+# 58-disk-meter — measure real disk footprints so placement can reserve space
+# (Phase V6.0). Samples the filesystem on a timer and records per-run deltas
+# (the per-run hook lives in fleet_scheduler.py).
+disk_meter_interval: "1min"
+disk_meter_path: "/"
+disk_meter_margin: 2.0
+disk_meter_floor_gb: 5
+disk_meter_python: /usr/bin/python3
+
+# Hourly per-directory growth sampler (2026-11-28). Complements the 1-minute
+# free-space meter: names the writer instead of guessing from a total.
+disk_growth_interval: "1h"
+disk_growth_threshold_gb: 2.0
+disk_growth_keep_days: 30
+disk_growth_python: "{{ disk_meter_python }}"
+cargo_target_prune_days: 14

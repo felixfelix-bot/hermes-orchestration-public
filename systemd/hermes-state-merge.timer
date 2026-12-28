@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the state branch merge every 30min
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1800s
+AccuracySec=60s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

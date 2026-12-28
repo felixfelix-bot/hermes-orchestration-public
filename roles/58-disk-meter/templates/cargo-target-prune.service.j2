@@ -1,0 +1,7 @@
+[Unit]
+Description=Prune stale per-worktree cargo target dirs
+
+[Service]
+Type=oneshot
+Environment=HERMES_HOME={{ hermes_home }}
+ExecStart=/usr/bin/nice -n 19 /usr/bin/ionice -c3 {{ scripts_dir }}/cargo-target-prune.sh {{ cargo_target_prune_days }}

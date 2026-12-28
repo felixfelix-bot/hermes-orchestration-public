@@ -1,0 +1,8 @@
+[Unit]
+Description=Node-local ngit-ci concurrency from fleet headroom (D-131)
+
+[Service]
+Type=oneshot
+Environment=HOME=%h
+EnvironmentFile=-%h/.hermes/bot/ngit_ci.env
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/ci_concurrency_nodeaware.py

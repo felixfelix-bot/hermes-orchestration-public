@@ -1,0 +1,16 @@
+[Unit]
+Description=OpenRouter batch background queue drain
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=180
+ExecStart=%h/.hermes/scripts/batch_queue.py --once --max-submit 3
+Environment=HOME=%h
+Environment=PATH=%h/.hermes/hermes-agent/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Nice=19
+CPUWeight=10
+IOWeight=10
+MemoryMax=512M
+CPUQuota=40%

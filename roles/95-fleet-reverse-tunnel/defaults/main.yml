@@ -1,0 +1,12 @@
+---
+# 95-fleet-reverse-tunnel — opt-in outbound SSH reverse tunnel to a stable
+# public host. Break-glass only: the remote bind is LOOPBACK, never 0.0.0.0.
+# Disabled by default; enable per host in inventory with
+# fleet_reverse_tunnel_enabled=true.
+fleet_reverse_tunnel_enabled: false
+fleet_reverse_tunnel_label: "public-host"
+fleet_reverse_tunnel_host: ""
+fleet_reverse_tunnel_user: ""
+fleet_reverse_tunnel_key: "id_fleet"
+fleet_reverse_tunnel_port: 2222
+fleet_reverse_tunnel_remote_ssh_port: 22

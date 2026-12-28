@@ -1,0 +1,67 @@
+---
+# 83-repo-consolidation defaults — drive every board repo's default branch to
+# be the single source of truth (no stranded work). Sibling of 82-git-hygiene
+# (which only reaps); this one consolidates.
+repo_consolidation_enabled: true
+repo_consolidation_scripts:
+  - repo_consolidate.py
+  - repo-consolidation.sh
+  - consolidation_surface.py
+  - archive_from_inventory.py
+  - verify_archive_coverage.py
+  - credential_guard.py
+  - credential-guard.sh
+repo_consolidation_dirs:
+  - "{{ hermes_home }}/scripts"
+  - "{{ cron_hermes_home }}/scripts"
+# Daily, after the 04:30 worktree-reaper / 04:45 branch-retention crons.
+repo_consolidation_schedule: "15 5 * * *"
+# report | ensure-prs | land  (land = ensure-prs + merge review-approved/green)
+# The daily CI-side `ci-land` path is retired: it is test/network heavy and the
+# remaining work is triaged manually. The wrapper defaults to `report`.
+repo_consolidation_mode: "report"
+
+# --- operator home / runtime dir ----------------------------------------------
+# playbook-live-router.yml runs this role with `gather_facts: false`, so
+# `ansible_env`, `ansible_user_uid`, `ansible_user_dir` and `ansible_user_id` do
+# NOT exist for this role (verified on node-a 2026-10-30: all four are absent
+# from `vars` under that play). Referencing any of them aborts the deploy
+# pre-flight at the FIRST systemd task — i.e. every `scripts/deploy.sh` run that
+# reaches role 83 fails in --check before roles 29/43 are ever reached.
+#
+# The fleet convention (group_vars/all.yml) is explicit: roles must target
+# `hermes_operator_home` / `home_dir`, NEVER ansible_env.HOME.
+# `home_dir` is a per-host INVENTORY var (always set for every fleet host), so it
+# needs no facts at all. Same shape as role 29's `proxy_user_systemd_dir`.
+repo_consolidation_user_home: "{{ home_dir | default('/home/' ~ (ansible_user | default('root'))) }}"
+repo_consolidation_user_systemd_dir: "{{ repo_consolidation_user_home }}/.config/systemd/user"
+
+# The user manager's runtime dir is keyed by the operator's REAL uid, not a
+# guess: role 62 was burned by `ansible_user_uid | default(1000)` on a uid-1001
+# host, which silently ran every `systemctl --user` against a non-existent bus.
+# `getent` resolves it fact-free and is read-only, so `--check` cannot lie about
+# it (a `command:` probe would report "skipped" in check mode and leave the var
+# undefined). Overridable per host if a node ever needs a different operator.
+repo_consolidation_user: "{{ repo_consolidation_user_home | basename }}"
+repo_consolidation_user_uid: "{{ ansible_facts.getent_passwd[repo_consolidation_user][1] | default('') }}"
+repo_consolidation_runtime_dir: "/run/user/{{ repo_consolidation_user_uid or lookup('env', 'UID') or '1000' }}"
+
+# Systemd user timers (script-only; no Hermes gateway required). Archive daily,
+# reap weekly. Both are tag-first; reap is capped per run.
+repo_consolidation_timer_enabled: true
+repo_consolidation_archive_schedule: "*-*-* 05:10:00"
+repo_consolidation_reap_schedule: "Sun *-*-* 05:30:00"
+repo_consolidation_timer_jitter: 300
+repo_consolidation_max_delete: 25
+
+# Weekly consolidation surface: open draft PRs for clean stranded branches and
+# write deterministic recommendations for diverged branches. Runs after the
+# Sunday archive/reap. Config lives in state/fleet/repo_consolidation.yaml
+# (`surface:`); this only controls the systemd timer.
+repo_consolidation_surface_enabled: true
+repo_consolidation_surface_schedule: "Sun *-*-* 06:00:00"
+repo_consolidation_surface_jitter: 600
+# Credential-identity guard: assert fleet GitHub writes use the fleet account
+# (example-user), never a human's (denylisted) account.
+credential_guard_enabled: true
+credential_guard_schedule: "40 4 * * *"

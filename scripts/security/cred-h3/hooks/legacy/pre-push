@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Legacy STANDALONE pre-push — full-history secret scan for a repo with its own
+# .secret-patterns.txt and NO fleet gate at ~/.git-hooks.
+#
+# REWRITTEN 2026-10-08 (hook-cost remediation). The previous form ran
+# `git log -p --all -- ... | grep -nP "$pattern"` INSIDE a per-pattern loop, so
+# the entire history diff was regenerated once per pattern (minutes per push on
+# a repo with many refs; ~7 min measured). This generates the history diff ONCE
+# and pipes it through a single PCRE alternation of the catalogue. Same
+# detection set, a factor of N_patterns cheaper. Prefer the fleet gate
+# (scripts/install-hooks.sh).
+set -e
+
+TOPLEVEL="$(git rev-parse --show-toplevel)"
+PATTERNS_FILE="$TOPLEVEL/.secret-patterns.txt"
+
+if [ ! -f "$PATTERNS_FILE" ]; then
+    exit 0
+fi
+
+CLEAN_PATTERNS="$(mktemp)"
+trap 'rm -f "$CLEAN_PATTERNS"' EXIT
+grep -vE '^[[:space:]]*(#|$)' "$PATTERNS_FILE" > "$CLEAN_PATTERNS" || true
+if [ ! -s "$CLEAN_PATTERNS" ]; then
+    exit 0
+fi
+
+COMBINED="$(sed 's/^/(?:/; s/$/)/' "$CLEAN_PATTERNS" | paste -sd'|' -)"
+__rc=0; printf '' | grep -qP -- "$COMBINED" 2>/dev/null || __rc=$?
+if [ "$__rc" -gt 1 ]; then
+    echo "PUSH BLOCKED — the .secret-patterns.txt catalogue is not valid PCRE (fail-closed)."
+    exit 1
+fi
+
+SCAN_PATHS="*.py *.sh *.json *.yml *.yaml *.toml *.env *.cfg *.conf *.ini *.js *.ts *.md"
+EXCLUDE_PATHS=":(exclude).secret-patterns.txt :(exclude)data.json :(exclude)*.html"
+
+MATCH="$(git log -p --all -- $SCAN_PATHS $EXCLUDE_PATHS 2>/dev/null \
+    | grep -aP -- "$COMBINED" 2>/dev/null | head -10 || true)"
+
+if [ -n "$MATCH" ]; then
+    echo "SECRET in repo history:"
+    printf '%s\n' "$MATCH"
+    echo ""
+    echo "PUSH BLOCKED — secrets detected in commit history."
+    echo "To scrub: git filter-repo --replace-text .secret-patterns.txt"
+    echo "To override (DANGEROUS): git push --no-verify"
+    exit 1
+fi
+
+echo "✓ No secrets detected in full repo history."
+exit 0

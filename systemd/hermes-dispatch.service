@@ -1,0 +1,12 @@
+[Unit]
+Description=Hermes orchestrator throttled dispatcher (one tick)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/bot/throttled_daemon.sh
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+StandardOutput=journal
+StandardError=journal

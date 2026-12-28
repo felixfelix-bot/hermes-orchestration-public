@@ -1,0 +1,17 @@
+# {{ ansible_managed | default('ansible: roles/49-sqlite') }}
+# Transparently redirect the stdlib ``sqlite3`` module to ``pysqlite3`` so the
+# Hermes venv uses the newer statically-linked SQLite ({{ sqlite_target_version }})
+# built for it.
+#
+# This file must NEVER raise. If pysqlite3 is unavailable or anything goes
+# wrong, the interpreter falls back to the stdlib sqlite3 untouched.
+try:
+    import sys as _sys
+
+    import pysqlite3 as _pysqlite3
+    import pysqlite3.dbapi2 as _pysqlite3_dbapi2
+
+    _sys.modules["sqlite3"] = _pysqlite3
+    _sys.modules["sqlite3.dbapi2"] = _pysqlite3_dbapi2
+except Exception:
+    pass

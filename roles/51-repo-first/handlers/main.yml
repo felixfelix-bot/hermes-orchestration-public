@@ -1,0 +1,17 @@
+---
+# 51-repo-first handlers.
+#
+# A fast-forward of the runtime checkout changes the file on disk, but a running
+# gateway keeps the old modules in memory. The 2026-09-28 dispatch-governor fix
+# needed an explicit restart on every node — FF alone left the fix unloaded, so
+# `target_workers` stayed 0. Restart only fires when the checkout actually
+# advanced (the FF task notifies on change).
+- name: restart-hermes-gateway
+  ansible.builtin.systemd:
+    name: hermes-gateway.service
+    state: restarted
+    scope: user
+  failed_when: false
+  # Do not start a gateway that the operator deliberately stopped (metered
+  # internet / load). Only an already-active gateway needs the new modules.
+  when: hermes_gateway_active_check.stdout | default('inactive') == 'active'

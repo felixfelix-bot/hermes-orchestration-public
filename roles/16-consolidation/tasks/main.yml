@@ -1,0 +1,20 @@
+---
+# 16-consolidation — registry-driven push + branch consolidation + issue mirror (D-116/D-124/D-128).
+- name: Ensure scripts dir
+  file: { path: "{{ hermes_home }}/scripts", state: directory, mode: "0755" }
+
+- name: Install git tooling (build_registry, consolidate, push-all, mirror)
+  copy:
+    src: "{{ repo_dir }}/scripts/git/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [build_registry.py, consolidate-branch.sh, git-push-all.sh, mirror-issues.sh, make-pr-branch.sh]
+
+- name: Build repo registry (best-effort; needs gh auth)
+  command: "python3 {{ hermes_home }}/scripts/build_registry.py"
+  register: reg
+  changed_when: false
+  failed_when: false
+
+- name: Consolidation status
+  debug: { msg: "git tooling installed; registry={{ bot_dir }}/repo_registry.json" }

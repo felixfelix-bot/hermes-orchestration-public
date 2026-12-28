@@ -1,0 +1,295 @@
+---
+# 23-state-health — install component sensors, the self-heal stack (Phase S,
+# formerly role 11-fleet-health) and the fleet state.db health/snapshot/
+# auto-repair jobs (2026-09-28). Config-as-code: a fresh node gets the
+# arbiter/deadman/health/LKG/freeze/soak/egress stack plus state.db protection.
+
+- name: Ensure the node scripts dir exists
+  ansible.builtin.file:
+    path: "{{ scripts_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: Install self-heal + component-health scripts
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ scripts_dir }}/{{ item }}"
+    mode: "0755"
+  loop:
+    - fleet_component_health.py
+    - fleet_component_guard.py
+    - fleet_remediate.py
+    - fleet_health.py
+    - fleet_arbiter.py
+    - fleet_lkg.py
+    - fleet_deadman.py
+    - fleet_digest.py
+    - fleet_freeze_guard.py
+    - fleet_soak_check.py
+    - fleet_resource_collector.py
+    - egress_health.py
+    - pressure.py
+    - build_fleet_dashboard.py
+    - deploy_fleet_dashboard.sh
+    - state_db_health.py
+    - state_db_autorepair.py
+    - state_db_snapshot.py
+    # Compressed manager-DB backup (2026-11-03): the snapshot job's 1.5 GiB
+    # per-file cap cannot hold the 3.3 GB manager DB, so it skipped it silently.
+    - state_db_backup.py
+    # Manual retention pruner (t_807d2ba9). It lived only in the live scripts
+    # dirs, so no converge could redeploy it and its DAILY_KEEP=0 off-by-one
+    # ("keep ALL") was undeployable-fixable. Now installed from the repo.
+    - prune_state_snaps.py
+    - session_hygiene_report.py
+
+- name: Install the fleet component-repair policy (config-as-code)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/component_repair.json"
+    dest: "{{ hermes_home }}/bot/component_repair.json"
+    mode: "0644"
+
+- name: Install the session hygiene policy (config-as-code)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/session_hygiene.yaml"
+    dest: "{{ hermes_home }}/bot/session_hygiene.yaml"
+    mode: "0644"
+
+- name: Install the fleet state.db guard policy (config-as-code)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/state_db_guard.json"
+    dest: "{{ hermes_home }}/bot/state_db_guard.json"
+    mode: "0644"
+
+- name: Ensure the target user's systemd dir exists
+  ansible.builtin.file:
+    path: "{{ hermes_operator_home }}/.config/systemd/user"
+    state: directory
+    mode: "0755"
+
+- name: Install the self-heal systemd user units
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ hermes_operator_home }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - fleet-component-guard.service
+    - fleet-component-guard.timer
+    - fleet-arbiter.service
+    - fleet-arbiter.timer
+    - fleet-health.service
+    - fleet-health.timer
+    - fleet-deadman.service
+    - fleet-deadman.timer
+    - fleet-resource-collector.service
+    - fleet-resource-collector.timer
+    - fleet-digest.service
+    - fleet-digest.timer
+    - fleet-freeze-guard.service
+    - fleet-freeze-guard.timer
+    - fleet-soak-check.service
+    - fleet-soak-check.timer
+    - egress-health.service
+    - egress-health.timer
+    - fleet-dashboard.service
+    - fleet-dashboard.timer
+    - state-db-guard.service
+    - session-hygiene.service
+    - session-hygiene.timer
+  notify: fleet-component-reload
+
+- name: Render the state.db timers from the declared cadence (config-as-code)
+  # t_7870ceb8: the interval knobs were dead config — the timers were static
+  # files with a hardcoded OnUnitActiveSec=900, so changing
+  # state_db_{guard,snapshot}_interval_s changed nothing. Render like
+  # state-db-snapshot.service.j2, sourcing the .j2 from repo_dir directly:
+  # a copy-then-render round-trip through the live dir breaks `--check`
+  # (the copy does not place files there, so the template src is absent).
+  ansible.builtin.template:
+    src: "{{ repo_dir }}/systemd/{{ item }}.j2"
+    dest: "{{ hermes_operator_home }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - state-db-guard.timer
+    - state-db-snapshot.timer
+  notify: fleet-component-reload
+
+- name: Render the state.db snapshot unit from the disk budget (config-as-code)
+  # The unit is generated (not copied) so the byte cap and free-space headroom
+  # are per-node config (role defaults <- state/fleet/disk_budget.json), never a
+  # hardcoded literal that can silently drift from the script's knobs.
+  ansible.builtin.template:
+    src: "{{ repo_dir }}/systemd/state-db-snapshot.service.j2"
+    dest: "{{ hermes_operator_home }}/.config/systemd/user/state-db-snapshot.service"
+    mode: "0644"
+  notify: fleet-component-reload
+
+# Compressed, verified, byte-capped manager-DB backup (2026-11-03). Separate
+# from the snapshot job because that one is a full copy capped at 1.5 GiB.
+- name: Render the state.db compressed-backup unit + timer (config-as-code)
+  ansible.builtin.template:
+    src: "{{ repo_dir }}/systemd/{{ item }}.j2"
+    dest: "{{ hermes_operator_home }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - state-db-backup.service
+    - state-db-backup.timer
+  notify: fleet-component-reload
+
+- name: Enable the self-heal timers
+  # One remote call, not 12: a per-item `command` loop pays a full SSH
+  # round-trip each, and `timeout` keeps a missing user D-Bus session from
+  # wedging the converge (`systemctl --user` can block with no session bus).
+  ansible.builtin.shell: >-
+    timeout 60 systemctl --user enable --now
+    {{ fleet_timers | join(' ') }}
+  vars:
+    fleet_timers:
+      - fleet-component-guard.timer
+      - fleet-arbiter.timer
+      - fleet-health.timer
+      - fleet-deadman.timer
+      - fleet-resource-collector.timer
+      - fleet-digest.timer
+      - fleet-freeze-guard.timer
+      - session-hygiene.timer
+      - fleet-soak-check.timer
+      - egress-health.timer
+      - fleet-dashboard.timer
+      - state-db-guard.timer
+      - state-db-snapshot.timer
+      - state-db-backup.timer
+  changed_when: false
+  failed_when: false
+
+# ── WAL-reset defense-in-depth (2026-10-04 incident) ─────────────────────────
+# Root cause of the state.db corruption was a mixed SQLite runtime (fixed venv
+# vs vulnerable /usr/bin/python3). Role 49-sqlite now fixes the system library
+# too. As defence-in-depth — and because an on-disk DB that was ever WAL can be
+# hit again by any future vulnerable writer — keep Hermes state DBs in rollback
+# (DELETE) journal mode. This asserts the live `database.journal_mode: delete`
+# override on a fresh node; the profile-config authority
+# (config/policy/managed.json, configctl) should absorb the key upstream.
+- name: Ensure database.journal_mode=delete in global + profile configs
+  # t_98ef1155: the loop must never take the whole play down on a profile config
+  # the ansible user cannot write. On node-a `~/.hermes/profiles/local-secure`
+  # is root:root 0755 (created by a root-run process), so `>> "$f"` died with
+  # `Permission denied` and the ENTIRE node playbook exited rc=2 — and `shell`
+  # tasks are `skipping:` under --check, so check mode never saw it. A profile
+  # this play cannot read/write is now skipped with an explicit WARN and counted
+  # in the census; we deliberately do NOT escalate to become/root to write
+  # another owner's profile — the profile-config authority (configctl /
+  # config/policy/managed.json) owns those, not a node converge.
+  ansible.builtin.shell: |
+    changed=0
+    unchecked=0
+    manual=0
+    for f in "$HOME/.hermes/config.yaml" "$HOME"/.hermes/profiles/*/config.yaml; do
+      if [ -L "$f" ] && [ ! -e "$f" ]; then
+        echo "WARN: $f is a dangling symlink — skipped, journal_mode NOT checked"
+        unchecked=$((unchecked+1))
+        continue
+      fi
+      [ -f "$f" ] || continue
+      if [ ! -r "$f" ]; then
+        echo "WARN: $f not readable by $(id -un) — skipped, journal_mode NOT checked"
+        unchecked=$((unchecked+1))
+        continue
+      fi
+      if grep -q '^[[:space:]]*journal_mode:' "$f"; then
+        continue
+      fi
+      if grep -q '^database:' "$f"; then
+        # NOTE: this branch never tests -w. A database: block without
+        # journal_mode needs a human either way, so it is its own bucket, not
+        # part of `unchecked` (which means the guard could not examine/write it).
+        echo "WARN: $f has a database: block without journal_mode — NOT set, manual"
+        manual=$((manual+1))
+        continue
+      fi
+      if [ ! -w "$f" ]; then
+        echo "WARN: $f not writable by $(id -un) — skipped, journal_mode NOT set"
+        unchecked=$((unchecked+1))
+        continue
+      fi
+      if ! printf '\n\ndatabase:\n  journal_mode: delete\n' >> "$f"; then
+        echo "WARN: $f append failed — skipped, journal_mode NOT set"
+        unchecked=$((unchecked+1))
+        continue
+      fi
+      changed=1
+    done
+    echo "journal_mode guard: changed=${changed} unchecked=${unchecked} manual=${manual}"
+  register: state_journal_guard
+  # Honest `changed`: the play reports a change only when this run really wrote a
+  # file — `changed=0` on the idempotent re-run, and a WARN-only run (every
+  # candidate already has the key, or was skipped) never reports `changed`.
+  changed_when: "'changed=1' in state_journal_guard.stdout"
+
+- name: Report profile configs the journal_mode guard could not check
+  # A successful shell task's stdout is invisible without -v, so a skipped
+  # profile would read as a plain `ok`. Echo every WARN line explicitly. `-v`
+  # alone does not surface this: the register is only printed at -vv/.  The
+  # guard task carries no `when:`/`tags:` of its own — but if one is ever added,
+  # this read of the register must track it, so assert definedness.
+  ansible.builtin.debug:
+    msg: "{{ state_journal_guard.stdout_lines | select('match', '^WARN:') | list }}"
+  when:
+    - state_journal_guard is defined
+    - state_journal_guard.stdout is defined
+    - "'WARN:' in state_journal_guard.stdout"
+
+# Canary (2026-10-06): the reported "No reply: session storage could not be
+# written" was DELETE-mode reader-blocks-writer lock contention under load, not
+# corruption. The bundled venv SQLite (pysqlite3 3.53.4) is WAL-reset-fixed and
+# the primary's home is local NVMe, so WAL is safe there. Scoped to the manager
+# profile and opt-in per node via `state_db_journal_mode_manager: wal`.
+- name: Canary — manager profile database.journal_mode=wal on opted-in nodes
+  # t_98ef1155: same class as the guard above — a `set -e` write into a
+  # manager config the ansible user does not own would abort the whole play.
+  ansible.builtin.shell: |
+    f="$HOME/.hermes/profiles/manager/config.yaml"
+    [ -f "$f" ] || exit 0
+    if [ ! -r "$f" ]; then
+      echo "WARN: $f not readable by $(id -un) — canary skipped, journal_mode NOT set"
+      exit 0
+    fi
+    cur=$(sed -n 's/^[[:space:]]*journal_mode:[[:space:]]*//p' "$f" | head -1 | tr -d "\"' ")
+    if [ "$cur" = "wal" ]; then echo "manager journal_mode already wal"; exit 0; fi
+    if [ ! -w "$f" ]; then
+      echo "WARN: $f not writable by $(id -un) — canary skipped, journal_mode NOT set"
+      exit 0
+    fi
+    if grep -q '^[[:space:]]*journal_mode:' "$f"; then
+      tmp=$(mktemp)
+      # cp (not mv) writes through the ORIGINAL inode, so the manager config
+      # keeps its mode/owner; a bare mv would install the 0600 temp file.
+      # (No apostrophes/backticks in this comment: ansible splits the shell
+      # block as one argument list and a lone quote makes it fail with
+      # "failed at splitting arguments" — found in review round 2.)
+      if sed "0,/^\([[:space:]]*\)journal_mode:.*/s//\1journal_mode: wal/" "$f" > "$tmp" \
+         && cp "$tmp" "$f"; then
+        rm -f "$tmp"
+      else
+        rm -f "$tmp"
+        echo "WARN: $f rewrite failed — canary skipped, journal_mode NOT set"
+        exit 0
+      fi
+    else
+      if ! printf '\n\ndatabase:\n  journal_mode: wal\n' >> "$f"; then
+        echo "WARN: $f append failed — canary skipped, journal_mode NOT set"
+        exit 0
+      fi
+    fi
+    echo "manager journal_mode set to wal"
+  when: state_db_journal_mode_manager | default('delete') == 'wal'
+  register: state_journal_canary
+  changed_when: "'set to wal' in state_journal_canary.stdout"
+
+- name: Report a manager journal_mode canary that could not run
+  ansible.builtin.debug:
+    msg: "{{ state_journal_canary.stdout_lines | select('match', '^WARN:') | list }}"
+  when:
+    - state_journal_canary is defined
+    - state_journal_canary.stdout is defined
+    - "'WARN:' in state_journal_canary.stdout"

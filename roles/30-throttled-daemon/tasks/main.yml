@@ -1,0 +1,34 @@
+---
+# 30-throttled-daemon — install systemd user timer for the gated dispatcher.
+- name: Ensure user systemd dir
+  file: { path: "{{ home_dir }}/.config/systemd/user", state: directory, mode: "0755" }
+
+- name: Install dispatch units
+  copy: { src: "{{ repo_dir }}/systemd/{{ item }}", dest: "{{ home_dir }}/.config/systemd/user/{{ item }}", mode: "0644" }
+  loop: [hermes-dispatch.service, hermes-dispatch.timer]
+
+- name: Reload user systemd
+  command: systemctl --user daemon-reload
+  changed_when: false
+
+- name: Check linger status (no sudo)
+  command: "loginctl show-user {{ hermes_operator_user }} --property=Linger"
+  register: linger
+  changed_when: false
+  failed_when: false
+
+- name: Enable linger only if not already (needs sudo; gateway already enabled it)
+  command: "loginctl enable-linger {{ hermes_operator_user }}"
+  become: yes
+  when: "'Linger=yes' not in linger.stdout"
+  changed_when: false
+  failed_when: false
+
+- name: Enable + start dispatch timer
+  systemd: { name: hermes-dispatch.timer, scope: user, enabled: yes, state: started, daemon_reload: yes }
+
+- name: Timer status
+  command: systemctl --user list-timers hermes-dispatch.timer --no-pager
+  changed_when: false
+  register: tstat
+- debug: { var: tstat.stdout_lines }

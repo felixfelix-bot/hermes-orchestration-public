@@ -1,0 +1,54 @@
+---
+# 26-dispatch-balance defaults — D-131 fleet-aware dispatch + self-assigning CI.
+ngit_ci_max_jobs: 3
+ngit_ci_min_jobs: 1
+fleet_hold_ttl_s: 1800
+fleet_disable_kalman_ci: false
+fleet_bridge_enabled: false
+fleet_advertise_reviews: false
+
+# One-shot operator reminders (node-f Signal gateway). Kept in code so a rebuilt
+# node re-registers the same follow-ups; ensure_cron.py is idempotent by name.
+checkin_signal_deliver: "signal:group:V8tnIinI5Yh6wAqXj2vGa0PfJ27j6zHLgpeZJexODEA="
+checkin_one_shot_jobs:
+  - name: checkin-20261030-followup
+    script: checkin_20261030_followup.sh
+    schedule: "0 17 30 10 *"
+  - name: checkin-20261031
+    script: checkin_20261031.sh
+    schedule: "0 9 31 10 *"
+  - name: archive-reminder-20261112
+    script: archive_reminder_20261112.sh
+    schedule: "0 9 12 11 *"
+  - name: archive-confirm-20261113
+    script: archive_confirm_20261113.sh
+    schedule: "0 9 13 11 *"
+  # Ops follow-ups: each surfaces one remaining issue with enough context for a
+  # dedicated opencode session. Kept as one-shots so they disappear after firing.
+  - name: ops-issue-agentmemory-20261031
+    script: ops_issue_agentmemory_20261031.sh
+    schedule: "0 10 31 10 *"
+  - name: ops-issue-soak-20261031
+    script: ops_issue_soak_20261031.sh
+    schedule: "15 13 31 10 *"
+  - name: ops-issue-nightly-sweep-20261101
+    script: ops_issue_nightly_sweep_20261101.sh
+    schedule: "0 9 1 11 *"
+  - name: tollgate-client-session-20261101
+    script: tollgate_client_session_20261101.sh
+    schedule: "0 10 1 11 *"
+  - name: ops-issue-xfamily-review-20261102
+    script: ops_issue_xfamily_review_20261102.sh
+    schedule: "0 9 2 11 *"
+  - name: ops-issue-node-a-units-20261103
+    script: ops_issue_node-a_units_20261103.sh
+    schedule: "0 9 3 11 *"
+
+# D-166 / t_5777047f — node-local ngit-CI deploy (.env of the compose stack).
+# ngit_ci_watchlist is per-host (host_vars/<host>.yml): the AUTHORISED CI host
+# declares its full watch list there; nodes without one leave NGIT_CI_REPOS
+# untouched (live-edit-only would be a defect — see role tasks/ngit_ci_deploy.yml).
+ngit_ci_deploy_dir: "{{ home_dir }}/ngit-ci-deploy"
+ngit_ci_act_cache_enabled: false
+ngit_ci_pin_max_concurrent_jobs: false
+ngit_ci_max_concurrent_jobs: 1

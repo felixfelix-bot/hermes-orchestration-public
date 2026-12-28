@@ -1,0 +1,6 @@
+[Unit]
+Description=Weekend maintenance scheduler (notify-default; executes enabled tasks)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/scripts/maintenance_window.py --apply

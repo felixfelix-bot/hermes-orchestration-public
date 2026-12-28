@@ -1,0 +1,15 @@
+---
+- name: Reload user systemd
+  command: systemctl --user daemon-reload
+  listen: fleet-reload
+  changed_when: false
+  failed_when: false
+
+- name: Keep the retired fleet scheduler stopped
+  ansible.builtin.systemd:
+    name: fleet-scheduler.service
+    enabled: false
+    state: stopped
+    scope: user
+  listen: fleet-reload
+  failed_when: false

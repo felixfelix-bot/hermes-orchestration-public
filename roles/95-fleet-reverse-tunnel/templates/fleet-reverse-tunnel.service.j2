@@ -1,0 +1,15 @@
+[Unit]
+Description=Reverse SSH to {{ fleet_reverse_tunnel_label }} (fleet break-glass)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User={{ hermes_operator_user }}
+Group={{ hermes_operator_group | default(hermes_operator_user) }}
+Environment=HOME={{ home_dir }}
+ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -i {{ home_dir }}/.ssh/{{ fleet_reverse_tunnel_key }} -R 127.0.0.1:{{ fleet_reverse_tunnel_port }}:127.0.0.1:{{ fleet_reverse_tunnel_remote_ssh_port }} {{ fleet_reverse_tunnel_user }}@{{ fleet_reverse_tunnel_host }}
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

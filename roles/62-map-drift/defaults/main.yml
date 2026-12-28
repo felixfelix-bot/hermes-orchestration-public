@@ -1,0 +1,8 @@
+---
+# 62-map-drift — run the fleet-map drift scan daily and post an advisory to the
+# Buzz operator-decisions channel (Phase W2.3). Run on a node with gh + repos
+# (the classifier needs them); advisory only.
+map_drift_enabled: false
+map_drift_schedule: "*-*-* 09:17:00"
+map_drift_signal_target: ""   # optional Signal target for the nudge (else Buzz only)
+map_drift_evidence_dir: /tmp/fleet_map_evidence

@@ -1,0 +1,7 @@
+[Unit]
+Description=Disk growth sample ({{ disk_growth_interval }})
+
+[Service]
+Type=oneshot
+Environment=HERMES_HOME={{ hermes_home }}
+ExecStart=/usr/bin/nice -n 19 /usr/bin/ionice -c3 {{ disk_growth_python }} {{ scripts_dir }}/disk_growth.py --once --threshold-gb {{ disk_growth_threshold_gb }} --keep-days {{ disk_growth_keep_days }}

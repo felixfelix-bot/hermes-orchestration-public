@@ -1,0 +1,12 @@
+# Managed by Ansible — role 03-fips-mesh. Strict fleet allowlist.
+# Unlisted npubs are rejected because peers.deny contains ALL.
+{% for n in fips_nodes %}
+{% if n.fips_npub is defined and n.fips_npub %}{{ n.fips_npub }}
+{% endif %}
+{% endfor %}
+{% for p in fips_policy.external_peers | default([]) %}
+{{ p.npub }}
+{% endfor %}
+{% for x in fips_policy.acl_extra_allow | default([]) %}
+{{ x }}
+{% endfor %}

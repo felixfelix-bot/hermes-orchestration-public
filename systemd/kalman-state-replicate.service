@@ -1,0 +1,15 @@
+[Unit]
+Description=Snapshot Kalman history + filter state (WS2A)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=120
+ExecStart=%h/.hermes/scripts/state_replicate.py --once --retain 12
+Environment=HOME=%h
+Environment=PATH=%h/.hermes/hermes-agent/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Nice=19
+CPUWeight=10
+IOWeight=10
+MemoryMax=256M

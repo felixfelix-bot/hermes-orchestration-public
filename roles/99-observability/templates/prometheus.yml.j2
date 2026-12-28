@@ -1,0 +1,40 @@
+---
+# Prometheus scrape config for the fleet metrics stack.
+#
+# Every job here exists to answer a question the fleet has actually been unable
+# to answer. The comment on each names the failure it makes visible.
+
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+scrape_configs:
+  # ── Prometheus itself ──────────────────────────────────────────────────────
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:{{ observability_prometheus_port }}"]
+
+  # ── Host metrics, every node ───────────────────────────────────────────────
+  # Answers "did a node lose RAM/disk/inodes before it stopped serving?" — the
+  # node-e load-18.7 and node-f 3.8G-available facts in the HA doc were both
+  # one-off readings that nothing retained.
+  - job_name: node
+    static_configs:
+{% for t in (observability_scrape_targets | default([])) %}
+      - targets: ["{{ t }}"]
+{% endfor %}
+
+  # ── The router's own numbers, via the sidecar exporter ─────────────────────
+  # zai-proxy has NO /metrics endpoint — a scrape aimed at it collects nothing
+  # and looks healthy doing it. hermes_metrics_exporter.py translates /quota,
+  # the ollama quota tracker, live lane prices and 24h spend into Prometheus
+  # text, keeping `source` as a label so the proxy's reading and the tracker's
+  # reading are BOTH recorded and can be compared:
+  #
+  #   abs(hermes_lane_window_used_pct{source="proxy"}
+  #     - hermes_lane_window_used_pct{source="tracker"}) > 1
+  #
+  # That is the 2026-11-13 divergence as a one-line alert.
+  - job_name: hermes-metrics
+    static_configs:
+      - targets: ["localhost:{{ observability_exporter_port }}"]

@@ -1,0 +1,6 @@
+---
+mptcp_server_expected_arch: aarch64
+mptcp_server_expected_distribution: Debian
+mptcp_server_supported_majors:
+  - "12"
+  - "13"

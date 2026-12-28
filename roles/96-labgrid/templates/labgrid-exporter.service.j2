@@ -1,0 +1,21 @@
+[Unit]
+Description=Labgrid node-f router serial exporter
+Wants=network-online.target labgrid-coordinator.service
+After=network-online.target fips.service labgrid-coordinator.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User={{ labgrid_user }}
+SupplementaryGroups=dialout
+WorkingDirectory={{ labgrid_state_dir }}
+ExecStart={{ labgrid_venv }}/bin/labgrid-exporter -c {{ labgrid_coordinator_host }}:{{ labgrid_coordinator_port }} -n node-f --hostname node-f.fips --isolated {{ labgrid_config_dir }}/exporter.yaml
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

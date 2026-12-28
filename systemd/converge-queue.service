@@ -1,0 +1,13 @@
+[Unit]
+Description=Hermes converge queue drain (single owner, coalesces deploy requests)
+# A drain that is already running is skipped by its own flock; safe to fire often.
+
+[Service]
+Type=oneshot
+# Bounded: a heavy fleet converge can be long, but must not wedge the timer.
+TimeoutStartSec=3600
+# Debounce a burst that landed with the tick, and cap a single drain below the
+# unit timeout (leftover requests are requeued, then the stamp makes them cheap).
+Environment=CONVERGE_QUIET_S=3
+Environment=CONVERGE_DRAIN_MAX_S=3300
+ExecStart=%h/.hermes/scripts/converge_drain.sh

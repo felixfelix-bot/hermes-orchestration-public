@@ -1,0 +1,5 @@
+#!/bin/sh
+# Managed by role 98-solix-c1000.
+# VictoriaMetrics on node-c scrapes the SOLIX collector over FIPS.
+# Source-scoped: only the observability host may reach the metrics port.
+ip6 saddr {{ solix_c1000_scrape_source }}/128 tcp dport {{ solix_c1000_metrics_port }} ct state new accept

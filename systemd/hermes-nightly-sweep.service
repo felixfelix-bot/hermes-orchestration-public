@@ -1,0 +1,12 @@
+[Unit]
+Description=Hermes nightly upkeep sweep (llms.txt gap-fill + handover index + synergy map)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/bot/nightly_sweep.sh
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+StandardOutput=journal
+StandardError=journal

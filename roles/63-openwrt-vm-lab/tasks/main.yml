@@ -1,0 +1,211 @@
+---
+# 63-openwrt-vm-lab — reproducible OpenWrt VM CI lab (idempotent).
+#
+# Adopts in place: every task asserts desired state and only changes on drift,
+# so the first converge over an already-hand-built host is non-destructive.
+
+- name: Assert a Debian-family lab host
+  assert:
+    that:
+      - ansible_os_family == "Debian"
+      - openwrt_lab_enabled | bool
+  when: ansible_os_family is defined
+
+- name: Install lab host prerequisites
+  apt:
+    name: [lvm2, thin-provisioning-tools, xfsprogs, jq, curl]
+    state: present
+    update_cache: true
+  become: true
+
+# KVM access (2026-10-06): the lab host user must read /dev/kvm (root:kvm 0660)
+# or QEMU — and the LXD VM that hosts the nested QEMU lab — cannot start. The
+# default Ubuntu user is not in `kvm`. Add it (effective on next login).
+- name: Grant the lab user KVM access (/dev/kvm)
+  user:
+    name: "{{ hermes_operator_user | default(home_dir | basename) }}"
+    groups: kvm
+    append: true
+  become: true
+  failed_when: false
+
+- name: Ensure hermes script/bot dirs exist (user-owned)
+  file: { path: "{{ item }}", state: directory, mode: "0755" }
+  loop: ["{{ hermes_home }}/scripts", "{{ bot_dir }}"]
+
+# ── storage: root + data LV, /data ──────────────────────────────────────────
+- name: Ensure root LV size
+  community.general.lvol:
+    vg: "{{ openwrt_lab_vg }}"
+    lv: "{{ openwrt_lab_root_lv }}"
+    size: "{{ openwrt_lab_root_lv_size }}"
+    resizefs: true
+  become: true
+  failed_when: false
+
+- name: Ensure data LV exists
+  community.general.lvol:
+    vg: "{{ openwrt_lab_vg }}"
+    lv: "{{ openwrt_lab_data_lv }}"
+    size: "{{ openwrt_lab_data_lv_size }}"
+  become: true
+  register: lab_data_lv
+
+- name: Ensure data filesystem
+  community.general.filesystem:
+    fstype: ext4
+    dev: "/dev/{{ openwrt_lab_vg }}/{{ openwrt_lab_data_lv }}"
+    resizefs: true
+  become: true
+
+- name: Mount /data
+  ansible.posix.mount:
+    path: "{{ openwrt_lab_data_mount }}"
+    src: "/dev/{{ openwrt_lab_vg }}/{{ openwrt_lab_data_lv }}"
+    fstype: ext4
+    opts: defaults,noatime
+    state: mounted
+  become: true
+
+# ── LXD install + declarative preseed ───────────────────────────────────────
+- name: Ensure LXD snap
+  community.general.snap:
+    name: lxd
+    channel: "{{ openwrt_lab_lxd_channel }}"
+    state: present
+  become: true
+
+- name: Render LXD preseed
+  template:
+    src: lxd_preseed.yaml.j2
+    dest: /tmp/lxd_preseed.yaml
+    mode: "0600"
+  become: true
+
+- name: Read current LXD storage pools
+  command: lxc storage list --format csv
+  register: lab_pools
+  changed_when: false
+  failed_when: false
+  become: true
+
+- name: Initialise LXD (preseed) when uninitialised
+  command: lxd init --preseed
+  args:
+    stdin: "{{ lookup('file', '/tmp/lxd_preseed.yaml') }}"
+  when: openwrt_lab_lxd_pool not in (lab_pools.stdout | default(''))
+  become: true
+
+# ── lab VM (pinned image, nested virt) ──────────────────────────────────────
+- name: Check lab VM
+  command: lxc info {{ openwrt_lab_vm }}
+  register: lab_vm
+  changed_when: false
+  failed_when: false
+  become: true
+
+- name: Render lab VM cloud-init
+  template:
+    src: router-lab-cloud-init.yaml.j2
+    dest: "/tmp/{{ openwrt_lab_vm }}.user-data"
+    mode: "0600"
+  become: true
+
+# Nested virt: LXD VMs expose the host CPU (incl. vmx) when the host has nested
+# enabled; `security.nesting` is container-only and must NOT be set on a VM.
+- name: Create lab VM from pinned image
+  command: >-
+    lxc init {{ openwrt_lab_vm_image }} {{ openwrt_lab_vm }} --vm
+    -d root,size={{ openwrt_lab_vm_disk }}
+    -c limits.memory={{ openwrt_lab_vm_memory }}
+    -c limits.cpu={{ openwrt_lab_vm_cpu }}
+  when: lab_vm.rc != 0
+  become: true
+
+- name: Apply cloud-init user-data (must precede first start)
+  command: lxc config set {{ openwrt_lab_vm }} user.user-data -
+  args:
+    stdin: "{{ lookup('template', 'router-lab-cloud-init.yaml.j2') }}"
+  changed_when: false
+  become: true
+
+- name: Ensure lab VM config (drift correction)
+  command: "lxc config set {{ openwrt_lab_vm }} {{ item.k }} {{ item.v }}"
+  loop:
+    - {k: limits.memory, v: "{{ openwrt_lab_vm_memory }}"}
+    - {k: limits.cpu, v: "{{ openwrt_lab_vm_cpu }}"}
+  changed_when: false
+  become: true
+
+- name: Start lab VM
+  command: lxc start {{ openwrt_lab_vm }}
+  register: lab_vm_start
+  changed_when: "'already running' not in (lab_vm_start.stderr | default(''))"
+  failed_when: false
+  become: true
+
+# Durability (2026-10-08): prepare-image creates the OpenWrt overlay WITHOUT
+# curl and the nested guest cannot opkg-install it (no DNS/network). If a
+# provisioned overlay source is configured, reuse it BEFORE baking so the base
+# carries curl (the LXD venue's conftest runs `curl` on the router).
+- name: Provision curl into the lab OpenWrt overlay from a known-good source
+  command: >-
+    bash {{ repo_dir }}/scripts/fleet/openwrt_lab_provision_overlay.sh
+    --src {{ openwrt_lab_curl_overlay_src }}
+  when: openwrt_lab_curl_overlay_src | default('') | length > 0
+  changed_when: true
+  failed_when: false
+  become: false
+
+# ── bake the immutable base snapshot (after cloud-init) ─────────────────────
+- name: Check lab provisioning READY marker
+  command: lxc exec {{ openwrt_lab_vm }} -- test -f /opt/openwrt-lab/READY
+  register: lab_ready
+  changed_when: false
+  failed_when: false
+  become: true
+
+- name: Read lab VM snapshot list
+  command: lxc info {{ openwrt_lab_vm }}
+  register: lab_info
+  changed_when: false
+  failed_when: false
+  become: true
+
+- name: Bake base snapshot once provisioning is complete
+  command: lxc snapshot {{ openwrt_lab_vm }} {{ openwrt_lab_vm_base_snapshot }}
+  when:
+    - lab_ready.rc == 0
+    - openwrt_lab_vm_base_snapshot not in (lab_info.stdout | default(''))
+  become: true
+
+# ── host-side guards + runtime policy ───────────────────────────────────────
+- name: Install lab scripts (guard, orchestrator, headroom gate)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [openwrt_lab_guard.py, openwrt_lab_run.sh, openwrt_lab_gate.py, openwrt_build_guard.py, openwrt_lab_provision_overlay.sh, vps_sdk_cache.sh]
+  failed_when: false
+
+- name: Converge host-side CI runners (thin orchestration)
+  include_tasks: runners.yml
+
+- name: Deploy lab runtime policy
+  copy:
+    src: "{{ repo_dir }}/state/fleet/openwrt_lab.json"
+    dest: "{{ bot_dir }}/openwrt_lab.json"
+    mode: "0644"
+  failed_when: false
+
+- name: Lab guard dry-run (report only)
+  command: "python3 {{ hermes_home }}/scripts/openwrt_lab_guard.py --dry-run"
+  register: lab_guard
+  changed_when: false
+  failed_when: false
+
+- name: Lab status
+  debug:
+    msg: >-
+      vm={{ openwrt_lab_vm }} pool={{ openwrt_lab_lxd_pool }}
+      guard={{ lab_guard.stdout | default('n/a') }}

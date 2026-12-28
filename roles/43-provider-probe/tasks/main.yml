@@ -1,0 +1,188 @@
+---
+# 43-provider-probe — per-endpoint inference health → Kalman/router price (D-136).
+#
+# The flat market router prices lanes from the Kalman filters; it only routes
+# around a dead endpoint if that endpoint's health is observed. provider_probe.py
+# checks every configured provider (cheap GET /models + periodic TTFT) and writes
+# ~/.hermes/bot/provider_probe.json, which flat_router._is_provider_healthy reads
+# (unhealthy → price +inf → routed around). Runs on a short Hermes cron so it
+# survives gateway restarts and needs no extra systemd unit.
+- name: Install provider_probe (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/provider_probe.py"
+    dest: "{{ item }}"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts/provider_probe.py"
+    - "{{ hermes_home }}/profiles/manager/scripts/provider_probe.py"
+  failed_when: false
+
+- name: Register provider-probe cron (every {{ provider_probe_schedule }})
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name provider-probe
+    --script provider_probe.py --schedule '{{ provider_probe_schedule }}' --deliver local
+    --jitter 5 --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: pp
+  changed_when: "'created' in pp.stdout or 'removed' in pp.stdout"
+  failed_when: false
+
+# 2026-10-08: external benchmark ingest (proposal-only) + the OpenAI-vs-DeepSeek
+# eval runner. The ingest feeds a PROPOSAL artifact, never routing; the eval
+# measures the general workhorse while the OpenAI lane is default-on.
+- name: Install bench_ingest + openai_vs_deepseek_eval
+  copy:
+    src: "{{ repo_dir }}/{{ item.src }}"
+    dest: "{{ hermes_home }}/scripts/{{ item.dest }}"
+    mode: "0755"
+  loop:
+    - { src: "scripts/engine/bench_ingest.py", dest: "bench_ingest.py" }
+    - { src: "scripts/eval/openai_vs_deepseek_eval.py", dest: "openai_vs_deepseek_eval.py" }
+  failed_when: false
+
+# 2026-10-08: can the router actually serve the GATEWAY's primary + fallback
+# models? Silent when the primary serves; alarms (operator) when it can't and
+# every fallback is dead — the exact silent failure of the DeepSeek/OpenBao
+# incident. Self-gates: exits 0 on a node with no manager profile config.
+- name: Install provider_lane_guard (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/provider_lane_guard.py"
+    dest: "{{ item }}"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts/provider_lane_guard.py"
+    - "{{ hermes_home }}/profiles/manager/scripts/provider_lane_guard.py"
+  failed_when: false
+
+- name: Register provider-lane-guard cron (every 15m, delivers to the operator)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name provider-lane-guard
+    --script provider_lane_guard.py --schedule '*/15 * * * *'
+    --deliver {{ monitor_operator_deliver }}
+    --jitter 5 --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: plg
+  changed_when: "'created' in plg.stdout or 'removed' in plg.stdout"
+  failed_when: false
+
+# D-140: surface when an unfunded lane is forcing a materially higher price.
+#
+# Delivery (PLAN-router-monitor-integrity-2026-09-27 §2.5): this job's origin is
+# null, so `--deliver local` and `--deliver origin` both reached NOBODY — the F2
+# watch was green for 598 runs with an empty state file and no reader. A monitor
+# must deliver to the operator: monitor_operator_deliver is the fleet's operator
+# Signal group (inventory [all:vars]).
+- name: Install funding_price_watch (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/funding_price_watch.py"
+    dest: "{{ item }}"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts/funding_price_watch.py"
+    - "{{ hermes_home }}/profiles/manager/scripts/funding_price_watch.py"
+  failed_when: false
+
+- name: Register funding-price-watch cron (every 30m, delivers to the operator)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name funding-price-watch
+    --script funding_price_watch.py --schedule '*/30 * * * *'
+    --deliver {{ monitor_operator_deliver }}
+    --jitter 5 --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: fpw
+  changed_when: "'created' in fpw.stdout or 'removed' in fpw.stdout"
+  failed_when: false
+
+# 2026-10-10: codex_waste_alert — the OPPOSITE of a burn alert. Fires when the
+# OpenAI/Codex weekly window is about to reset mostly UNUSED (a reservation
+# expiring wasted). Config-as-code policy; a non-zero exit is the no_agent alarm.
+- name: Install codex_waste_alert (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/codex_waste_alert.py"
+    dest: "{{ item }}"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts/codex_waste_alert.py"
+    - "{{ hermes_home }}/profiles/manager/scripts/codex_waste_alert.py"
+  failed_when: false
+
+- name: Install codex waste policy (canonical, config-as-code)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/codex_waste_policy.json"
+    dest: "{{ bot_dir }}/codex_waste_policy.json"
+    mode: "0644"
+    backup: yes
+  failed_when: false
+
+- name: Register codex-waste-alert cron (every 3h, delivers to the operator)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name codex-waste-alert
+    --script codex_waste_alert.py --schedule '0 */3 * * *'
+    --deliver {{ monitor_operator_deliver }}
+    --jitter 5 --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: cwa
+  changed_when: "'created' in cwa.stdout or 'removed' in cwa.stdout"
+  failed_when: false
+
+- name: Seed probe state once (deep) so the router has fresh health immediately
+  command: "python3 {{ hermes_home }}/scripts/provider_probe.py --deep"
+  register: ppr
+  changed_when: false
+  failed_when: false
+
+# ADR-018 / §32.7: self-charge ledger (dress rehearsal for routstr sales).
+# t_d2138f4f re-open (2026-10-08): the cron home contract. The job registers
+# with `--hermes-home {{ cron_hermes_home }}`, so the copy the scheduler
+# executes must live in THAT home's scripts dir. The old targets
+# ({{ hermes_home }}/scripts + {{ hermes_home }}/bot/src) are identical to the
+# cron home only on default-home hosts — on the divergent model (node-a:
+# cron_hermes_home = the manager PROFILE home) every hourly tick failed with
+# "Script not found" (50 consecutive silent failures, Oct 6-8). Both install
+# targets are now the dirs the task below guarantees, and the copy is
+# fail-loud (t_c33719b8 finding-10 class: no failed_when swallow).
+- name: Ensure sell_ledger script dirs exist
+  file: { path: "{{ item }}", state: directory, mode: "0755" }
+  loop:
+    - "{{ cron_hermes_home }}/scripts"
+    - "{{ hermes_home }}/bot/src"
+
+- name: Install sell_ledger (cron home + engine src)
+  copy:
+    src: "{{ repo_dir }}/scripts/engine/src/sell_ledger.py"
+    dest: "{{ item }}"
+    mode: "0755"
+  loop:
+    - "{{ cron_hermes_home }}/scripts/sell_ledger.py"
+    - "{{ hermes_home }}/bot/src/sell_ledger.py"
+
+- name: Register sell-ledger cron (hourly)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name sell-ledger
+    --script sell_ledger.py --schedule '5 * * * *' --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: sl
+  changed_when: "'created' in sl.stdout or 'removed' in sl.stdout"
+  failed_when: >-
+    (sl.rc | default(1)) != 0
+    or 'WARN script' in (sl.stderr | default('', true))
+
+# D-149 / §32.8: cheaper-lane + activation opportunity hints (daily digest input).
+- name: Install opportunity_watch (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/opportunity_watch.py"
+    dest: "{{ item }}"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts/opportunity_watch.py"
+    - "{{ hermes_home }}/profiles/manager/scripts/opportunity_watch.py"
+  failed_when: false
+
+- name: Register opportunity-watch cron (daily 07:40)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name opportunity-watch
+    --script opportunity_watch.py --schedule '40 7 * * *' --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: ow
+  changed_when: "'created' in ow.stdout or 'removed' in ow.stdout"
+  failed_when: false
+
+- name: Provider-probe status
+  debug:
+    msg: "cron={{ 'created' if 'created' in (pp.stdout | default('')) else 'present' }}; {{ ppr.stdout_lines | default([]) | length }} endpoints probed"

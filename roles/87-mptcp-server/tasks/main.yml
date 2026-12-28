@@ -1,0 +1,36 @@
+---
+# Post-OMR verification only. The OMR installer owns Debian upgrade, kernel,
+# package installation, SSH port change, firewall, and reboot.
+
+- name: Verify the OMR-server platform
+  ansible.builtin.assert:
+    that:
+      - ansible_facts["architecture"] == mptcp_server_expected_arch
+      - ansible_facts["distribution"] == mptcp_server_expected_distribution
+      - ansible_facts["distribution_major_version"] in mptcp_server_supported_majors
+    fail_msg: >-
+      Expected {{ mptcp_server_expected_distribution }}
+      {{ mptcp_server_supported_majors | join('/') }}
+      {{ mptcp_server_expected_arch }}; got
+      {{ ansible_facts["distribution"] }}
+      {{ ansible_facts["distribution_major_version"] }}
+      {{ ansible_facts["architecture"] }}.
+      Run the pinned OMR installer first.
+
+- name: Verify MPTCP kernel support
+  ansible.builtin.command: ip mptcp limits
+  register: _mptcp_limits
+  changed_when: false
+  failed_when: _mptcp_limits.rc != 0
+
+- name: Read the running kernel
+  ansible.builtin.command: uname -r
+  register: _mptcp_kernel
+  changed_when: false
+
+- name: Report MPTCP server readiness
+  ansible.builtin.debug:
+    msg:
+      - "Kernel: {{ _mptcp_kernel.stdout }}"
+      - "MPTCP limits: {{ _mptcp_limits.stdout }}"
+      - "This role is verification-only; OMR owns installation."

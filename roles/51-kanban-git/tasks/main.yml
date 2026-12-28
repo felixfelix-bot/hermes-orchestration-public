@@ -1,0 +1,325 @@
+---
+# 51-kanban-git — install the git-backed shared kanban (ADR-013).
+
+- name: Ensure bot + scripts dirs
+  file: { path: "{{ item }}", state: directory, mode: "0755" }
+  loop:
+    - "{{ bot_dir }}"
+    - "{{ hermes_home }}/scripts"
+    - "{{ kanban_git_boards_root }}"
+    - "{{ hermes_operator_home | default('/home/' + hermes_operator_user) }}/.config"
+    - "{{ hermes_operator_home | default('/home/' + hermes_operator_user) }}/.config/systemd/user"
+
+- name: Install kanban_git tool
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/kanban_git.py"
+    dest: "{{ hermes_home }}/scripts/kanban_git.py"
+    mode: "0755"
+  when: kanban_git_enabled | bool
+
+# D-121 P2: cross-node board access goes through the SSH wrapper — the peer node
+# runs `hermes kanban` on the board AUTHORITY instead of copying a kanban.db.
+# Installed here so every node has it without a hand-copy (see
+# RUNBOOK-live-scripts-deauthorize: live scripts must come from a role).
+- name: Install kanban_remote SSH wrapper
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/kanban_remote.py"
+    dest: "{{ hermes_home }}/scripts/kanban_remote.py"
+    mode: "0755"
+  when: kanban_git_enabled | bool
+
+- name: Assert the installed kanban_remote wrapper refuses board-file operations
+  command: "grep -c FORBIDDEN_TOKENS {{ hermes_home }}/scripts/kanban_remote.py"
+  register: kr_refusal_guard
+  changed_when: false
+  failed_when: (kr_refusal_guard.stdout | default('0') | int) < 1
+  when: kanban_git_enabled | bool
+
+# ── deploy-drift guard (2026-10-11) ──────────────────────────────────────────
+# The install above is the ONLY writer of the live sync tool (the role COPIES,
+# its convention for kanban_gc.sh too — a symlink into repo_dir would dangle on
+# the VPS hosts, whose repo_dir is the controller's path). A stale COPY that
+# predates `_divergence_guard` performs a destructive `reset --hard origin/…`
+# that discards the commit it just made, so drift is silent and dangerous
+# (observed: live copy 2026-10-07 vs canonical 2026-10-08). Fail the deploy
+# loudly if a guard-less copy is ever installed again.
+- name: Assert the installed kanban_git tool carries the divergence guard
+  command: "grep -c _divergence_guard {{ hermes_home }}/scripts/kanban_git.py"
+  register: kg_guard
+  changed_when: false
+  failed_when: (kg_guard.stdout | default('0') | int) < 1
+  when: kanban_git_enabled | bool
+
+- name: Install kanban_git config
+  copy:
+    src: "{{ repo_dir }}/state/fleet/kanban_git.json"
+    dest: "{{ bot_dir }}/kanban_git.json"
+    mode: "0644"
+  when: kanban_git_enabled | bool
+
+- name: Ensure the kanban state repo exists (git init; separate from the code repo)
+  command: "git init -q {{ kanban_git_repo }}"
+  args:
+    creates: "{{ kanban_git_repo }}/.git"
+  when: kanban_git_enabled | bool
+  failed_when: false
+
+- name: Install the kanban repo .gitleaks.toml (scoped allowlist for idempotency_key)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/kanban_gitleaks.toml"
+    dest: "{{ kanban_git_repo }}/.gitleaks.toml"
+    mode: "0644"
+  when: kanban_git_enabled | bool
+
+- name: Check existing kanban-git remotes
+  command: "git -C {{ kanban_git_repo }} remote"
+  register: kg_remotes
+  changed_when: false
+  when: kanban_git_enabled | bool
+  failed_when: false
+
+- name: Add the shared kanban remote (origin)
+  command: "git -C {{ kanban_git_repo }} remote add origin {{ kanban_git_remote }}"
+  when: kanban_git_enabled | bool and (kanban_git_remote | length > 0) and ('origin' not in kg_remotes.stdout_lines)
+  failed_when: false
+
+- name: Update the shared kanban remote URL
+  command: "git -C {{ kanban_git_repo }} remote set-url origin {{ kanban_git_remote }}"
+  when: kanban_git_enabled | bool and (kanban_git_remote | length > 0) and ('origin' in kg_remotes.stdout_lines)
+  failed_when: false
+
+- name: Align a fresh kanban repo with the shared remote
+  # A freshly `git init`'d node has no history (and no `boards/`), so a bare pull
+  # diverges on an empty commit and the node never sees the shared board. When
+  # the local HEAD has no `boards/`, adopt origin/master.
+  shell: |
+    set -e
+    timeout {{ kanban_git_fetch_timeout | default(120) }} git -C {{ kanban_git_repo }} fetch origin --quiet || true
+    if [ -z "$(git -C {{ kanban_git_repo }} ls-tree -d --name-only HEAD boards 2>/dev/null)" ]; then
+      git -C {{ kanban_git_repo }} checkout -B master origin/master 2>/dev/null || true
+    fi
+  args: { executable: /bin/bash }
+  changed_when: false
+  when: kanban_git_enabled | bool and (kanban_git_remote | length > 0)
+
+- name: Install kanban-git sync units
+  copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ hermes_operator_home | default('/home/' + hermes_operator_user) }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - kanban-git-sync.service
+    - kanban-git-sync.timer
+    - kanban-git-maintenance.service
+    - kanban-git-maintenance.timer
+  register: kg_units
+  when: kanban_git_enabled | bool
+
+- name: Reload user systemd
+  systemd: { daemon_reload: true, scope: user }
+  when: kanban_git_enabled | bool and (kg_units.changed | default(false))
+
+- name: Enable the kanban-git sync timer
+  systemd:
+    name: kanban-git-sync.timer
+    enabled: "{{ kanban_git_sync_timer }}"
+    state: "{{ 'started' if kanban_git_sync_timer else 'stopped' }}"
+    scope: user
+  when: kanban_git_enabled | bool
+  failed_when: false
+
+# ── sync cadence, made IaC (2026-10-11) ──────────────────────────────────────
+# The cadence used to live ONLY in a hand-written drop-in:
+#   ~/.config/systemd/user/kanban-git-sync.timer.d/50-cadence.conf
+# which set OnUnitInactiveSec=20min with OnUnitActiveSec cleared. With the unit
+# already inactive at load, systemd scheduled NO future elapse, so the timer sat
+# at NEXT=- and last fired 2026-09-24 — the store never auto-synced. The role
+# now OWNS that drop-in and sets a wall-clock OnCalendar that always re-arms.
+# Overlap is prevented by the sharded bulk lock (BULK_LOCK_WAIT=0, see the
+# kanban-git-sync.service.d/20-bulk-serial.conf drop-in), so OnCalendar is safe.
+- name: Ensure the kanban-git-sync timer drop-in dir exists
+  file:
+    path: "{{ hermes_operator_home | default('/home/' + hermes_operator_user) }}/.config/systemd/user/kanban-git-sync.timer.d"
+    state: directory
+    mode: "0755"
+  when: kanban_git_enabled | bool
+
+- name: Install the kanban-git-sync cadence drop-in
+  copy:
+    src: "{{ repo_dir }}/systemd/kanban-git-sync.timer.d/50-cadence.conf"
+    dest: "{{ hermes_operator_home | default('/home/' + hermes_operator_user) }}/.config/systemd/user/kanban-git-sync.timer.d/50-cadence.conf"
+    mode: "0644"
+  register: kg_cadence
+  when: kanban_git_enabled | bool
+
+- name: Reload user systemd (cadence drop-in)
+  systemd: { daemon_reload: true, scope: user }
+  when: kanban_git_enabled | bool and (kg_cadence.changed | default(false))
+
+# Daily gc + stale-lock/temp-pack cleanup. 2026-10-06: the kanban repo
+# accumulated 4.44M loose objects on node-g (~1.9M inodes) and a stale gc.pid
+# wedged it; this bounds the store.
+- name: Enable the kanban-git maintenance timer
+  systemd:
+    name: kanban-git-maintenance.timer
+    enabled: true
+    state: started
+    scope: user
+  when: kanban_git_enabled | bool
+  failed_when: false
+
+# NOTE: the legacy kanban.db rsync is retired in roles/76-remote-bootstrap
+# (kanban_db_rsync_enabled=false + a glob disable of kanban-*-sync.timer).
+
+# ── bounded loose-object gc (2026-10-06) ─────────────────────────────────────
+# The 5-min sync mints thousands of loose objects per commit. This repo runs
+# gc.auto=0 so gc is EXPLICIT (git's implicit auto-gc raced the sync and, once a
+# filesystem ran out of inodes, could no longer create pack temp files). Without
+# this, loose objects grow unbounded until they exhaust the inode table (node-e
+# 2026-10-06: ~9.8M objects filled a 9.83M-inode ext4). The nightly timer packs
+# unconditionally; `kanban_git.py sync` also runs `--if-needed` above a threshold.
+- name: Install the bounded kanban gc script
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/kanban_gc.sh"
+    dest: "{{ hermes_home }}/scripts/kanban_gc.sh"
+    mode: "0755"
+  when: kanban_git_enabled | bool
+
+- name: Disable git implicit auto-gc in the kanban repo (gc is explicit)
+  command: "git -C {{ kanban_git_repo }} config gc.auto 0"
+  changed_when: false
+  failed_when: false
+  when: kanban_git_enabled | bool
+
+- name: Install kanban-gc units
+  copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ hermes_operator_home | default('/home/' + hermes_operator_user) }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - kanban-gc.service
+    - kanban-gc.timer
+  register: kg_gc_units
+  when: kanban_git_enabled | bool
+
+- name: Reload user systemd (kanban-gc)
+  systemd: { daemon_reload: true, scope: user }
+  when: kanban_git_enabled | bool and (kg_gc_units.changed | default(false))
+
+- name: Enable the kanban-gc timer
+  systemd:
+    name: kanban-gc.timer
+    enabled: true
+    state: started
+    scope: user
+  when: kanban_git_enabled | bool
+  failed_when: false
+
+- name: First export (visibility)
+  command: "{{ hermes_home }}/scripts/kanban_git.py export"
+  changed_when: false
+  failed_when: false
+  when: kanban_git_enabled | bool
+
+# ── cross-node claim integrity (2026-09-28) ──────────────────────────────────
+# Installs the verifier that proves every node can read/claim from the shared
+# bare repo and that no node silently contributes 0 workers. Run it after a
+# fleet change; it exits non-zero on a stall so the failure is not silent.
+- name: Install cross-node claim verifier
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/verify_cross_node_claims.sh"
+    dest: "{{ hermes_home }}/scripts/verify_cross_node_claims.sh"
+    mode: "0755"
+  when: kanban_git_enabled | bool
+  failed_when: false
+
+- name: Cross-node claim integrity (report)
+  command: "{{ hermes_home }}/scripts/verify_cross_node_claims.sh --local-only"
+  register: xnode
+  changed_when: false
+  failed_when: false
+  when: kanban_git_enabled | bool
+
+- name: Cross-node claim status
+  debug: { msg: "{{ xnode.stdout | default('n/a') }}" }
+  when: kanban_git_enabled | bool
+
+- name: Status
+  debug:
+    msg: "51-kanban-git installed -> {{ kanban_git_repo }} (timer={{ kanban_git_sync_timer }})"
+  when: kanban_git_enabled | bool
+
+# ── history-squash support (Phase C runbook; run with --tags kanban-resquash) ─
+# Idempotent, opt-in via vars so a normal playbook run is unaffected. Every node
+# converges the same way, so an offline node self-heals on its next run.
+- name: Quiesce the kanban writers (resquash step 1)
+  systemd: { name: "{{ item }}", state: stopped, scope: user }
+  loop: [kanban-git-sync.timer, kanban-boards-export.timer]
+  when: kanban_git_enabled | bool and (kanban_resquash_quiesce | default(false) | bool)
+  tags: [kanban-resquash]
+
+- name: Assert the kanban clone is clean and not ahead (resquash step 2)
+  shell: |
+    set -e
+    cd {{ kanban_git_repo }}
+    timeout {{ kanban_git_fetch_timeout | default(120) }} git fetch origin --quiet || true
+    if [ -n "$(git status --porcelain)" ]; then echo "DIRTY $(git status --porcelain | wc -l) files"; exit 1; fi
+    ahead=$(git rev-list --count origin/master..HEAD 2>/dev/null || echo 0)
+    [ "$ahead" = "0" ] || { echo "AHEAD $ahead commits"; exit 1; }
+    echo "clean"
+  args: { executable: /bin/bash }
+  changed_when: false
+  register: kanban_resquash_verify_out
+  when: kanban_git_enabled | bool and (kanban_resquash_verify | default(false) | bool)
+  tags: [kanban-resquash]
+
+- name: Resync the kanban clone to the squashed history (resquash step 3)
+  shell: |
+    set -e
+    cd {{ kanban_git_repo }}
+    timeout {{ kanban_git_fetch_timeout | default(120) }} git fetch origin --prune
+    git reset --hard origin/master
+    git reflog expire --expire=now --all || true
+    git gc --prune=now --quiet || true
+    echo "resynced to $(git rev-parse --short HEAD)"
+  args: { executable: /bin/bash }
+  changed_when: true
+  when: kanban_git_enabled | bool and (kanban_resquash_reset | default(false) | bool)
+  tags: [kanban-resquash]
+
+- name: Resume the kanban writers (resquash step 4)
+  systemd: { name: "{{ item }}", state: started, scope: user }
+  loop: [kanban-git-sync.timer, kanban-boards-export.timer]
+  when: kanban_git_enabled | bool and (kanban_resquash_resume | default(false) | bool)
+  tags: [kanban-resquash]
+
+# ── bare-repo push guard (hub only; local kanban_git_remote path) ────────────
+# Protects the shared board from a stale clone replaying old history after a
+# squash (2026-10-08). The guard is also in kanban_git.py; this is belt-and-braces.
+- name: Install the kanban bare pre-receive guard (local hub only)
+  when: kanban_git_enabled | bool and (kanban_git_remote | length > 0) and (kanban_git_remote is match('^/'))
+  block:
+    - name: Ensure the bare hooks dir exists
+      file: { path: "{{ kanban_git_remote }}/hooks", state: directory, mode: "0755" }
+    - name: Install the pre-receive guard
+      copy:
+        src: "{{ repo_dir }}/state/fleet/kanban_bare_pre-receive"
+        dest: "{{ kanban_git_remote }}/hooks/pre-receive"
+        mode: "0755"
+    - name: Point the bare at its own hooks
+      command: "git -C {{ kanban_git_remote }} config core.hooksPath hooks"
+      changed_when: false
+
+# ── local store hook pinning (2026-10-11) ────────────────────────────────────
+# The task above pins core.hooksPath for the REMOTE bare repo only. A GLOBAL
+# core.hooksPath (e.g. /home/<user>/.git-hooks) SHADOWS the local store's own
+# .git/hooks, so `kanban_git.py sync`'s commits are scanned by the global
+# scanner instead of the store's own pre-commit (scripts/security/secret_scan.sh)
+# and get BLOCKED — which silently froze the mirror 2026-10-08..10-11. Local
+# config overrides global, so pin the LOCAL store to its own hooks (the default
+# hook dir) on every node; the store's own pre-commit then runs again.
+- name: Point the local kanban store at its own hooks
+  command: "git -C {{ kanban_git_repo }} config core.hooksPath {{ kanban_git_repo }}/.git/hooks"
+  changed_when: false
+  failed_when: false
+  when: kanban_git_enabled | bool

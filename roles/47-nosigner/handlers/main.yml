@@ -1,0 +1,6 @@
+---
+- name: Reload nosigner
+  ansible.builtin.command: systemctl --user restart nosigner.service
+  listen: nosigner-reload
+  changed_when: false
+  failed_when: false

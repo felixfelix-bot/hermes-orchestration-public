@@ -1,0 +1,6 @@
+[Unit]
+Description=Report orphaned WIP / drifted default branches (Phase L / L2)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env python3 %h/.hermes/scripts/branch_divergence_guard.py

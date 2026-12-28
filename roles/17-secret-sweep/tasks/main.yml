@@ -1,0 +1,28 @@
+---
+# 17-secret-sweep — tracked, cross-node secret sweep (D-127/D-128, low priority).
+- name: Install secret sweep (+ cron wrapper)
+  copy:
+    src: "{{ repo_dir }}/scripts/security/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [scan_all_repos_for_secrets.sh, secret_sweep.sh]
+
+- name: Seed scan allowlist (never overwrite)
+  copy:
+    src: "{{ repo_dir }}/scripts/security/secret-allowlist.txt"
+    dest: "{{ home_dir }}/.secret-scan-allowlist.txt"
+    force: no
+    mode: "0644"
+  failed_when: false
+
+- name: Register secret-sweep cron (nightly 03:30, no-agent, local, idempotent)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name secret-sweep
+    --script secret_sweep.sh --schedule '30 3 * * *' --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: ss
+  changed_when: "'created' in ss.stdout or 'removed' in ss.stdout"
+  failed_when: false
+
+- name: Secret-sweep status
+  debug: { msg: "secret sweep installed + cron registered (worktrees + history + home)" }

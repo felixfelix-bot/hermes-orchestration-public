@@ -1,0 +1,50 @@
+live result length = 0  (empty => no tag declaration)
+body contains a line-anchored tags: line = False
+
+--- CONTROL — live board, result as gate-tick saw it
+{
+ "board": "admin",
+ "id": "t_69a82434",
+ "tier": "code",
+ "verdict": "block",
+ "missing": [
+  "tests_green",
+  "ci_evidence",
+  "cold_cross_family_review",
+  "review_artifact",
+  "consolidated",
+  "secrets_clean",
+  "no_live_drift"
+ ],
+ "passed": [
+  "pushed_or_consolidated"
+ ],
+ "consolidated": false,
+ "review_artifact": false,
+ "secrets_hits": [],
+ "ci_required": true,
+ "grandfathered": null,
+ "waived": null
+}
+--- SIM — result declares 'tags: no-code, docs'
+{
+ "board": "admin",
+ "id": "t_69a82434",
+ "tier": "docs",
+ "verdict": "pass",
+ "missing": [],
+ "passed": [
+  "pushed_or_consolidated"
+ ],
+ "consolidated": false,
+ "review_artifact": false,
+ "secrets_hits": [],
+ "ci_required": true,
+ "grandfathered": null,
+ "waived": null
+}
+
+control : tier=code verdict=block missing=['tests_green', 'ci_evidence', 'cold_cross_family_review', 'review_artifact', 'consolidated', 'secrets_clean', 'no_live_drift']
+sim     : tier=docs verdict=pass missing=[]
+scratch HERMES_HOME kept for inspection: /home/fleet/.tmp/gate-sim-t69a82434-l_4jacwq
+RESULT: PASS — declared tier is docs (advisory) and no required gate is missing

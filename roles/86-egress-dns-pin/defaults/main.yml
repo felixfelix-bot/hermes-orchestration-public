@@ -1,0 +1,49 @@
+---
+# 86-egress-dns-pin — pin public DNS to the uplink that carries the default
+# route.
+#
+# Why (2026-12-11, node-f): the home gateway changed, the default route moved to
+# a USB NIC that had an address and a route but no resolver, and
+# systemd-resolved was left with only the FIPS `~fips` route. Every provider
+# hostname failed at lookup (~1 ms per lane), the egress probe declared "all
+# paths failed", and the flat router returned `egress degraded` even though
+# raw-IP egress worked. The probe also ignored the NIC because it reports
+# `operstate: UNKNOWN`.
+#
+# This role is self-gating: it is a no-op on hosts without `resolvectl`
+# (non-systemd-resolved) and the script itself is a no-op when the winning link
+# already has DNS and the probe host resolves.
+# Opt-in per host. Only node-f is enabled (host_vars/node-f.yml) until the role has
+# been canaried on a second node class (home LAN and VPS). The 2026-12-11 node-f
+# test could not exercise the search-domain path; a fleet-wide default-on would
+# have replaced `lan` / `Realtek` with `~.` on healthy nodes.
+fleet_egress_dns_pin_enabled: false
+
+# present | absent. `absent` stops the timer and removes the units, config and
+# script (used to roll back a canary).
+fleet_egress_dns_pin_state: present
+
+# Extra resolvers after the gateway. The LAN gateway is included first when
+# `include_gateway` is true, so the common case is "local resolver, then a
+# public one".
+fleet_egress_dns_servers:
+  - "1.1.1.1"
+fleet_egress_dns_include_gateway: true
+
+# Resolution check that decides whether to act.
+fleet_egress_dns_probe_host: api.deepseek.com
+
+# Re-check cadence; the script only writes when the pin is missing or stale.
+fleet_egress_dns_interval_s: 60
+
+fleet_egress_dns_config_path: /etc/hermes/egress-dns.json
+fleet_egress_dns_script_path: /usr/local/sbin/egress_dns_pin.py
+fleet_egress_dns_state_file: /run/hermes-egress-dns.iface
+
+# Read-only canary. Fails when the timer is inactive, the last pin run failed,
+# the probe host does not resolve, or the pin reports an unapplied repair.
+# It never mutates DNS; it runs the pin with --dry-run.
+fleet_egress_dns_canary_enabled: true
+fleet_egress_dns_canary_interval_s: 300
+fleet_egress_dns_canary_script_path: /usr/local/sbin/egress_dns_canary.py
+fleet_egress_dns_canary_status_file: /run/hermes-egress-dns-canary.json

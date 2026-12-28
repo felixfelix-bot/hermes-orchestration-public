@@ -1,0 +1,64 @@
+---
+# 90-mptcp-client — opportunistic per-host MPTCP bonding client.
+#
+# Each host that opts in (inventory group [mptcp_clients], group_vars
+# mptcp_clients.yml) discovers its physical uplinks, scores them per interface
+# with the egress_health probes (+ a small FIPS-mesh tie-break), selects a
+# diversity-first set, and adds only the MPTCP endpoints and source-specific
+# routes for the selected uplinks. Traffic to the OMR bonding server goes
+# through a loopback SOCKS listener (ss-local --mptcp).
+#
+# Self-gating: disabled by default; a no-op on hosts without
+# mptcp_client_enabled: true.
+mptcp_client_enabled: false
+
+# Existing OMR/MPTCP server (the one MT6000/E750 already use).
+mptcp_client_server: "167.235.218.44"
+mptcp_client_port: 65101
+mptcp_client_socks_port: 1080
+
+# Selection policy.
+mptcp_client_max_subflows: 2
+mptcp_client_min_ok_providers: 1
+# Try distinct link classes first (wifi/ethernet/lte); same-class uplinks only
+# fill leftover subflow slots when allow_same_class is true.
+mptcp_client_allow_same_class: true
+# Mark subflows after the first as backup (failover) instead of active.
+mptcp_client_backup_secondary: false
+
+# Per-interface quality probes (same provider set as role 42 egress-health).
+mptcp_client_providers:
+  - api.deepinfra.com
+  - api.deepseek.com
+  - openrouter.ai
+mptcp_client_tls_timeout_s: 8
+mptcp_client_ping_wait_s: 2
+mptcp_client_interval_s: 60
+mptcp_client_exclude_prefixes:
+  - docker
+  - br-
+  - veth
+  - virbr
+  - loomtap
+  - vnet
+  - fips
+  - tun
+  - wt0
+  - wg
+  - tailscale
+  - zt
+  - vxlan
+  - lo
+  - p2p-
+  - mvtest
+
+# OMR Shadowsocks credential comes from OpenBao in-memory at apply time;
+# never stored in the repo or a tracked file.
+mptcp_client_secret_name: "omr-server"
+mptcp_client_key_field: "shadowsocks_key"
+mptcp_client_method_field: "shadowsocks_encryption"
+
+# Paths.
+mptcp_client_config_dir: "/etc/hermes/mptcp-client"
+mptcp_client_state_dir: "/var/lib/hermes-mptcp-client"
+mptcp_client_helper_dir: "/usr/local/lib/hermes"

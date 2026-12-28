@@ -1,0 +1,11 @@
+[Unit]
+Description=Hermes dispatch parking-lot guard (ready>0 but 0 spawned)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/scripts/dispatch_health_check.py
+Environment=HOME=%h
+StandardOutput=journal
+StandardError=journal

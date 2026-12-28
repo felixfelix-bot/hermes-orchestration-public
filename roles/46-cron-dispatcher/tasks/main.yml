@@ -1,0 +1,592 @@
+---
+# 46-cron-dispatcher — reversible cron retirement/dedupe (ADR-004).
+#
+# The manager profile accumulated obsolete/duplicate jobs (cf-wr632ax heartbeat,
+# balloon-sub-manager-pulse, reviewer-family-check x3). This role installs the
+# reversible retire tool and applies the retirement list. Retirement MOVES jobs
+# to jobs.json.retired-<ts> (never hard-deletes), and is idempotent: once a job
+# is gone the run is a no-op.
+- name: Install cron_retire.py (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/cron_retire.py"
+    dest: "{{ item }}"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts/cron_retire.py"
+    - "{{ hermes_home }}/profiles/manager/scripts/cron_retire.py"
+  failed_when: false
+
+- name: Retire/dedupe obsolete cron jobs (idempotent, reversible)
+  command: >-
+    python3 {{ hermes_home }}/scripts/cron_retire.py
+    --jobs {{ cron_hermes_home }}/cron/jobs.json
+    --retire {{ cron_retire_names | join(' ') }}
+    --dedupe {{ cron_dedupe_names | join(' ') }}
+    --apply
+  register: cr
+  changed_when: false
+  failed_when: false
+
+# §34: one nightly hygiene dispatcher (spreads steps, pressure-gated) replacing
+# N separate hygiene cron jobs, plus the edge-trigger helper for watchers.
+- name: Install hygiene_dispatch.py + edge_trigger.py (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ dest }}/{{ item }}"
+    mode: "0755"
+  loop: [hygiene_dispatch.py, edge_trigger.py]
+  vars:
+    dest: "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Register nightly-hygiene dispatcher (01:00, pressure-gated)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name nightly-hygiene
+    --script hygiene_dispatch.py --schedule '0 1 * * *' --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: nh
+  changed_when: "'created' in nh.stdout or 'removed' in nh.stdout"
+  failed_when: false
+
+# Periodic operator reminder: ngit signing + nosigner follow-ups (item 1).
+- name: Install ngit_followup_reminder.py (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/ngit_followup_reminder.py"
+    dest: "{{ item }}"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts/ngit_followup_reminder.py"
+    - "{{ hermes_home }}/profiles/manager/scripts/ngit_followup_reminder.py"
+  failed_when: false
+
+- name: Register ngit-signing-followup cron (Mon & Thu 09:00 → operator DM)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name ngit-signing-followup
+    --script ngit_followup_reminder.py --schedule '0 9 * * 1,4'
+    --deliver 'signal:+18102940908' --create-if-missing
+    --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: nf
+  changed_when: "'created' in nf.stdout or 'removed' in nf.stdout"
+  failed_when: false
+
+# Card t_a8401ded: decompose_guard.py ran on a */10 cron but no role ever
+# installed it — it lived only in ~/.hermes/scripts while the job resolves
+# `script: decompose_guard.py` under the PROFILE scripts dir, so every tick
+# failed with "Script not found" (deliver=local => silent). Install BOTH dirs
+# and converge the job through ensure_cron so it has an owning role.
+- name: Install decompose_guard.py (cron dir + fleet dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/decompose_guard.py"
+    dest: "{{ item }}/decompose_guard.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Register decompose-guard cron (every 10m, no-agent)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name decompose-guard
+    --script decompose_guard.py --schedule '*/10 * * * *' --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: dg
+  changed_when: "'created' in dg.stdout or 'removed' in dg.stdout"
+  failed_when: false
+
+# Consultants/dispatch crons must enforce the ADRs and not clobber (item 2).
+- name: Install consultant_adr_guard.py (fleet + manager scripts dir)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/consultant_adr_guard.py"
+    dest: "{{ item }}"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts/consultant_adr_guard.py"
+    - "{{ hermes_home }}/profiles/manager/scripts/consultant_adr_guard.py"
+  failed_when: false
+
+- name: Apply ADR-governance preamble to consultant/dispatch cron prompts (idempotent)
+  command: >-
+    python3 {{ hermes_home }}/scripts/consultant_adr_guard.py
+    --jobs {{ cron_hermes_home }}/cron/jobs.json --apply
+  register: cag
+  changed_when: false
+  failed_when: false
+
+# C1/C2 (2026-09-16): triage dead-end guard. `triage` is a dead-end (promote
+# rejects it; only specify advances it), which froze 300+ dependent cards. This
+# auto-specifies worker-assigned blocking roots (bounded, once each) and
+# escalates non-worker roots to the operator. Jittered */30.
+- name: Install triage_block_guard + wrapper (fleet + manager scripts dirs)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item.0 }}"
+    dest: "{{ item.1 }}/{{ item.0 }}"
+    mode: "0755"
+  loop: >-
+    {{ ['triage_block_guard.py', 'triage-block-guard.sh']
+       | product([hermes_home ~ '/scripts',
+                  hermes_home ~ '/profiles/manager/scripts']) | list }}
+  loop_control: { label: "{{ item.0 }} -> {{ item.1 }}" }
+  failed_when: false
+
+- name: Register triage-block-guard cron (*/30, jittered)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name triage-block-guard
+    --script triage-block-guard.sh --schedule '*/30 * * * *' --deliver local
+    --jitter 15 --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: tbg
+  changed_when: "'created' in tbg.stdout or 'removed' in tbg.stdout"
+  failed_when: false
+
+# L2 (2026-09-16): branch divergence guard — orphaned WIP (uncommitted trees,
+# branches never landed) + drifted default. Report-only + operator alert.
+- name: Install branch_divergence_guard.py (fleet + manager scripts dirs)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/branch_divergence_guard.py"
+    dest: "{{ item }}/branch_divergence_guard.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Register branch-divergence-guard cron (daily 06:17, jittered)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name branch-divergence-guard
+    --script branch_divergence_guard.py --schedule '17 6 * * *' --deliver local
+    --jitter 5 --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: bdg
+  changed_when: "'created' in bdg.stdout or 'removed' in bdg.stdout"
+  failed_when: false
+
+# Phase B1 (2026-09-17): bound concurrent cron jobs. The default is UNBOUNDED
+# (cron.max_parallel_jobs: null → scheduler runs every due job concurrently), so
+# one tick with many due jobs fans out agent sessions and thrashes memory while
+# the kanban gate holds. Cap it in the base config (the gateway's HERMES_HOME).
+#
+# 2026-09-20: the cap is now data-driven from state/fleet/cost_hold.json (the
+# cost-hold policy). While a hold is active it applies max_parallel_jobs (1) and
+# self-reverts to base_max_parallel_jobs (2) at the deadline — no human step, and
+# the same policy drives the wake-gate wrappers below. Single source of truth.
+- name: Deploy cost-hold policy (state/fleet -> ~/.hermes/bot)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/cost_hold.json"
+    dest: "{{ hermes_home }}/bot/cost_hold.json"
+    mode: "0644"
+  failed_when: false
+
+- name: Install cost-hold tools (fleet scripts)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [cost_hold_value.py, apply_cost_hold.py]
+  failed_when: false
+
+- name: Install cost-hold wake-gate lib + wrappers (manager scripts)
+  copy:
+    src: "{{ item }}"
+    dest: "{{ hermes_home }}/profiles/manager/scripts/{{ item | basename }}"
+    mode: "0755"
+  with_fileglob:
+    - "{{ repo_dir }}/state/manager/scripts/_cost_hold_lib.sh"
+    - "{{ repo_dir }}/state/manager/scripts/costhold-*.sh"
+  failed_when: false
+
+- name: Compute effective cron.max_parallel_jobs from the cost-hold policy
+  command: >-
+    python3 {{ repo_dir }}/scripts/fleet/cost_hold_value.py
+    {{ repo_dir }}/state/fleet/cost_hold.json
+  register: cost_hold_mpj
+  changed_when: false
+  failed_when: false
+
+- name: Bound concurrent cron jobs (config-as-code; cost-hold aware)
+  lineinfile:
+    path: "{{ hermes_home }}/config.yaml"
+    regexp: '^(\s*)max_parallel_jobs:\s*.*$'
+    line: '\g<1>max_parallel_jobs: {{ cost_hold_mpj.stdout | default("2", true) | trim }}'
+    backrefs: yes
+  failed_when: false
+
+- name: Bind cost-hold wake-gate wrappers to their crons (idempotent)
+  command: >-
+    python3 {{ hermes_home }}/scripts/apply_cost_hold.py
+    --policy {{ repo_dir }}/state/fleet/cost_hold.json
+    --jobs {{ cron_hermes_home }}/cron/jobs.json
+    --hermes-bin {{ hermes_bin }}
+  register: chb
+  changed_when: "'bound ' in chb.stdout"
+  failed_when: false
+
+# Runtime cron desired-state (config-as-code): pause dead gate-watches, hold
+# cadences, and no_agent conversions live only in the mutable jobs.json. This
+# converges the fleet-managed subset from state/fleet/cron_desired_state.json.
+- name: Install apply_cron_desired_state.py (fleet scripts)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/apply_cron_desired_state.py"
+    dest: "{{ hermes_home }}/scripts/apply_cron_desired_state.py"
+    mode: "0755"
+  failed_when: false
+
+- name: Converge managed cron jobs to the desired state
+  command: >-
+    python3 {{ hermes_home }}/scripts/apply_cron_desired_state.py
+    --desired {{ repo_dir }}/state/fleet/cron_desired_state.json
+    --jobs {{ cron_hermes_home }}/cron/jobs.json
+  register: cds
+  changed_when: "'applied ' in cds.stdout"
+  failed_when: false
+
+# System crontab (config-as-code): the 48h burn-attribution rebuild is CPU-heavy
+# and was demoted to 6-hourly with nice/ionice. Using the Ansible cron module so
+# the entry has a stable name and is idempotent across nodes.
+- name: System crontab — 6-hourly 48h burn-attribution rebuild (nice/ionice)
+  cron:
+    name: "burn-attribution-48h"
+    minute: "20"
+    hour: "*/6"
+    job: >-
+      nice -n 19 ionice -c3 /usr/bin/python3
+      {{ hermes_home }}/bot/burn_attribution.py --since 48h
+      >> {{ hermes_home }}/bot/burn_attribution.log 2>&1
+    state: present
+  failed_when: false
+
+# Phase H/G3 (2026-09-17): idle-gated gateway restart. Applies gateway config
+# changes (MCP server disables, LSP cap) WITHOUT killing in-flight kanban
+# workers — restarts only when zero workers run, and self-disables once the
+# config is in effect.
+- name: Install gateway-restart-when-idle.sh (manager + fleet scripts)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/gateway-restart-when-idle.sh"
+    dest: "{{ item }}/gateway-restart-when-idle.sh"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/profiles/manager/scripts"
+    - "{{ hermes_home }}/scripts"
+  failed_when: false
+
+- name: Register gateway-idle-restart cron (*/5, idle-gated; gateway owner only)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name gateway-idle-restart
+    --script gateway-restart-when-idle.sh --schedule '*/5 * * * *' --deliver local
+    --create-if-missing --hermes-bin {{ hermes_bin }} --hermes-home {{ cron_hermes_home }}
+  register: gir
+  when: gateway_enabled | default(true) | bool
+  changed_when: "'created' in gir.stdout or 'removed' in gir.stdout"
+  failed_when: false
+
+# Phase H/loop-guard (2026-09-17): auto-block cards stuck in a spawn/reclaim
+# loop. Guard-reclaims do not increment consecutive_failures, so
+# kanban.failure_limit never trips (a PCB card looped 46x). Block after
+# `kanban.loop_block_after` bad runs (default 2), window 6h.
+- name: Set kanban.loop_block_after (base config; config-as-code)
+  lineinfile:
+    path: "{{ hermes_home }}/config.yaml"
+    regexp: '^(\s*)loop_block_after:\s*.*$'
+    line: '\g<1>loop_block_after: 2'
+    backrefs: yes
+    insertafter: '^\s*failure_limit:'
+  failed_when: false
+
+- name: Install fleet_loop_guard.py (fleet + manager scripts dirs)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/fleet_loop_guard.py"
+    dest: "{{ item }}/fleet_loop_guard.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+# systemd timer (not a CLI cron): the gateway owns the in-memory job list and
+# clobbers CLI-added crons, so the guard runs as a gateway-independent timer.
+- name: Install fleet-loop-guard systemd unit + timer
+  copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop: [fleet-loop-guard.service, fleet-loop-guard.timer]
+  register: flg_unit
+
+- name: Reload user systemd (loop guard)
+  command: systemctl --user daemon-reload
+  when: flg_unit.changed
+  changed_when: false
+  failed_when: false
+
+- name: Enable fleet-loop-guard timer
+  command: systemctl --user enable --now fleet-loop-guard.timer
+  changed_when: false
+  failed_when: false
+
+# Phase B/K5 (2026-09-17): cron governance — expiry + HARD agent-allowlist
+# enforcement (agent cron jobs must be allowlisted or routed via kanban). Runs
+# on a systemd timer (gateway-independent; CLI crons get clobbered).
+#
+# t_e2f5577b (2026-09-25): the guards and the unit used to target
+# ~/.hermes/profiles/manager — dead on every host whose cron home is the
+# DEFAULT home (all but node-a), so enforcement silently audited nothing.
+# Installs and the unit now follow {{ cron_hermes_home }} (the inventory's
+# per-host live-store selection); the manager-profile mirror copy stays for
+# state-sync and the hermetic tests anchored next to it.
+- name: Install cron governance scripts (cron home + fleet + manager mirror)
+  copy:
+    # D-143: this loop iterates product([scripts], [dirs]) pairs, so the filename
+    # is item.0 and the target dir is item.1 — `src` referenced bare `{{ item }}`,
+    # which templated the WHOLE PAIR into the path ('["cron_expiry.py", "…"]') and
+    # raised "Could not find or access … on the Ansible Controller" on the check
+    # run. Because governance is deployed with a mandatory --check pre-flight, that
+    # aborted the ENTIRE governance playbook — nothing governance-side has applied
+    # since 71345555 (2026-09-23). The sibling task above (triage_block_guard) had
+    # the correct item.0 all along; the fix was applied in one place and missed here.
+    src: "{{ repo_dir }}/scripts/fleet/{{ item.0 }}"
+    dest: "{{ item.1 }}/{{ item.0 }}"
+    mode: "0755"
+  loop: >-
+    {{ ['cron_agent_guard.py', 'cron_expiry.py', 'cron_store_guard.py', 'cron_guard.py', 'claim_guard.py', 'reclassify_low_conf.py']
+       | product([cron_hermes_home ~ '/scripts',
+                  hermes_home ~ '/scripts',
+                  hermes_home ~ '/profiles/manager/scripts']) | list }}
+  loop_control: { label: "{{ item.0 }} -> {{ item.1 }}" }
+  # t_e2f5577b round 2: fail-loud, like the t_c33719b8 script copies — a
+  # swallowed install failure here would leave the unit executing (and the
+  # cron-store-guard cron pointing at) a script that does not exist.
+
+- name: Install cron allowlist + expiry config (canonical)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/{{ item }}"
+    dest: "{{ bot_dir }}/{{ item }}"
+    mode: "0644"
+  loop: [cron_direct_allowlist.json]
+  failed_when: false
+
+- name: Install cron permission policy (default-deny LLM/heavy)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/cron_policy.json"
+    dest: "{{ bot_dir }}/cron_policy.json"
+    mode: "0644"
+    backup: yes
+
+- name: Install cron burn policy (canonical)
+  copy:
+    src: "{{ repo_dir }}/state/fleet/burn_policy.json"
+    dest: "{{ bot_dir }}/burn_policy.json"
+    mode: "0644"
+    backup: yes
+
+- name: Install guarded bulk-serial wrapper
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/bulk-serial.sh"
+    dest: "{{ hermes_home }}/scripts/bulk-serial.sh"
+    mode: "0755"
+    backup: yes
+  failed_when: false
+
+- name: Seed cron_expiries.json (never overwrite operator edits)
+  copy:
+    dest: "{{ bot_dir }}/cron_expiries.json"
+    force: no
+    mode: "0644"
+    content: "{}\n"
+
+- name: Install cron-governance systemd timer (static)
+  copy:
+    src: "{{ repo_dir }}/systemd/cron-governance.timer"
+    # {{ home_dir }} (per-host, inventory) — NOT lookup('env','HOME'), which
+    # resolves on the CONTROLLER and breaks every host whose user home differs
+    # (node-c/node-d /home/debian, node-e/node-f/node-g /home/fleet).
+    # glm cold-review blocker on ced7f497, card t_e2f5577b round 3.
+    dest: "{{ home_dir }}/.config/systemd/user/cron-governance.timer"
+    mode: "0644"
+  register: cg_unit
+
+# t_e2f5577b: the service carries per-host paths ({{ cron_hermes_home }},
+# {{ bot_dir }}), so it is rendered from the role template — the old static
+# copy hard-coded the manager profile and pointed every default-home host at a
+# store that does not exist there.
+- name: Render cron-governance systemd unit (per-host cron home)
+  template:
+    src: cron-governance.service.j2
+    # {{ home_dir }} — same controller-home rule as the timer task above.
+    dest: "{{ home_dir }}/.config/systemd/user/cron-governance.service"
+    mode: "0644"
+  register: cg_unit_service
+
+- name: Reload user systemd (cron governance)
+  command: systemctl --user daemon-reload
+  when: cg_unit.changed or cg_unit_service.changed
+  changed_when: false
+  failed_when: false
+
+- name: Enable cron-governance timer
+  command: systemctl --user enable --now cron-governance.timer
+  changed_when: false
+  failed_when: false
+
+- name: Apply cron governance now (expiry + agent allowlist enforcement)
+  command: systemctl --user start cron-governance.service
+  changed_when: false
+  failed_when: false
+
+# t_e2f5577b (2026-09-25): stranded profile-store guard. Profile-scoped cron
+# stores have NO scheduler tick — only the store of {{ cron_hermes_home }} is
+# ever run — so a job registered in ~/.hermes/profiles/<p>/cron sits
+# "scheduled" with a frozen next_run_at forever (comp-gov 3h, rp5-shadow 11d,
+# both invisible until a downstream alert fired). The guard is silent while no
+# profile store holds an ENABLED job and alerts to the operator otherwise; it
+# runs IN the ticked store (not a timer) so its own silence is itself covered
+# by cron_script_guard's resolution check.
+- name: Register cron-store-guard cron (every 30m, jittered, → operator)
+  script: >-
+    {{ repo_dir }}/scripts/governance/ensure_cron.py --name cron-store-guard
+    --script cron_store_guard.py --schedule '*/30 * * * *' --deliver origin
+    --jitter 5 --create-if-missing --hermes-bin {{ hermes_bin }}
+    --hermes-home {{ cron_hermes_home }}
+  register: csg
+  changed_when: "'created' in csg.stdout or 'removed' in csg.stdout"
+  failed_when: false
+
+# Phase K3 (2026-09-17): capacity recovery digest (one message when an outage
+# ends, listing what was held). Gateway-independent timer.
+- name: Install capacity_recovery_digest.py (fleet + manager scripts)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/capacity_recovery_digest.py"
+    dest: "{{ item }}/capacity_recovery_digest.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Install capacity-recovery-digest systemd unit + timer
+  copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop: [capacity-recovery-digest.service, capacity-recovery-digest.timer]
+  register: crd_unit
+
+- name: Reload user systemd (capacity digest)
+  command: systemctl --user daemon-reload
+  when: crd_unit.changed
+  changed_when: false
+  failed_when: false
+
+- name: Enable capacity-recovery-digest timer
+  command: systemctl --user enable --now capacity-recovery-digest.timer
+  changed_when: false
+  failed_when: false
+
+- name: Cron hygiene status
+  debug:
+    msg: "{{ cr.stdout_lines | default([]) | join(' ') }}; nightly-hygiene={{ 'created' if 'created' in (nh.stdout | default('')) else 'present' }}; ngit-followup={{ 'created' if 'created' in (nf.stdout | default('')) else 'present' }}"
+
+# 2026-09-20: the compression thresholds are set by two PURE LOCAL Kalman
+# governors. They were AGENT crons whose prompt ran zai-quota-gate.sh first and
+# "skip silently" while z.ai was exhausted (weekly 100% until ~2026-09-24), so
+# the threshold froze. Make them unconditional no-agent scripts, idempotently.
+- name: Install compression/dynamic-context governor wrappers (manager scripts)
+  copy:
+    src: "{{ repo_dir }}/state/manager/scripts/{{ item }}"
+    dest: "{{ hermes_home }}/profiles/manager/scripts/{{ item }}"
+    mode: "0755"
+  loop:
+    - compression-growth-governor.sh
+    - dynamic-context-length-governor.sh
+  failed_when: false
+
+# The same canonical wrappers are also kept in the shared scripts dir. That
+# copy predated the D-162 state-worktree guard; leaving it stale means a caller
+# that resolves the shared path can still author in the primary. Install the
+# canonical file to both locations so the two cannot diverge.
+- name: Install governor wrappers in the shared scripts dir (same source)
+  copy:
+    src: "{{ repo_dir }}/state/manager/scripts/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop:
+    - compression-growth-governor.sh
+    - dynamic-context-length-governor.sh
+  failed_when: false
+
+- name: Install ensure_noagent_cron.py
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/ensure_noagent_cron.py"
+    dest: "{{ item }}/ensure_noagent_cron.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+# dynamic-context-length-governor (4fbae8ad882c) is DISABLED (2026-10-13):
+# config-as-code owns model.context_length; the governor's tier-resolved
+# model detection downgraded the manager to 262144 and fought the desired
+# 1048576. It is not re-enabled here.
+- name: Ensure compression governors run as no-agent scripts (idempotent)
+  command: >-
+    python3 {{ hermes_home }}/scripts/ensure_noagent_cron.py
+    --jobs {{ cron_hermes_home }}/cron/jobs.json
+    --hermes-bin {{ hermes_bin }}
+    --job 69648c5fb509:compression-growth-governor.sh
+  register: enc
+  changed_when: "'converted' in (enc.stdout | default(''))"
+  failed_when: false
+
+- name: Record compression-governor cron mode in the status line
+  debug:
+    msg: "{{ enc.stdout | default('') }}"
+
+# ── cron liveness watchdog (2026-10-06 "claimed but not executed") ────────────
+# The one-shot av-review job was claimed at 10:06:32 and started at 10:13:58
+# behind a serial catch-up backlog; a claim that never starts must be visible.
+- name: Install cron liveness watchdog
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/cron_liveness_watchdog.py"
+    dest: "{{ item }}/cron_liveness_watchdog.py"
+    mode: "0755"
+  loop:
+    - "{{ hermes_home }}/scripts"
+    - "{{ hermes_home }}/profiles/manager/scripts"
+  failed_when: false
+
+- name: Install cron-liveness-watchdog units
+  copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop: [cron-liveness-watchdog.service, cron-liveness-watchdog.timer]
+  register: clw_units
+
+- name: Reload user systemd (cron-liveness)
+  systemd: { daemon_reload: true, scope: user }
+  when: clw_units.changed
+
+- name: Enable cron-liveness-watchdog timer
+  systemd:
+    name: cron-liveness-watchdog.timer
+    enabled: true
+    state: started
+    scope: user
+  failed_when: false
+
+- name: Install claim-guard units
+  copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop: [claim-guard.service, claim-guard.timer]
+  register: cg_guard_units
+
+- name: Reload user systemd (claim guard)
+  systemd: { daemon_reload: true, scope: user }
+  when: cg_guard_units.changed
+
+- name: Enable claim-guard timer
+  systemd:
+    name: claim-guard.timer
+    enabled: true
+    state: started
+    scope: user
+  failed_when: false

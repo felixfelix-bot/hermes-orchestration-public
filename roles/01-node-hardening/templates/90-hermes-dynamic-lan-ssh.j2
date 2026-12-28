@@ -1,0 +1,5 @@
+#!/bin/sh
+# Managed by hermes-orchestration. NetworkManager invokes this after interface
+# transitions; the reconciler independently validates address/interface policy.
+[ "$2" = "up" ] || [ "$2" = "dhcp4-change" ] || exit 0
+systemctl start hermes-dynamic-lan-ssh.service

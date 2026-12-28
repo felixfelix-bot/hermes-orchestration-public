@@ -1,0 +1,141 @@
+---
+# 64-lab-host — prepare a bare-metal host for the OpenWrt QEMU lab.
+- name: Assert a Debian-family lab host
+  assert:
+    that: ansible_os_family == "Debian"
+  when: ansible_os_family is defined
+
+- name: Install lab host packages
+  apt:
+    name:
+      - qemu-system-x86
+      - qemu-utils
+      - sshpass
+      - curl
+      - git
+      - genisoimage
+      - iptables
+      - nftables
+      - python3-venv
+      - python3-pip
+      - build-essential
+    state: present
+    update_cache: true
+  become: true
+
+# QEMU/KVM needs /dev/kvm (root:kvm 0660). A default Ubuntu user is NOT in the
+# `kvm` group, so `qemu-system-x86_64` fails with "Could not access KVM kernel
+# module: Permission denied"; the QEMU VM never starts, its serial socket never
+# appears, and the whole lab silently fails ("could not connect to serial
+# socket"). This was the fleet-wide reason the router lab never ran
+# (2026-10-06). Add the lab user to `kvm` (takes effect on the next login).
+- name: Grant the lab user KVM access (/dev/kvm)
+  user:
+    name: "{{ hermes_operator_user | default(home_dir | basename) }}"
+    groups: kvm
+    append: true
+  become: true
+  failed_when: false
+
+# Fresh Ubuntu LVM installs leave most of the VG unallocated — grow root so the
+# lab images/overlays have room.
+- name: Extend root LV when the VG has room
+  community.general.lvol:
+    vg: "{{ lab_vg }}"
+    lv: "{{ lab_root_lv }}"
+    size: "{{ lab_root_lv_size }}"
+    resizefs: true
+  become: true
+  when: lab_extend_root | bool
+  failed_when: false
+
+- name: Ensure framework source dir parent
+  file: { path: "{{ lab_src | dirname }}", state: directory, mode: "0755" }
+
+- name: Clone framework at pinned ref
+  git:
+    repo: "{{ lab_framework_repo }}"
+    dest: "{{ lab_src }}"
+    version: "{{ lab_framework_ref }}"
+    depth: 1
+    force: true
+
+# The committed framework's router-vm-smoke.sh deploys the backend via the
+# pytest conftest from an .ipk (or cross-compiles a git hash). The bare lab has
+# no .ipk, so it ran a hand-written, UNCOMMITTED local patch that deploys a raw
+# tollgate-wrt ELF inline. That hand-edit is the reason the bare znode-f lab
+# worked while everything else was broken (found 2026-10-06). Apply it as a
+# tracked patch so the working state is reproducible (upstream it when able).
+- name: Apply the inline-backend-deploy patch (idempotent)
+  ansible.builtin.shell: |
+    set -e
+    cd "{{ lab_src }}"
+    P="{{ repo_dir }}/patches/framework/router-vm-smoke-inline-deploy.patch"
+    if git apply --reverse --check "$P" >/dev/null 2>&1; then
+      echo already-applied
+    else
+      git apply "$P" && echo applied
+    fi
+  args: { executable: /bin/bash }
+  register: _lab_inline_patch
+  changed_when: "'applied' in _lab_inline_patch.stdout and 'already' not in _lab_inline_patch.stdout"
+  failed_when: false
+
+- name: Ensure cdk-mintd dir
+  file: { path: /opt/cdk-mintd, state: directory, mode: "0755" }
+  become: true
+
+- name: Install cdk-mintd (fakewallet mint for the lab)
+  get_url:
+    url: "{{ lab_cdk_mintd_url }}"
+    dest: /opt/cdk-mintd/cdk-mintd
+    mode: "0755"
+  become: true
+  when: lab_cdk_mintd_url | length > 0
+  failed_when: false
+
+- name: Prepare the Python test venv (~/.tollgate-test-venv)
+  command: bash scripts/setup-python.sh
+  args:
+    chdir: "{{ lab_src }}"
+    creates: "{{ home_dir }}/.tollgate-test-venv/bin/python"
+  register: lab_venv
+  changed_when: false
+  failed_when: false
+
+# Stage a prebuilt backend so the harness can deploy it (TOLLGATE_BINARY).
+- name: Stage lab backend artifact (URL)
+  get_url:
+    url: "{{ lab_backend_artifact }}"
+    dest: "{{ lab_dir }}/tollgate-wrt"
+    mode: "0755"
+  when: lab_backend_artifact.startswith('http')
+
+- name: Stage lab backend artifact (local path)
+  copy:
+    src: "{{ lab_backend_artifact }}"
+    dest: "{{ lab_dir }}/tollgate-wrt"
+    mode: "0755"
+  when: lab_backend_artifact and not lab_backend_artifact.startswith('http')
+
+- name: Prepare OpenWrt base image + overlays
+  command: "python3 scripts/virtual-lab.py prepare-image --host localhost --workdir {{ lab_dir }}"
+  args: { chdir: "{{ lab_src }}" }
+  register: lab_prep_img
+  changed_when: false
+  failed_when: false
+
+- name: Prepare Debian client base image + overlay + NoCloud seed
+  command: "python3 scripts/virtual-lab.py prepare-debian --host localhost --workdir {{ lab_dir }}"
+  args: { chdir: "{{ lab_src }}" }
+  register: lab_prep_deb
+  changed_when: false
+  failed_when: false
+
+- name: Lab-host summary
+  debug:
+    msg:
+      - "framework: {{ lab_src }} @ {{ lab_framework_ref }}"
+      - "prepare-image rc={{ lab_prep_img.rc }}  prepare-debian rc={{ lab_prep_deb.rc }}"
+      - "lab dir: {{ lab_dir }}"
+      - "smoke: python3 {{ lab_src }}/scripts/router-vm-smoke.sh (go/smoke)"

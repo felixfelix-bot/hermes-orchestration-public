@@ -1,0 +1,133 @@
+---
+# 98-fleet-placement — install placement/power config + fleet-health exporter.
+- name: Ensure placement/power directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ scripts_dir }}"
+    - "{{ bot_dir }}"
+    - "{{ hermes_operator_home | default(home_dir | default('/home/' ~ (ansible_user | default('root')))) }}/.config/systemd/user"
+
+- name: Install placement, power, and fleet-exporter scripts
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ scripts_dir }}/{{ item }}"
+    mode: "0755"
+  loop: "{{ fleet_placement_scripts }}"
+  register: fleet_placement_scripts_copied
+
+- name: Install placement/power/roster state for runtime consumers
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/{{ item }}"
+    dest: "{{ bot_dir }}/{{ item }}"
+    mode: "0644"
+  loop: "{{ fleet_placement_state_files }}"
+  register: fleet_placement_state_copied
+  failed_when: false
+
+- name: Load the placement registry on the controller
+  ansible.builtin.set_fact:
+    fleet_placement_doc: "{{ lookup('file', fleet_placement_source) | from_json }}"
+  changed_when: false
+
+- name: Expose placement facts for the rest of the node play
+  ansible.builtin.set_fact:
+    fleet_anchor_node: "{{ fleet_placement_doc.anchor.active }}"
+    fleet_observability_host: "{{ fleet_placement_doc.singletons.observability.active }}"
+    fleet_shared_router_host: "{{ fleet_placement_doc.singletons['shared-router'].active }}"
+    fleet_gateway_host: "{{ fleet_placement_doc.singletons['hermes-gateway'].active }}"
+    fleet_egress_dns_host: "{{ fleet_placement_doc.singletons['egress-dns'].active }}"
+    fleet_labgrid_host: "{{ fleet_placement_doc.singletons.labgrid.active }}"
+    fleet_coordinator_host: "{{ fleet_placement_doc.singletons['fleet-coordinator'].active }}"
+  changed_when: false
+
+- name: Fail closed when placement is invalid
+  ansible.builtin.command:
+    argv:
+      - python3
+      - "{{ scripts_dir }}/placement_registry.py"
+      - check
+      - --config
+      - "{{ fleet_placement_file }}"
+      - --nodes
+      - "{{ bot_dir }}/nodes.json"
+      - --roles
+      - "{{ bot_dir }}/roles.json"
+      - --router
+      - "{{ bot_dir }}/router.json"
+  changed_when: false
+  check_mode: false
+
+- name: Fail closed when power policy is invalid
+  ansible.builtin.command:
+    argv:
+      - python3
+      - "{{ scripts_dir }}/fleet_power.py"
+      - check
+      - --config
+      - "{{ fleet_power_file }}"
+      - --placement
+      - "{{ fleet_placement_file }}"
+      - --nodes
+      - "{{ bot_dir }}/nodes.json"
+  changed_when: false
+  check_mode: false
+
+- name: Assert the Signal owner matches the placement registry
+  ansible.builtin.assert:
+    that:
+      - (fleet_signal_enabled | default(false) | bool) == (inventory_hostname == fleet_gateway_host)
+    fail_msg: >-
+      inventory fleet_signal_enabled={{ fleet_signal_enabled | default(false) }}
+      disagrees with placement hermes-gateway.active={{ fleet_gateway_host }}
+      on {{ inventory_hostname }}.
+    quiet: true
+  when: fleet_placement_enforce_owner | bool
+
+- name: Install the fleet-health exporter user unit
+  ansible.builtin.template:
+    src: hermes-fleet-exporter.service.j2
+    dest: "{{ hermes_operator_home | default(home_dir | default('/home/' ~ (ansible_user | default('root')))) }}/.config/systemd/user/{{ fleet_exporter_unit_name }}"
+    mode: "0644"
+  register: fleet_exporter_unit
+
+- name: Reload user systemd (fleet exporter unit)
+  ansible.builtin.command: systemctl --user daemon-reload
+  when: fleet_exporter_unit.changed
+  changed_when: false
+  failed_when: false
+
+- name: Enable and start the fleet-health exporter on the observability host
+  ansible.builtin.systemd:
+    name: "{{ fleet_exporter_unit_name }}"
+    enabled: true
+    state: started
+    scope: user
+  when:
+    - fleet_exporter_enabled | bool
+    - inventory_hostname == fleet_observability_host
+  failed_when: false
+
+- name: Stop and disable the fleet-health exporter on non-observability hosts
+  ansible.builtin.systemd:
+    name: "{{ fleet_exporter_unit_name }}"
+    enabled: false
+    state: stopped
+    scope: user
+  when: >-
+    (not (fleet_exporter_enabled | bool))
+    or inventory_hostname != fleet_observability_host
+  failed_when: false
+
+- name: Report placement and exporter state
+  ansible.builtin.debug:
+    msg: >-
+      placement ok: anchor={{ fleet_anchor_node }}
+      observability={{ fleet_observability_host }}
+      gateway={{ fleet_gateway_host }}
+      egress={{ fleet_egress_dns_host }}
+      labgrid={{ fleet_labgrid_host }};
+      exporter={{ 'enabled' if (fleet_exporter_enabled | bool and inventory_hostname == fleet_observability_host) else 'idle' }}
+      on 127.0.0.1:{{ fleet_exporter_port }}

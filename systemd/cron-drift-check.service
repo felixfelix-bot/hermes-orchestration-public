@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily cron desired-state drift report
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/hermes-orchestration/scripts/fleet/apply_cron_desired_state.py --desired %h/hermes-orchestration/state/fleet/cron_desired_state.json --jobs %h/.hermes/profiles/manager/cron/jobs.json --check --report-only
+Environment=HOME=%h
+WorkingDirectory=%h/hermes-orchestration
+StandardOutput=journal
+StandardError=journal

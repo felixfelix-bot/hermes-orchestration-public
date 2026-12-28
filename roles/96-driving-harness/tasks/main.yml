@@ -1,0 +1,179 @@
+---
+# 96-driving-harness — driving-mode config + OpenCode/pi wrappers + A/B harness.
+# Config source of truth is the repo; no hand edits on the node.
+
+- name: Ensure harness directories exist
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ home_dir }}/.local/bin", mode: "0755" }
+    - { path: "{{ hermes_home }}/scripts", mode: "0755" }
+    - { path: "{{ hermes_home }}/profiles/manager/scripts", mode: "0755" }
+    - { path: "{{ home_dir }}/.pi/agent", mode: "0755" }
+    - { path: "{{ home_dir }}/.config/opencode/agents", mode: "0755" }
+
+- name: Install OpenCode and pi wrappers on the gateway PATH
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/manager/scripts/{{ item.src }}"
+    dest: "{{ home_dir }}/.local/bin/{{ item.dest }}"
+    mode: "0755"
+  loop:
+    - { src: hermes_opencode.py, dest: hermes-opencode }
+    - { src: hermes_pi.py, dest: hermes-pi }
+  loop_control: { label: "{{ item.dest }}" }
+
+- name: Install wrappers + driving config applier in manager scripts
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/manager/scripts/{{ item }}"
+    dest: "{{ hermes_home }}/profiles/manager/scripts/{{ item }}"
+    mode: "0755"
+  loop:
+    - hermes_opencode.py
+    - hermes_pi.py
+    - apply_driving_config.py
+
+- name: Install A/B harness and versioned task suite
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/{{ item.src }}"
+    dest: "{{ hermes_home }}/scripts/{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: scripts/eval/ab_harness.py, dest: ab_harness.py, mode: "0755" }
+    - { src: state/eval/ab_tasks.json, dest: ab_tasks.json, mode: "0644" }
+  loop_control: { label: "{{ item.dest }}" }
+
+- name: Install versioned OpenCode fleet-worker agent
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/opencode/agents/fleet-worker.md"
+    dest: "{{ home_dir }}/.config/opencode/agents/fleet-worker.md"
+    mode: "0644"
+
+# ── pi runtime (Node >= 20.6 required) ───────────────────────────────────────
+- name: Locate a Node >= 20.6 runtime for pi
+  ansible.builtin.shell: |
+    set -eu
+    for cand in \
+      "$HOME/.local/node22/bin/node" \
+      "$HOME/.local/opt/node-v22.17.0-linux-x64/bin/node" \
+      "$HOME/.local/node/node-v22.11.0-linux-x64/bin/node" \
+      "$HOME/.local/node24/bin/node" \
+      "$HOME/.local/toolchain/node-v24.11.0-linux-x64/bin/node" \
+      /usr/local/bin/node /usr/bin/node; do
+      [ -x "$cand" ] || continue
+      major="$("$cand" -p "process.versions.node.split('.')[0]" 2>/dev/null || echo 0)"
+      if [ "$major" -ge 20 ]; then
+        printf '%s\n' "$cand"
+        exit 0
+      fi
+    done
+    echo "NO_NODE20" >&2
+    exit 1
+  args: { executable: /bin/bash }
+  register: pi_node_lookup
+  changed_when: false
+  failed_when: pi_node_lookup.rc != 0
+
+- name: Set pi Node directory
+  ansible.builtin.set_fact:
+    pi_node_bin: "{{ pi_node_lookup.stdout | trim }}"
+    pi_node_dir: "{{ (pi_node_lookup.stdout | trim) | dirname }}"
+
+- name: Install pinned pi coding agent via Node 22 npm
+  ansible.builtin.shell: |
+    set -eu
+    NODE_DIR="{{ pi_node_dir }}"
+    PKG_JSON="$HOME/.local/lib/node_modules/@mariozechner/pi-coding-agent/package.json"
+    if [ -f "$PKG_JSON" ] && "$NODE_DIR/node" -e 'const p=require(process.argv[1]); process.exit(p.version===process.argv[2]?0:1)' "$PKG_JSON" "{{ pi_version }}"; then
+      echo "UP_TO_DATE"
+      exit 0
+    fi
+    NPM="$NODE_DIR/npm"
+    [ -x "$NPM" ] || NPM="$(command -v npm)"
+    PATH="$NODE_DIR:$PATH" "$NPM" install --global --prefix "$HOME/.local" \
+      --no-audit --no-fund "@mariozechner/pi-coding-agent@{{ pi_version }}"
+    echo "INSTALLED {{ pi_version }}"
+  args: { executable: /bin/bash }
+  register: pi_install
+  changed_when: "'INSTALLED' in (pi_install.stdout | default(''))"
+
+- name: Assert pi binary is present after install
+  ansible.builtin.stat:
+    path: "{{ home_dir }}/.local/bin/pi"
+  register: pi_bin_stat
+  failed_when: not pi_bin_stat.stat.exists
+  when: not ansible_check_mode
+
+- name: Deploy pi flat-router config (no provider secrets)
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/pi/agent/{{ item }}"
+    dest: "{{ home_dir }}/.pi/agent/{{ item }}"
+    mode: "0644"
+  loop:
+    - models.json
+    - settings.json
+
+# ── driving-mode config (narrow subset merge; preserves live keys) ───────────
+- name: Copy desired manager delta for the driving applier
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/config/desired/profiles/manager.delta.yaml"
+    dest: "{{ hermes_home }}/scripts/driving_manager_delta.yaml"
+    mode: "0600"
+
+- name: Copy non-secret Discord platform config for optional driving prompt
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/fleet/discord_platform.json"
+    dest: "{{ hermes_home }}/scripts/discord_platform.json"
+    mode: "0644"
+
+- name: Apply driving-mode keys to the manager profile config
+  ansible.builtin.command:
+    argv: >-
+      {{ [driving_apply_python,
+          hermes_home ~ '/profiles/manager/scripts/apply_driving_config.py',
+          '--config', hermes_home ~ '/profiles/manager/config.yaml',
+          '--desired', hermes_home ~ '/scripts/driving_manager_delta.yaml']
+         + ([('--discord-config', hermes_home ~ '/scripts/discord_platform.json')]
+            if (fleet_discord_enabled | default(false) | bool) else []) }}
+  register: driving_apply
+  changed_when: "'SET ' in (driving_apply.stdout | default(''))"
+  notify: [driving-harness-restart-gateway]
+
+- name: Verify driving-mode keys are live (read-back, no write)
+  ansible.builtin.command:
+    argv: >-
+      {{ [driving_apply_python,
+          hermes_home ~ '/profiles/manager/scripts/apply_driving_config.py',
+          '--config', hermes_home ~ '/profiles/manager/config.yaml',
+          '--desired', hermes_home ~ '/scripts/driving_manager_delta.yaml']
+         + ([('--discord-config', hermes_home ~ '/scripts/discord_platform.json')]
+            if (fleet_discord_enabled | default(false) | bool) else [])
+         + ['--check'] }}
+  changed_when: false
+
+# ── policy + skill deployment (manager skills are authority=live; be explicit)
+- name: Deploy manager SOUL policy
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/manager/SOUL.md"
+    dest: "{{ hermes_home }}/profiles/manager/SOUL.md"
+    mode: "0644"
+
+- name: Ensure autonomous-ai-agents skill dirs exist
+  ansible.builtin.file:
+    path: "{{ hermes_home }}/profiles/manager/skills/autonomous-ai-agents/{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - opencode
+    - pi
+
+- name: Deploy OpenCode and pi skills to manager profile
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/state/manager/skills/autonomous-ai-agents/{{ item.src }}/SKILL.md"
+    dest: "{{ hermes_home }}/profiles/manager/skills/autonomous-ai-agents/{{ item.src }}/SKILL.md"
+    mode: "0644"
+  loop:
+    - { src: opencode }
+    - { src: pi }
+  loop_control: { label: "{{ item.src }}" }

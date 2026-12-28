@@ -1,0 +1,24 @@
+[Unit]
+Description=MT6000 bond metrics exporter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ mt6000_exporter_user }}
+Group={{ mt6000_exporter_group }}
+Environment=HOME={{ mt6000_exporter_home }}
+Environment=MT6000_HOST=192.0.2.50.1
+Environment=MT6000_KEY={{ mt6000_exporter_key }}
+Environment=MT6000_KNOWN_HOSTS={{ mt6000_exporter_known_hosts }}
+Environment=NR7101_HOST={{ mt6000_nr7101_host }}
+Environment=NR7101_KEY={{ mt6000_nr7101_key }}
+Environment=NR7101_KNOWN_HOSTS={{ mt6000_nr7101_known_hosts }}
+Environment=EXPORTER_PORT={{ mt6000_exporter_port }}
+Environment=EXPORTER_BIND={{ mt6000_exporter_bind }}
+ExecStart=/usr/bin/python3 {{ mt6000_exporter_scripts_dir }}/mt6000_exporter.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

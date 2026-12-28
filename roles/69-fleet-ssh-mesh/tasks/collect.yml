@@ -1,0 +1,21 @@
+---
+# Phase 1 — ensure each node has its per-node identity and publish the pubkey.
+
+- name: Ensure the fleet SSH directory exists
+  ansible.builtin.file:
+    path: "{{ home_dir }}/.ssh"
+    state: directory
+    mode: "0700"
+
+- name: Generate the per-node fleet SSH identity (if absent)
+  ansible.builtin.command: >-
+    ssh-keygen -t ed25519 -N '' -C {{ fleet_node | default(inventory_hostname) }}@fleet
+    -f {{ home_dir }}/.ssh/{{ fleet_node_key }}
+  args:
+    creates: "{{ home_dir }}/.ssh/{{ fleet_node_key }}"
+  changed_when: true
+
+- name: Read the per-node fleet pubkey
+  ansible.builtin.slurp:
+    src: "{{ home_dir }}/.ssh/{{ fleet_node_key }}.pub"
+  register: mesh_pub

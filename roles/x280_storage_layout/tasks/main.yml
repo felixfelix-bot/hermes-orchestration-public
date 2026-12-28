@@ -1,0 +1,68 @@
+---
+# node-f_storage_layout — post-migration guard for the root→/data relocation.
+#
+# The migration itself is one-shot (scripts/fleet/node-f_storage_relocate.sh).
+# This role makes the RESULT declarative: it asserts the /data store exists,
+# keeps the two symlinks, and keeps the four bind mounts active + in fstab.
+# It never copies data and never replaces a real directory with a symlink.
+#
+# Run: ansible-playbook -i inventory.ini playbook-node-f-storage.yml
+- name: Assert the /data storage roots exist (do not create empty mounts)
+  ansible.builtin.stat:
+    path: "/data/storage/{{ item }}"
+  loop:
+    - reports
+    - gopath-local
+    - android-sdk
+    - toolchains
+    - rescue-usb
+    - hermes-backups
+  register: node-f_store
+  failed_when: not node-f_store.stat.exists
+
+- name: Keep the symlinked trees
+  ansible.builtin.file:
+    src: "/data/storage/{{ item.name }}"
+    dest: "{{ item.dest }}"
+    state: link
+    force: false
+  loop:
+    - { name: reports, dest: "{{ home_dir }}/reports" }
+    - { name: rescue-usb, dest: "{{ home_dir }}/rescue-usb" }
+  loop_control:
+    label: "{{ item.dest }}"
+
+- name: Keep the bind-mount fstab entries
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    line: "/data/storage/{{ item.name }} {{ item.dest }} none bind,nofail,x-systemd.requires-mounts-for=/data 0 0"
+    state: present
+  loop:
+    - { name: gopath-local, dest: "{{ home_dir }}/gopath-local" }
+    - { name: android-sdk, dest: "{{ home_dir }}/android-sdk" }
+    - { name: toolchains, dest: "{{ home_dir }}/toolchains" }
+    - { name: hermes-backups, dest: "{{ home_dir }}/.hermes/backups" }
+  loop_control:
+    label: "{{ item.dest }}"
+  become: true
+
+- name: Check whether each bind mount is active
+  ansible.builtin.command: "mountpoint -q {{ item.dest }}"
+  loop:
+    - { name: gopath-local, dest: "{{ home_dir }}/gopath-local" }
+    - { name: android-sdk, dest: "{{ home_dir }}/android-sdk" }
+    - { name: toolchains, dest: "{{ home_dir }}/toolchains" }
+    - { name: hermes-backups, dest: "{{ home_dir }}/.hermes/backups" }
+  register: node-f_bind
+  changed_when: false
+  failed_when: false
+  loop_control:
+    label: "{{ item.dest }}"
+
+- name: Activate any missing bind mount
+  ansible.builtin.command: "mount --bind /data/storage/{{ item.item.name }} {{ item.item.dest }}"
+  loop: "{{ node-f_bind.results }}"
+  when: item.rc != 0
+  become: true
+  loop_control:
+    label: "{{ item.item.dest }}"

@@ -1,0 +1,6 @@
+[Unit]
+Description=Evaluate the Buzz reliability gate (ADR-015)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/scripts/buzz_reliability.py status

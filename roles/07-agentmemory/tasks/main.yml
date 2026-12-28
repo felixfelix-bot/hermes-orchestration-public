@@ -1,0 +1,110 @@
+---
+# 07-agentmemory — persistent memory server for AI coding agents.
+# Installs agentmemory (npm) but does NOT activate it. The server stays
+# stopped, MCP stays disconnected, and Hermes memory provider stays default.
+#
+# To activate when ready:
+#   1. ~/.hermes/scripts/agentmemory_activate.sh
+#   2. Restart Hermes gateway
+#   3. hermes memory status (verify provider active)
+#
+# See: docs/PLAN-graphify-integration.md section "Agentmemory"
+
+# ── install agentmemory via npm (global) ────────────────────────────────────
+
+- name: Check if agentmemory is installed
+  command: which agentmemory
+  register: am_check
+  changed_when: false
+  failed_when: false
+
+- name: Ensure npm user-local prefix is set (avoids EACCES on /usr/local)
+  command: npm config set prefix "{{ home_dir }}/.local"
+  changed_when: false
+
+- name: Install agentmemory (npm global, user-local prefix)
+  command: npm install -g @agentmemory/agentmemory
+  environment:
+    CI: "1"
+  when: am_check.rc != 0
+  async: 180
+  poll: 15
+
+- name: Verify agentmemory installed
+  command: agentmemory --version
+  register: am_version
+  changed_when: false
+
+# ── create activation/deactivation scripts ──────────────────────────────────
+
+- name: Install agentmemory_activate.sh
+  copy:
+    src: agentmemory_activate.sh
+    dest: "{{ scripts_dir }}/agentmemory_activate.sh"
+    mode: "0755"
+
+- name: Install agentmemory_deactivate.sh
+  copy:
+    src: agentmemory_deactivate.sh
+    dest: "{{ scripts_dir }}/agentmemory_deactivate.sh"
+    mode: "0755"
+
+# ── create systemd user service (installed but DISABLED) ─────────────────────
+
+- name: Create agentmemory systemd user service (disabled)
+  copy:
+    dest: "{{ home_dir }}/.config/systemd/user/agentmemory.service"
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=AgentMemory persistent memory server
+      After=network.target
+
+      [Service]
+      Type=simple
+      ExecStart=agentmemory
+      Restart=on-failure
+      RestartSec=10
+      Environment=NODE_ENV=production
+
+      [Install]
+      WantedBy=default.target
+
+- name: Systemd daemon-reload (pick up new unit)
+  command: systemctl --user daemon-reload
+  changed_when: false
+
+# NOTE: We deliberately do NOT enable or start the service.
+# The user activates it manually via agentmemory_activate.sh
+
+# ── create .agentmemory directory + README ──────────────────────────────────
+
+- name: Create .agentmemory directory
+  file:
+    path: "{{ home_dir }}/.agentmemory"
+    state: directory
+    mode: "0755"
+
+- name: Create agentmemory README
+  copy:
+    dest: "{{ home_dir }}/.agentmemory/README.md"
+    mode: "0644"
+    content: |
+      AgentMemory — NOT YET ACTIVATED
+
+      Server is NOT running. MCP is NOT connected to Hermes.
+
+      To activate: ~/.hermes/scripts/agentmemory_activate.sh
+      To deactivate: ~/.hermes/scripts/agentmemory_deactivate.sh
+
+      Ports: 3111=REST, 3112=streams, 3113=viewer, 49134=engine
+
+# ── status ──────────────────────────────────────────────────────────────────
+
+- name: Agentmemory status
+  debug:
+    msg: >-
+      Agentmemory {{ am_version.stdout | default('installed') }} — INSTALLED BUT NOT ACTIVE.
+      Server: stopped. MCP: disconnected. Memory provider: default (built-in).
+      To activate: run agentmemory_activate.sh
+      Systemd unit: agentmemory.service (installed, not enabled).

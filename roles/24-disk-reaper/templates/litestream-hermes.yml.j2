@@ -1,0 +1,10 @@
+# Rendered by role 24-disk-reaper (tasks/litestream-replication.yml). Do not edit.
+# Hermes control-plane continuous SQLite replication (A5).
+# Replica: local directory on /data; the restic control-plane backup and the
+# SSD copy pick up the staged DBs separately. Do not point at the live DBs.
+dbs:
+{% for db in litestream_dbs %}
+  - path: {{ db.path }}
+    replica:
+      path: {{ db.replica }}
+{% endfor %}

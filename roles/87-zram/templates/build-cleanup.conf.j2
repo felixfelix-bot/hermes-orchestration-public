@@ -1,0 +1,6 @@
+# Managed by Ansible (roles/87-zram) — do not edit by hand.
+#
+# One line only: defining the same path twice makes systemd-tmpfiles drop the
+# later rule. Type "d" both creates the directory and removes contents older
+# than the given age.
+d {{ memory_build_root }} 1777 root root {{ memory_build_age_days }}d

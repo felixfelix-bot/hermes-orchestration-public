@@ -1,0 +1,61 @@
+---
+# 59-dispatch-health — role defaults.
+#
+# ── Cross-node dispatch-claim guard (DEFAULT OFF) ───────────────────────────
+# When true, the gateway drop-in also exports KANBAN_SPAWN_CLAIM_CMD, making
+# the agent call `kanban_git.py claim <board> <task_id> --node <node>` before
+# it spawns a worker. That is a COURTESY cross-node double-claim check only —
+# the SQLite DB already serialises claims (claim_lock / claim_expires /
+# worker_pid + crashed-claim reclaim).
+#
+# It stays OFF until the agent-side fix is deployed: with the variable set,
+# `hermes_cli/kanban_db.py:_cross_node_claim_allows` raises
+# `TypeError: replace() argument 2 must be str, not None` (the dispatcher calls
+# it with board=None), so every dispatch tick claims a card and dies before
+# spawning it — cards stick in `running` with dead pids and the whole board
+# (plus every dispatch-driven cron) starves on the node.
+# See DECISIONS.md D-174 and roles/59-dispatch-health/README.md.
+#
+# Re-enabling is a one-flag converge, per node or fleet-wide:
+#   * per node   — `fleet_dispatch_claim_guard=true` on the host line in
+#                  inventory.ini, or in a group_vars file for that host/group;
+#   * fleet-wide — flip this default to true.
+# Only do it after the hermes-agent fix (kanban card "FLEET DISPATCH OUTAGE:
+# cross-node claim guard raises TypeError(board=None)") is merged AND deployed.
+fleet_dispatch_claim_guard: false
+
+# deferred_continuation_ticks — arm the per-profile `urgency-continuation-tick`
+# cron (*/10, no-agent) that gives `urgency defer|batch` cards a durable,
+# scheduled continuation. The job is registered into `{{ hermes_home }}` (the
+# node's OWN profile), never into `{{ cron_hermes_home }}` when that is another
+# profile: cross-profile scheduling needs the operator's explicit say-so.
+# Set false on a node that must not own the job (the role then leaves the store
+# untouched and the converge stays green).
+deferred_continuation_ticks: true
+
+# 59-dispatch-health defaults (D-166).
+# hermes_fleet_cap — HERMES_FLEET_CAP for the crash-wrapper admission gate.
+#   4 (the historical default) is too many heavy workers for a 4-core node;
+#   declare 3 per host in inventory where the node is small.
+hermes_fleet_cap: 4
+# hermes_oom_protect — OOMScoreAdjust=-500 on the gateway + inference proxy so
+#   the router loses the OOM race last, not first (D-166).
+hermes_oom_protect: true
+
+# ── 2026-10-08 host-pressure hardening ──────────────────────────────────────
+# Host memory/IO contention masqueraded as provider failures (HTTP 503
+# all-providers-exhausted, 3600s timeouts) and a transient sqlite SystemError
+# that aborted turns. Make the box throttle/reclaim instead of thrash.
+# See docs/RUNBOOK-host-pressure-tuning.md.
+hermes_gateway_memory_swap_max: "2G"
+hermes_scheduler_memory_high: "1G"
+hermes_scheduler_memory_max: "1500M"
+# user-<uid>.slice ceiling (soft MemoryHigh + bounded swap). Set
+# hermes_user_slice_memory_high: "" to skip on a node.
+hermes_user_slice: "user-1001.slice"
+hermes_user_slice_memory_high: "5G"
+hermes_user_slice_memory_swap_max: "6G"
+# Local R library (avoids reading GO.db over the node-b sshfs). Empty src = off;
+# set per host (see host_vars/node-a.yml).
+r_libs_local_src: ""
+r_libs_local_dir: "{{ home_dir }}/.local/lib/R/4.5"

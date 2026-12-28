@@ -1,0 +1,66 @@
+---
+# 03-fips-mesh — private FIPS mesh as the fleet transport (Phase R).
+#
+# FIPS is the fleet mesh (ADR-018): identity is self-generated, membership is a
+# static peer roster + strict npub ACL, and public Nostr discovery is pinned OFF.
+# This role is data-driven (state/fleet/fips.json + state/fleet/nodes.json) so a
+# new laptop joins by adding one line of data, never a new playbook (ADR-012).
+#
+# Rollout is operator-gated; canary first. See docs/PLAN-hotfix-to-iac-and-dispatch.md
+# Phase R and docs/RUNBOOK-fips-mesh.md.
+fips_version: "0.5.3"
+fips_deb_url: "https://github.com/jmcorgan/fips/releases/download/v{{ fips_version }}/fips_{{ fips_version }}_amd64.deb"
+# sha256 of fips_0.5.3_amd64.deb, cross-checked against the release's own
+# checksums-linux.txt (6edd18e6...). 0.5.1 was 5ac8a8d1....
+fips_deb_sha256: "6edd18e67c4f4c47d9d8c7366aacc6505d11df79c1c4b1b1d63246fa66e3e8a3"
+# Use /var/tmp, not /tmp: some nodes have a small tmpfs /tmp that can be full.
+fips_deb_path: "/var/tmp/fips_{{ fips_version }}_amd64.deb"
+
+fips_enabled: true
+
+# Inbound services on the fips0 mesh interface. Fleet nodes open SSH + management
+# ports (role drop-ins). Non-fleet peers (the operator laptop T14) set this FALSE:
+# they are egress-only — the fleet must never be able to reach them. With ingress
+# disabled the fips.nft baseline default-denies fips0 inbound.
+fips_allow_mesh_ingress: true
+
+# Transport ports. 2121/udp must be reachable on the LAN for rendezvous pairing.
+fips_udp_port: 2121
+fips_tcp_enabled: true
+fips_tcp_port: 8443
+
+# Private LAN rendezvous scope: nodes with a different scope never cross-feed.
+fips_scope: "hermes-fleet"
+
+# fips-dns responder + systemd-resolved wiring for the `.fips` domain.
+# Bind the IPv6 loopback: the upstream fips-dns-setup helper's preferred
+# global-drop-in backend hardcodes DNS=[::1]:5354, and a daemon bound on
+# 127.0.0.1 leaves that route dead (ECONNREFUSED, so `.fips` names never
+# resolve — observed on node-c as node-a.fips NO_DNS).
+fips_dns_addr: "::1"
+fips_dns_port: 5354
+
+fips_dir: "/etc/fips"
+# Resolve the repo root from the role path so the role works no matter where the
+# calling playbook lives (repo root, a worktree, or an ad-hoc play).
+fips_repo_root: "{{ role_path | dirname | dirname }}"
+fips_nodes_file: "{{ fips_repo_root }}/state/fleet/nodes.json"
+fips_roster_file: "{{ fips_repo_root }}/state/fleet/fips.json"
+
+# UDP socket buffers (the daemon defaults to 2 MiB; the host sysctl must allow it).
+fips_udp_rmem: 2097152
+fips_udp_wmem: 2097152
+
+fips_add_user_to_group: true
+
+# Convergence gate: wait until at least one configured peer authenticates.
+# Set false for a node's FIRST apply (its npub is not yet in the peers' ACLs).
+fips_validate: true
+fips_wait_peers_retries: 30
+fips_wait_peers_delay: 2
+
+# Render .fips SSH aliases (Host <id> -> <id>.fips) into ~/.ssh/config so every
+# member can `ssh <node>` over the private mesh. Identity default is the per-node
+# fleet key; override for non-fleet mesh peers (e.g. the operator laptop).
+fips_ssh_aliases_enabled: true
+fips_ssh_alias_identity: "~/.ssh/id_fleet"

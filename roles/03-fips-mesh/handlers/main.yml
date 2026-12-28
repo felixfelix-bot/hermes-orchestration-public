@@ -1,0 +1,19 @@
+---
+- name: Restart fips
+  ansible.builtin.systemd:
+    name: fips
+    state: restarted
+  become: true
+
+- name: Reload fips firewall
+  ansible.builtin.systemd:
+    name: fips-firewall
+    state: reloaded
+  failed_when: false
+  become: true
+
+- name: Restart systemd-resolved
+  ansible.builtin.systemd:
+    name: systemd-resolved
+    state: restarted
+  become: true

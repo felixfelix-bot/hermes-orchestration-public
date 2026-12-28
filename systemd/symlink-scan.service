@@ -1,0 +1,10 @@
+[Unit]
+Description=Scan for home symlinks into the offload mount (advisory until migrated)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/scripts/symlink_scan.py
+Environment=HOME=%h
+StandardOutput=journal
+StandardError=journal

@@ -1,0 +1,16 @@
+---
+- name: netplan apply
+  ansible.builtin.command: netplan apply
+  become: true
+
+# netplan apply flushes routes; the oneshot pin does not re-run by itself.
+- name: restart node-f peer pin
+  ansible.builtin.systemd:
+    name: node-f-route.service
+    state: restarted
+  become: true
+
+- name: node-f daemon-reload
+  ansible.builtin.systemd:
+    daemon_reload: true
+  become: true

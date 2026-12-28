@@ -1,0 +1,46 @@
+---
+# 91-mt6000-fips — manage the MT6000's device-local FIPS daemon/config.
+#
+# The MT6000 is an OpenWrt host (no Python): this role uses `raw` shell only.
+# It is read-only by default. `mt6000_fips_apply=true` is an explicit operator
+# decision; the service and the config are gated separately.
+#
+# Why (2026-12-12): FIPS 0.5.3 grows to ~600 MB on this mesh and OOMs a 1 GB
+# router. The fleet standard is leaf-only + conservative limits, and the
+# router must not run a full routing/gateway node. The config template also
+# preserves the device identity (persistent key, no inline nsec).
+mt6000_fips_apply: false
+mt6000_fips_apply_config: true
+mt6000_fips_apply_service: true
+
+# Service state after apply. false = stop + disable (the safe 1 GB default).
+mt6000_fips_enabled: false
+
+# Leaf-only policy for the router.
+mt6000_fips_leaf_only: true
+mt6000_fips_tun_enabled: false
+mt6000_fips_dns_enabled: false
+mt6000_fips_lan_rendezvous: false
+mt6000_fips_scope: "hermes-fleet"
+mt6000_fips_udp_port: 2121
+mt6000_fips_dns_addr: "::1"
+mt6000_fips_dns_port: 5354
+
+# Conservative caps: the daemon's defaults (1024 sessions, 128 peers) are
+# sized for a server, not a 1 GB router. The session table is ~6.6 KB/entry.
+mt6000_fips_limits:
+  max_connections: 32
+  max_peers: 4
+  max_links: 8
+  max_pending_inbound: 32
+  max_sessions: 32
+mt6000_fips_rekey:
+  after_secs: 600
+  after_messages: 1000000
+
+# Static peers. Populate from the live preflight before enabling the config;
+# an empty list renders `peers: []` and is refused for a config apply.
+mt6000_fips_peers: []
+
+mt6000_fips_config_path: /etc/fips/fips.yaml
+mt6000_fips_service: fips

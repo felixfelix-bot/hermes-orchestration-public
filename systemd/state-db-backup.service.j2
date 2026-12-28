@@ -1,0 +1,12 @@
+[Unit]
+Description=Hermes manager state.db compressed backup
+Documentation=file://%h/hermes-orchestration/docs/PLAN-disk-budget-iac.md
+
+[Service]
+Type=oneshot
+Environment=HOME=%h
+Environment=PATH=%h/.hermes/hermes-agent/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Online backup + zstd + byte-capped retention. Unlike the full-copy snapshot
+# job this one is sized for the multi-GB manager DB: it refuses to run without
+# headroom and never keeps more than state_db_backup_max_bytes locally.
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/state_db_backup.py --db %h/.hermes/profiles/manager/state.db --dest {{ state_db_backup_dest }} {% if state_db_backup_exclude_fts | bool %}--exclude-fts {% endif %}--keep-daily {{ state_db_backup_keep_daily }} --keep-weekly {{ state_db_backup_keep_weekly }} --max-bytes {{ state_db_backup_max_bytes }} --min-free-gb {{ state_db_backup_min_free_gb }}{% if fleet_external_store | default(false) | bool %} --require-mount{% endif %} --json

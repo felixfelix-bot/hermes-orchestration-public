@@ -1,0 +1,122 @@
+---
+# 50-router-ha — install the shared-router HA machinery (ADR-014).
+# Does nothing unless router_ha_shared_enabled is true (safe default).
+
+- name: Ensure config + scripts dirs
+  file: { path: "{{ item }}", state: directory, mode: "0755" }
+  loop: ["{{ hermes_home }}/scripts", "{{ hermes_operator_home | default('/home/' + hermes_operator_user) }}/.config/systemd/user", "{{ hermes_operator_home | default('/home/' + hermes_operator_user) }}/.config"]
+  when: router_ha_shared_enabled | bool
+
+- name: Install socat (forwarder)
+  apt: { name: socat, state: present, update_cache: true }
+  become: true
+  when: router_ha_shared_enabled | bool
+
+- name: Install router_lease
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/router_lease.py"
+    dest: "{{ hermes_home }}/scripts/router_lease.py"
+    mode: "0755"
+  when: router_ha_shared_enabled | bool
+
+# SECURITY (audit 2026-12-04 C2): router-forward.service is no longer socat — it
+# runs the token-injecting relay, so the relay must be present wherever the unit
+# is installed. The token file is the same one roles 16/17 use.
+- name: Install the mesh relay (token-injecting forwarder)
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/router_mesh_relay.py"
+    dest: "{{ scripts_dir }}/router_mesh_relay.py"
+    mode: "0755"
+  when: router_ha_shared_enabled | bool
+
+- name: Ensure the router token path exists
+  file:
+    path: "{{ router_ha_token_file | dirname }}"
+    state: directory
+    mode: "0755"
+  when: router_ha_shared_enabled | bool
+
+- name: Install the operator-pinned router token (when provided)
+  copy:
+    content: "{{ router_ha_token }}\n"
+    dest: "{{ router_ha_token_file }}"
+    mode: "0600"
+  no_log: true
+  when: router_ha_shared_enabled | bool and router_ha_token | length > 0
+
+- name: Mint the router token on the first converge (never overwrites)
+  # Only reachable when this role is used WITHOUT role 17 (the two are mutually
+  # exclusive by design: role 17 owns the FIPS share, role 50 owns NetBird shared
+  # mode). It mints on the pinned leader only, never per node — a second
+  # authority would 401 the mesh.
+  shell: >-
+    umask 077;
+    if [ ! -s {{ router_ha_token_file }} ]; then
+      openssl rand -hex -out {{ router_ha_token_file }} 32;
+    fi;
+    chmod 600 {{ router_ha_token_file }}
+  args:
+    creates: "{{ router_ha_token_file }}"
+  no_log: true
+  when:
+    - router_ha_shared_enabled | bool
+    - router_ha_token | length == 0
+    - inventory_hostname == router_ha_leader
+    - not ansible_check_mode
+
+- name: Write the shared-router env (mesh bind)
+  copy:
+    dest: "{{ hermes_operator_home | default('/home/' + hermes_operator_user) }}/.config/router-shared.env"
+    mode: "0600"
+    content: |
+      ZAI_PROXY_HOST={{ router_ha_netbird_ip }}
+      PORT={{ router_ha_port }}
+  when: router_ha_shared_enabled | bool
+
+- name: Install router-ha units
+  copy:
+    src: "{{ repo_dir }}/systemd/{{ item }}"
+    dest: "{{ hermes_operator_home | default('/home/' + hermes_operator_user) }}/.config/systemd/user/{{ item }}"
+    mode: "0644"
+  loop:
+    - zai-proxy-shared.service
+    - router-forward.service
+    - router-ha-watch.service
+    - router-ha-watch.timer
+  register: router_ha_units
+  when: router_ha_shared_enabled | bool
+
+- name: Reload user systemd
+  systemd: { daemon_reload: true, scope: user }
+  when: router_ha_shared_enabled | bool and (router_ha_units.changed | default(false))
+
+# Shared mode: the local proxy yields to the lease-managed shared proxy/forwarder.
+- name: Stop + disable the local zai-proxy (shared mode)
+  systemd: { name: zai-proxy.service, enabled: false, state: stopped, scope: user }
+  failed_when: false
+  when: router_ha_shared_enabled | bool
+
+- name: Enable + start the router lease watcher
+  systemd:
+    name: router-ha-watch.timer
+    enabled: true
+    state: started
+    scope: user
+  when: router_ha_shared_enabled | bool
+
+- name: Seed the lease now (best-effort)
+  command: "{{ hermes_home }}/scripts/router_lease.py apply"
+  changed_when: false
+  failed_when: false
+  when: router_ha_shared_enabled | bool
+
+- name: Router-HA status
+  command: "{{ hermes_home }}/scripts/router_lease.py status"
+  register: router_status
+  changed_when: false
+  failed_when: false
+  when: router_ha_shared_enabled | bool
+
+- name: Report
+  debug:
+    msg: "{{ 'router_ha disabled' if not (router_ha_shared_enabled | bool) else (router_status.stdout | default('n/a')) }}"

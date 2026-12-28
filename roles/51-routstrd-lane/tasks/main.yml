@@ -1,0 +1,321 @@
+---
+# 51-routstrd-lane — the routstrd buy lane (127.0.0.1:8008) as a managed, boot-
+# enabled user service, plus the funding-guard cron restored as config-as-code.
+#
+# Rationale for every variable, the service-type choice and the mount pinning
+# lives in defaults/main.yml; the "what is deliberately NOT restored" list lives
+# in README.md. Nothing here starts a second instance: the unit's ExecStartPre
+# guard fails the start if a stray already holds the port.
+
+# --------------------------------------------------------------------------
+# 1. Resolve the toolchain + the mount behind ~/.bun (never guessed)
+# --------------------------------------------------------------------------
+# ~/.bun is a symlink into an autofs/sshfs mount, and both the bun binary and
+# the routstrd package resolve there. `check_mode: false` on purpose: this is a
+# pure read (readlink/findmnt), and the rendered unit must be correct during a
+# --check run too (deploy.sh always checks before applying).
+- name: Probe the toolchain backing ~/.bun (readlink -f + findmnt)
+  ansible.builtin.shell:
+    cmd: |
+      set -u
+      real="$(readlink -f {{ routstrd_lane_bun_home }} 2>/dev/null || true)"
+      mount=""
+      if [ -n "$real" ] && [ -d "$real" ]; then
+        mount="$(findmnt -no TARGET -T "$real" 2>/dev/null | head -n1 || true)"
+        # "/" means the toolchain is NOT on its own mount: pin nothing extra and
+        # let the real dir stand in (systemd walks up to the covering mount).
+        [ "$mount" = "/" ] && mount=""
+      fi
+      bin="$(readlink -f {{ routstrd_lane_bun_home }}/bin/bun 2>/dev/null || true)"
+      entry=""
+      cli="$(readlink -f {{ routstrd_lane_bun_home }}/bin/routstrd 2>/dev/null || true)"
+      if [ -n "$cli" ]; then
+        entry="${cli%/dist/index.js}/dist/daemon/index.js"
+        [ -f "$entry" ] || entry=""
+      fi
+      printf 'real=%s\nmount=%s\nbin=%s\nentry=%s\n' "$real" "$mount" "$bin" "$entry"
+  args:
+    executable: /bin/bash
+  register: routstrd_lane_probe
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Collect the probe key=value pairs
+  ansible.builtin.set_fact:
+    routstrd_lane_probe_map: >-
+      {{ routstrd_lane_probe_map | default({})
+         | combine({item.split('=', 1)[0]: item.split('=', 1)[1]}) }}
+  loop: "{{ routstrd_lane_probe.stdout_lines | default([]) }}"
+  when: "'=' in item"
+
+# The _fallback values in defaults/main.yml are used ONLY when resolution fails
+# (e.g. the mount is down at converge time), so a converge never dies on it.
+- name: Pin the resolved toolchain + mount paths
+  ansible.builtin.set_fact:
+    routstrd_lane_bun_real: >-
+      {{ ((routstrd_lane_probe_map | default({})).real | default('', true)) or routstrd_lane_bun_home }}
+    routstrd_lane_bun_mount: >-
+      {{ ((routstrd_lane_probe_map | default({})).mount | default('', true))
+         or ((routstrd_lane_probe_map | default({})).real | default('', true))
+         or routstrd_lane_mount_fallback }}
+    routstrd_lane_bun_bin: >-
+      {{ ((routstrd_lane_probe_map | default({})).bin | default('', true)) or routstrd_lane_bun_bin_fallback }}
+    routstrd_lane_daemon_entry: >-
+      {{ ((routstrd_lane_probe_map | default({})).entry | default('', true)) or routstrd_lane_daemon_entry_fallback }}
+
+- name: Show the pinned lane paths (evidence for the deploy log)
+  ansible.builtin.debug:
+    msg:
+      - "home          = {{ routstrd_lane_home }}"
+      - "~/.bun        -> {{ routstrd_lane_bun_real }}"
+      - "mount pinned  = {{ routstrd_lane_bun_mount }}"
+      - "bun           = {{ routstrd_lane_bun_bin }}"
+      - "daemon entry  = {{ routstrd_lane_daemon_entry }}"
+      - "wallet        = {{ routstrd_lane_wallet_dir }}"
+
+# --------------------------------------------------------------------------
+# 2. Per-node gate — only nodes that actually have the lane run it
+# --------------------------------------------------------------------------
+- name: Stat the lane's runtime pieces (also the per-node gate)
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ routstrd_lane_daemon_entry }}"
+    - "{{ routstrd_lane_bun_bin }}"
+    - "{{ routstrd_lane_config_dir }}/config.json"
+  register: routstrd_lane_stat
+  changed_when: false
+  failed_when: false
+
+- name: Decide whether this node hosts the buy lane
+  ansible.builtin.set_fact:
+    routstrd_lane_present: >-
+      {{ (routstrd_lane_stat.results | default([]) | length) > 0
+         and (routstrd_lane_stat.results | selectattr('stat.exists') | list | length)
+             == (routstrd_lane_stat.results | length) }}
+    routstrd_lane_active: >-
+      {{ routstrd_lane_enabled | bool
+         and (routstrd_lane_stat.results | default([]) | length) > 0
+         and (routstrd_lane_stat.results | selectattr('stat.exists') | list | length)
+             == (routstrd_lane_stat.results | length) }}
+
+- name: Note a node that does not host the lane (no-op, not a failure)
+  ansible.builtin.debug:
+    msg: >-
+      routstrd buy lane not present on this node (daemon/bin/config missing) —
+      skipping the unit and the funding guard. Nothing to do.
+  when: not routstrd_lane_active
+
+# --------------------------------------------------------------------------
+# 3. The managed service (user systemd, like zai_proxy)
+# --------------------------------------------------------------------------
+- name: Ensure the user systemd unit dir exists
+  ansible.builtin.file:
+    path: "{{ routstrd_lane_user_systemd_dir }}"
+    state: directory
+    mode: "0755"
+  when: routstrd_lane_active
+
+- name: Ensure the pinned wallet dir exists (0600-class, owner only)
+  ansible.builtin.file:
+    path: "{{ routstrd_lane_wallet_dir }}"
+    state: directory
+    mode: "0700"
+  when: routstrd_lane_active
+
+- name: Install the single-instance lane guard
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/fleet/routstrd_lane_guard.sh"
+    dest: "{{ routstrd_lane_guard_script }}"
+    mode: "0755"
+  when: routstrd_lane_active
+
+- name: Render the routstrd buy-lane unit (user systemd)
+  ansible.builtin.template:
+    src: routstrd.service.j2
+    dest: "{{ routstrd_lane_user_systemd_dir }}/{{ routstrd_lane_service }}"
+    mode: "0644"
+  when: routstrd_lane_active
+  notify: routstrd-lane-reload
+
+# Reload before enable/start so a changed unit file takes effect in THIS run
+# (role 29 does the same with an explicit flush before its verification).
+- name: Apply pending lane unit changes now
+  ansible.builtin.meta: flush_handlers
+
+# Self-heal: a stray routstrd daemon (historically started by a cron that
+# bypassed the unit) holds the lane port, so the managed start's ExecStartPre
+# guard fails and the deploy aborts. Reclaim it first — the guard only kills a
+# process whose cmdline IS the routstrd daemon entrypoint, so this can never
+# terminate an unrelated process. Skipped in check mode.
+- name: Reclaim a stray routstrd lane holder before starting the managed unit
+  ansible.builtin.command:
+    cmd: >-
+      {{ routstrd_lane_guard_script }} --reclaim --port {{ routstrd_lane_port }}
+      --service {{ routstrd_lane_service }}
+  register: routstrd_lane_reclaim
+  changed_when: "'reclaimed' in (routstrd_lane_reclaim.stdout | default(''))"
+  failed_when: false
+  check_mode: false
+  when:
+    - routstrd_lane_active
+    - routstrd_lane_manage_service | bool
+    - not ansible_check_mode
+
+- name: Enable + start the routstrd buy lane (boot-enabled, Restart=always)
+  ansible.builtin.systemd:
+    name: "{{ routstrd_lane_service }}"
+    scope: user
+    enabled: true
+    state: started
+    daemon_reload: true
+  register: routstrd_lane_unit
+  when:
+    - routstrd_lane_active
+    - routstrd_lane_manage_service | bool
+  failed_when: false
+
+# Normalised once so every later task can read the state without tripping over
+# an undefined variable when the systemd task was skipped (test sandboxes, or a
+# node that does not host the lane).
+- name: Normalise the lane unit state
+  ansible.builtin.set_fact:
+    routstrd_lane_state: >-
+      {{ ((routstrd_lane_unit | default({})).status | default({})).ActiveState
+         | default('unknown') }}
+
+# A user unit is only boot-started with linger enabled. Without it the lane comes
+# back only after the next interactive login — i.e. "comes back by itself after a
+# reboot" would be silently false. Same shape as role 30 (needs sudo; the gateway
+# normally enabled it already).
+- name: Check linger status (no sudo)
+  ansible.builtin.command:
+    cmd: "loginctl show-user {{ hermes_operator_user | default(lookup('env', 'USER')) }} --property=Linger"
+  register: routstrd_lane_linger
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - routstrd_lane_active
+    - routstrd_lane_manage_service | bool
+
+- name: Enable linger so the lane starts at boot (needs sudo)
+  ansible.builtin.command:
+    cmd: "loginctl enable-linger {{ hermes_operator_user | default(lookup('env', 'USER')) }}"
+  become: true
+  when:
+    - routstrd_lane_active
+    - routstrd_lane_manage_service | bool
+    - "'Linger=yes' not in (routstrd_lane_linger.stdout | default(''))"
+  changed_when: false
+  failed_when: false
+
+# When the unit did not come up, ask the guard WHY (its diagnosis names the pid,
+# the cgroup and the remediation) instead of reporting a bare ansible failure.
+- name: Diagnose a lane that did not come up
+  ansible.builtin.command:
+    cmd: >-
+      {{ routstrd_lane_guard_script }} --check --port {{ routstrd_lane_port }}
+      --service {{ routstrd_lane_service }}
+  register: routstrd_lane_guard_check
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - routstrd_lane_active
+    - routstrd_lane_manage_service | bool
+    - routstrd_lane_state != 'active'
+
+# Deploy-time guarantee: the lane is UP, or the deploy fails with the reason.
+# Skipped in check mode (a --check run must not report a service it deliberately
+# did not start as a failure).
+- name: Assert the routstrd buy lane is active (deploy-time guarantee)
+  ansible.builtin.assert:
+    that:
+      - routstrd_lane_state == 'active'
+    fail_msg: >-
+      routstrd buy lane is {{ routstrd_lane_state }}
+      on {{ routstrd_lane_host }}:{{ routstrd_lane_port }}.
+      {{ routstrd_lane_guard_check.stderr | default('') }}
+      {{ routstrd_lane_guard_check.stdout | default('') }}
+      If the diagnosis above names a stray holder, reclaim it with:
+      {{ routstrd_lane_guard_script }} --reclaim --port {{ routstrd_lane_port }}
+    success_msg: "routstrd buy lane active on {{ routstrd_lane_host }}:{{ routstrd_lane_port }}"
+  when:
+    - routstrd_lane_active
+    - routstrd_lane_manage_service | bool
+    - not ansible_check_mode
+
+# --------------------------------------------------------------------------
+# 4. Funding guard cron — restored as config-as-code
+# --------------------------------------------------------------------------
+# Mechanism reused (NOT invented): the built-in `cron` module with a stable
+# `name`, exactly like role 46's "System crontab (config-as-code)" burn-
+# attribution entry. `name` produces the `#Ansible: routstrd-funding-guard`
+# marker that state/crontab.txt shows on the retired line, so the restored entry
+# is deduped by name and a second run is a no-op.
+#
+# The guard itself lives in ANOTHER repo (merchant-routing-engine) and is being
+# repointed to the new wallet by a different worker — this role only references
+# it and never copies/forks it.
+- name: Stat the funding guard (owned by merchant-routing-engine, not this repo)
+  ansible.builtin.stat:
+    path: "{{ routstrd_funding_guard_script }}"
+  register: routstrd_funding_guard_stat
+  changed_when: false
+  failed_when: false
+
+- name: Stat the funding-guard log dir (owned by merchant-routing-engine)
+  ansible.builtin.stat:
+    path: "{{ routstrd_funding_guard_log | dirname }}"
+  register: routstrd_funding_guard_log_dir
+  changed_when: false
+  failed_when: false
+
+- name: Warn when the funding-guard log dir is missing (its output would vanish)
+  ansible.builtin.debug:
+    msg: >-
+      {{ routstrd_funding_guard_log | dirname }} does not exist — the cron entry
+      is restored but its output has nowhere to go. Create it in
+      merchant-routing-engine (this role must not write into another repo's tree).
+  when:
+    - routstrd_lane_active
+    - routstrd_funding_guard_stat.stat.exists
+    - not routstrd_funding_guard_log_dir.stat.exists
+
+- name: Restore the routstrd funding-guard cron (every 5 min, config-as-code)
+  ansible.builtin.cron:
+    name: "{{ routstrd_funding_guard_name }}"
+    minute: "{{ routstrd_funding_guard_schedule.split()[0] }}"
+    hour: "{{ routstrd_funding_guard_schedule.split()[1] }}"
+    day: "{{ routstrd_funding_guard_schedule.split()[2] }}"
+    month: "{{ routstrd_funding_guard_schedule.split()[3] }}"
+    weekday: "{{ routstrd_funding_guard_schedule.split()[4] }}"
+    job: "{{ routstrd_funding_guard_script }} >> {{ routstrd_funding_guard_log }} 2>&1"
+    state: present
+  when:
+    - routstrd_lane_active
+    - routstrd_funding_guard_enabled | bool
+    - routstrd_lane_manage_crontab | bool
+    - routstrd_funding_guard_stat.stat.exists
+
+- name: Record that the two balance collectors stay retired
+  ansible.builtin.debug:
+    msg: >-
+      Left retired on purpose (do not re-enable): {{ routstrd_retired_cron_collectors | join(', ') }}
+      — retired 2026-09-20 'parked routstr / dead node-b'. Only
+      {{ routstrd_funding_guard_name }} is restored; it is the entry that keeps the
+      (now live, ~/.routstrd/wallet) wallet funded.
+  when: routstrd_lane_active
+
+- name: Lane status
+  ansible.builtin.debug:
+    msg:
+      - "unit      : {{ routstrd_lane_service }} (user scope, enabled at boot)"
+      - "endpoint  : {{ routstrd_lane_host }}:{{ routstrd_lane_port }}"
+      - "wallet    : {{ routstrd_lane_wallet_dir }}"
+      - "mount pin : RequiresMountsFor={{ routstrd_lane_bun_mount }}"
+      - "cron      : {{ routstrd_funding_guard_name }} {{ routstrd_funding_guard_schedule }} -> {{ routstrd_funding_guard_script }}"
+      - "state     : {{ routstrd_lane_state if routstrd_lane_state != 'unknown' else 'not started (check mode, skipped, or not this node)' }}"
+  when: routstrd_lane_active

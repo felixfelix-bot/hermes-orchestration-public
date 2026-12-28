@@ -1,0 +1,8 @@
+[Unit]
+Description=Fleet resource metrics collector (feeds multi_resource_kalman)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.hermes/scripts/fleet_resource_collector.py
+Environment=HOME=%h

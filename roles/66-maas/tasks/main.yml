@@ -1,0 +1,142 @@
+---
+# 66-maas tasks — all gated on `maas_enabled: true` (opt-in; safe to ship).
+# The bench (adapter + isolated switch + BIOS/PXE) is physical; see
+# docs/RUNBOOK-provision-laptops.md. These tasks are the reproducible controller.
+
+- name: Install LXD (snap)
+  command: snap install lxd
+  register: lxd_snap
+  changed_when: "'installed' in (lxd_snap.stdout ~ lxd_snap.stderr)"
+  failed_when: false
+  when: maas_enabled | bool
+
+- name: Ensure external-drive data dirs exist (subdirs only)
+  file: { path: "{{ item }}", state: directory, mode: "0777" }
+  loop: ["{{ maas_image_store }}", "{{ aptcacherng_cache }}"]
+  when: maas_enabled | bool
+  failed_when: false
+
+- name: "Initialise LXD (preseed: dir pool, root disk, no auto bridge — use macvlan)"
+  shell: |
+    if ! lxc storage list --format csv 2>/dev/null | grep -q .; then
+      lxd init --preseed <<'EOF'
+    config: {}
+    networks: []
+    storage_pools:
+    - name: default
+      driver: dir
+    profiles:
+    - name: default
+      config: {}
+      devices:
+        root:
+          path: /
+          pool: default
+          type: disk
+    EOF
+    fi
+    # Ensure the default profile has a root disk (idempotent; a VM/container
+    # cannot start without one).
+    lxc profile show default | grep -q 'path: /' || \
+      lxc profile device add default root disk path=/ pool=default
+  args: { executable: /bin/bash }
+  changed_when: false
+  when: maas_enabled | bool
+
+- name: "Ensure lxdbr0 (IPv4 NAT, no IPv6) — controller internet for MAAS install"
+  shell: |
+    lxc network show lxdbr0 >/dev/null 2>&1 || \
+      lxc network create lxdbr0 ipv4.address=auto ipv4.nat=true ipv6.address=none
+  changed_when: false
+  when: maas_enabled | bool
+
+- name: "Ensure br-maas bridge on the provisioning NIC (burning MAAS PXE needs a bridge)"
+  shell: |
+    ip link show br-maas >/dev/null 2>&1 || {
+      nmcli dev set {{ maas_provision_nic }} managed no 2>/dev/null || true
+      ip link add name br-maas type bridge
+      ip link set {{ maas_provision_nic }} down || true
+      ip link set {{ maas_provision_nic }} master br-maas || true
+      ip link set br-maas up
+      ip link set {{ maas_provision_nic }} up || true
+    }
+  args: { executable: /bin/bash }
+  changed_when: false
+  when: maas_enabled | bool
+
+- name: Launch the MAAS VM (VM-capable pool; `dir` cannot host VMs)
+  command: >-
+    lxc launch {{ maas_vm_image }} {{ maas_vm_name }} --vm -s {{ maas_storage_pool }}
+    -c limits.memory={{ maas_vm_mem }} -c limits.cpu={{ maas_vm_cpu }}
+  register: lxc_launch
+  changed_when: "'Creating' in (lxc_launch.stdout ~ lxc_launch.stderr)"
+  failed_when: >-
+    lxc_launch.rc != 0 and
+    'exist' not in ((lxc_launch.stdout ~ lxc_launch.stderr) | lower)
+  when: maas_enabled | bool
+
+- name: Attach an internet NIC (lxdbr0) to the container for MAAS/image fetch
+  command: "lxc config device add {{ maas_vm_name }} eth0 nic network=lxdbr0 name=eth0"
+  failed_when: false
+  when: maas_enabled | bool
+
+- name: Attach the provisioning NIC to the VM (bridged on br-maas)
+  command: >-
+    lxc config device add {{ maas_vm_name }} eth1 nic
+    nictype=bridged parent={{ maas_provision_bridge }} name=eth1
+  failed_when: false
+  when: maas_enabled | bool
+
+- name: Wait for the VM to get an address
+  command: "lxc exec {{ maas_vm_name }} -- cloud-init status --wait"
+  failed_when: false
+  when: maas_enabled | bool
+
+- name: Wait for the LXD VM agent to come up (VMs boot async)
+  command: "lxc exec {{ maas_vm_name }} -- true"
+  register: vm_agent
+  until: vm_agent.rc == 0
+  retries: 40
+  delay: 10
+  failed_when: false
+  when: maas_enabled | bool
+
+- name: Install MAAS + test DB + apt-cacher-ng inside the container
+  command: >-
+    lxc exec {{ maas_vm_name }} -- bash -lc
+    "snap install maas && snap install maas-test-db && apt-get update &&
+     DEBIAN_FRONTEND=noninteractive apt-get install -y apt-cacher-ng"
+  when: maas_enabled | bool
+
+- name: Initialise MAAS (region+rack, maas-test-db) inside the container
+  command: >-
+    lxc exec {{ maas_vm_name }} -- maas init region+rack
+    --database-uri maas-test-db:/// --maas-url http://127.0.0.1:5240/MAAS
+  failed_when: false
+  when: maas_enabled | bool
+
+- name: Bind the external-drive apt cache into the container
+  command: >-
+    lxc config device add {{ maas_vm_name }} acng-cache disk
+    source={{ aptcacherng_cache }} path=/var/cache/apt-cacher-ng
+  failed_when: false
+  when: maas_enabled | bool
+
+- name: Ensure apt-cacher-ng uses its default (= bound) CacheDir
+  command: "lxc exec {{ maas_vm_name }} -- sed -i '/^CacheDir:/d' /etc/apt-cacher-ng/acng.conf"
+  failed_when: false
+  when: maas_enabled | bool
+
+- name: Restart apt-cacher-ng with the bound cache
+  command: "lxc exec {{ maas_vm_name }} -- systemctl restart apt-cacher-ng"
+  failed_when: false
+  when: maas_enabled | bool
+
+- name: Report next steps
+  debug:
+    msg: >-
+      MAAS VM '{{ maas_vm_name }}' ready. Then: maas createadmin, configure the
+      {{ maas_net_cidr }} subnet + DHCP {{ maas_dhcp_range }}, import the fleet SSH
+      key, `maas boot-resources import` (24.04), and provision with the
+      state/fleet/provisioning/user-data template (user {{ provision_user }}).
+  when: maas_enabled | bool

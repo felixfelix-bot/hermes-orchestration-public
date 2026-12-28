@@ -1,0 +1,53 @@
+---
+- name: Install prometheus-node-exporter
+  ansible.builtin.apt:
+    name: prometheus-node-exporter
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Bind node_exporter to loopback
+  ansible.builtin.template:
+    src: prometheus-node-exporter.default.j2
+    dest: /etc/default/prometheus-node-exporter
+    owner: root
+    group: root
+    mode: "0644"
+  register: vps_node_exporter_default
+
+- name: Enable and start node_exporter
+  ansible.builtin.systemd:
+    name: prometheus-node-exporter
+    enabled: true
+    state: "{{ 'restarted' if vps_node_exporter_default.changed else 'started' }}"
+    daemon_reload: true
+
+- name: Ensure the deploy user SSH directory exists
+  ansible.builtin.file:
+    path: "/home/{{ vps_node_exporter_user }}/.ssh"
+    state: directory
+    owner: "{{ vps_node_exporter_user }}"
+    group: "{{ vps_node_exporter_user }}"
+    mode: "0700"
+
+- name: Authorize the node-c tunnel key
+  ansible.builtin.lineinfile:
+    path: "/home/{{ vps_node_exporter_user }}/.ssh/authorized_keys"
+    line: "{{ vps_node_exporter_authorized_key }}"
+    create: true
+    owner: "{{ vps_node_exporter_user }}"
+    group: "{{ vps_node_exporter_user }}"
+    mode: "0600"
+
+- name: Wait for the loopback metrics endpoint
+  ansible.builtin.uri:
+    url: "http://{{ vps_node_exporter_listen }}/metrics"
+    status_code: 200
+  register: vps_node_exporter_health
+  retries: 12
+  delay: 3
+  until: vps_node_exporter_health.status == 200
+
+- name: Show the node_exporter state
+  ansible.builtin.debug:
+    msg: "node_exporter listening on {{ vps_node_exporter_listen }} (loopback only)"

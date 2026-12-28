@@ -1,0 +1,434 @@
+---
+# 99-observability — tasks
+#
+# Two tiers, deliberately split so a partial rollout is still useful:
+#   Tier 1 (every node):  node_exporter            — cheap, no root beyond its unit
+#   Tier 2 (one node):    prometheus + grafana     — the store and the UI
+#
+# Tier 1 on a node whose store is not up yet is not wasted: the exporter is
+# scrape-ready and starts contributing the moment Prometheus targets it.
+
+- name: Resolve this node's home and user systemd dir
+  ansible.builtin.set_fact:
+    obs_home: "{{ home_dir | default('/home/' ~ (hermes_operator_user | default('root'))) }}"
+  changed_when: false
+
+- name: Resolve whether this node hosts the metrics stack
+  ansible.builtin.set_fact:
+    obs_is_server: "{{ inventory_hostname == observability_server }}"
+  changed_when: false
+
+# ---------------------------------------------------------------------------
+# 1. Tier 1 — node_exporter on every node
+# ---------------------------------------------------------------------------
+- name: Metrics local install root (Tier 1)
+  ansible.builtin.file:
+    path: "{{ obs_home }}/.local/share/hermes-metrics"
+    state: directory
+    mode: "0755"
+  when: observability_node_exporter_enabled | bool
+
+- name: Check whether node_exporter is already installed
+  ansible.builtin.stat:
+    path: "{{ obs_home }}/.local/share/hermes-metrics/node_exporter"
+  register: obs_ne_stat
+  changed_when: false
+  failed_when: false
+  when: observability_node_exporter_enabled | bool
+
+# Download + unpack is idempotent by presence, and VERIFIED against the pinned
+# sha256 in defaults. A tarball that does not match is a hard failure, not a
+# warning: an unverified binary on the metrics path is worse than no metrics.
+- name: Download node_exporter (sha256-verified)
+  ansible.builtin.get_url:
+    url: "{{ observability_binaries.node_exporter.url }}"
+    dest: "{{ obs_home }}/.local/share/hermes-metrics/node_exporter-{{ observability_binaries.node_exporter.version }}.tar.gz"
+    checksum: "sha256:{{ observability_binaries.node_exporter.sha256 }}"
+    mode: "0644"
+  when:
+    - observability_node_exporter_enabled | bool
+    - not (obs_ne_stat.stat.exists | default(false))
+  register: obs_ne_dl
+
+- name: Unpack node_exporter
+  ansible.builtin.unarchive:
+    src: "{{ obs_home }}/.local/share/hermes-metrics/node_exporter-{{ observability_binaries.node_exporter.version }}.tar.gz"
+    dest: "{{ obs_home }}/.local/share/hermes-metrics/"
+    remote_src: true
+  when:
+    - observability_node_exporter_enabled | bool
+    - not (obs_ne_stat.stat.exists | default(false))
+
+- name: Install node_exporter binary
+  ansible.builtin.copy:
+    src: "{{ obs_home }}/.local/share/hermes-metrics/node_exporter-{{ observability_binaries.node_exporter.version }}.linux-amd64/node_exporter"
+    dest: "{{ obs_home }}/.local/share/hermes-metrics/node_exporter"
+    remote_src: true
+    mode: "0755"
+  when:
+    - observability_node_exporter_enabled | bool
+    - not (obs_ne_stat.stat.exists | default(false))
+
+- name: Check whether the chosen exporter port is already taken on this host
+  ansible.builtin.shell: |
+    set -o pipefail
+    ss -ltn 2>/dev/null | awk '{print $4}' | grep -E ':({{ observability_node_exporter_port }})$' | head -1
+  args:
+    executable: /bin/bash
+  register: obs_port_in_use
+  changed_when: false
+  failed_when: false
+  when: observability_node_exporter_enabled | bool
+
+# node-b runs `resource-monitor.service` on :9100 (a loopback JSON API, NOT a
+# Prometheus exporter). Starting our node_exporter there would fail to bind, the
+# unit would restart-loop, and the converge would still report success — so the
+# dashboard would silently lack node-b while looking healthy. Detect and set a
+# distinct port instead of trusting the default.
+- name: Pick an alternate exporter port when the default is occupied
+  ansible.builtin.set_fact:
+    obs_exporter_port: >-
+      {{ observability_node_exporter_alt_port
+         if (obs_port_in_use.stdout | default('') | length > 0)
+         else observability_node_exporter_port }}
+  when: observability_node_exporter_enabled | bool
+
+- name: Warn when the default port was already in use
+  ansible.builtin.debug:
+    msg: >-
+      :{{ observability_node_exporter_port }} is already bound on
+      {{ inventory_hostname }} (likely resource-monitor). Using
+      :{{ obs_exporter_port }} for node_exporter instead, and the scrape target
+      for this node must point at {{ obs_exporter_port }} through its tunnel.
+  when:
+    - observability_node_exporter_enabled | bool
+    - obs_port_in_use.stdout | default('') | length > 0
+
+- name: node_exporter systemd unit (user scope, matches the fleet's unit convention)
+  ansible.builtin.copy:
+    dest: "{{ obs_home }}/.config/systemd/user/node_exporter.service"
+    mode: "0644"
+    content: |
+      # 99-observability — managed by Ansible. Do not hand-edit.
+      [Unit]
+      Description=node_exporter — host metrics for the Hermes fleet
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      # LOOPBACK ONLY (2026-11-30). The metrics host reaches this over a
+      # per-node SSH tunnel (role 88-fleet-metrics-tunnel), so nothing needs the
+      # port open on the network. Binding 0.0.0.0 by default would have:
+      #   * collided with node-b's `resource-monitor.service`, which already owns
+      #     :9100 there as a loopback JSON API — the exporter would fail to bind
+      #     and the converge would still look green;
+      #   * published every node's host metrics to the LAN for no gain.
+      ExecStart=%h/.local/share/hermes-metrics/node_exporter \
+        --web.listen-address={{ observability_node_exporter_bind | default('127.0.0.1') }}:{{ obs_exporter_port | default(observability_node_exporter_port) }} \
+        --collector.systemd \
+        --collector.processes
+      Restart=always
+      RestartSec=5
+
+      [Install]
+      WantedBy=default.target
+  when: observability_node_exporter_enabled | bool
+  register: obs_ne_unit
+
+- name: Reload user systemd (node_exporter unit changed)
+  ansible.builtin.command: systemctl --user daemon-reload
+  when:
+    - observability_node_exporter_enabled | bool
+    - obs_ne_unit.changed
+  changed_when: false
+
+- name: Enable + start node_exporter
+  ansible.builtin.systemd_service:
+    name: node_exporter.service
+    enabled: true
+    state: started
+    scope: user
+  when: observability_node_exporter_enabled | bool
+  register: obs_ne_svc
+  failed_when: false
+
+# ---------------------------------------------------------------------------
+# 2. Tier 2 — the store and the UI, on observability_server only
+# ---------------------------------------------------------------------------
+- name: Metrics server install root (Tier 2)
+  ansible.builtin.file:
+    path: "{{ obs_home }}/.local/share/hermes-metrics"
+    state: directory
+    mode: "0755"
+  when: obs_is_server
+
+- name: Prometheus data + config dirs
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ obs_home }}/.local/share/hermes-metrics/prometheus-data"
+    - "{{ obs_home }}/.local/share/hermes-metrics/prometheus-conf"
+    - "{{ obs_home }}/.local/share/hermes-metrics/grafana-data"
+    - "{{ obs_home }}/.local/share/hermes-metrics/grafana-provisioning/datasources"
+    - "{{ obs_home }}/.local/share/hermes-metrics/grafana-provisioning/dashboards"
+  when: obs_is_server
+
+- name: Check whether prometheus is installed
+  ansible.builtin.stat:
+    path: "{{ obs_home }}/.local/share/hermes-metrics/prometheus"
+  register: obs_prom_stat
+  changed_when: false
+  failed_when: false
+  when: obs_is_server
+
+- name: Download prometheus (sha256-verified)
+  ansible.builtin.get_url:
+    url: "{{ observability_binaries.prometheus.url }}"
+    dest: "{{ obs_home }}/.local/share/hermes-metrics/prometheus-{{ observability_binaries.prometheus.version }}.tar.gz"
+    checksum: "sha256:{{ observability_binaries.prometheus.sha256 }}"
+    mode: "0644"
+  when:
+    - obs_is_server
+    - not (obs_prom_stat.stat.exists | default(false))
+
+- name: Unpack prometheus
+  ansible.builtin.unarchive:
+    src: "{{ obs_home }}/.local/share/hermes-metrics/prometheus-{{ observability_binaries.prometheus.version }}.tar.gz"
+    dest: "{{ obs_home }}/.local/share/hermes-metrics/"
+    remote_src: true
+  when:
+    - obs_is_server
+    - not (obs_prom_stat.stat.exists | default(false))
+
+- name: Install prometheus binaries
+  ansible.builtin.copy:
+    src: "{{ obs_home }}/.local/share/hermes-metrics/prometheus-{{ observability_binaries.prometheus.version }}.linux-amd64/{{ item }}"
+    dest: "{{ obs_home }}/.local/share/hermes-metrics/{{ item }}"
+    remote_src: true
+    mode: "0755"
+  loop: [prometheus, promtool]
+  when:
+    - obs_is_server
+    - not (obs_prom_stat.stat.exists | default(false))
+
+- name: Check whether grafana is installed
+  ansible.builtin.stat:
+    path: "{{ obs_home }}/.local/share/hermes-metrics/grafana/bin/grafana"
+  register: obs_graf_stat
+  changed_when: false
+  failed_when: false
+  when: obs_is_server
+
+- name: Download grafana (sha256-verified)
+  ansible.builtin.get_url:
+    url: "{{ observability_binaries.grafana.url }}"
+    dest: "{{ obs_home }}/.local/share/hermes-metrics/grafana-{{ observability_binaries.grafana.version }}.tar.gz"
+    checksum: "sha256:{{ observability_binaries.grafana.sha256 }}"
+    mode: "0644"
+  when:
+    - obs_is_server
+    - not (obs_graf_stat.stat.exists | default(false))
+
+- name: Unpack grafana
+  ansible.builtin.unarchive:
+    src: "{{ obs_home }}/.local/share/hermes-metrics/grafana-{{ observability_binaries.grafana.version }}.tar.gz"
+    dest: "{{ obs_home }}/.local/share/hermes-metrics/"
+    remote_src: true
+  when:
+    - obs_is_server
+    - not (obs_graf_stat.stat.exists | default(false))
+
+- name: Name the grafana tree predictably
+  ansible.builtin.file:
+    src: "{{ obs_home }}/.local/share/hermes-metrics/grafana-v{{ observability_binaries.grafana.version }}"
+    dest: "{{ obs_home }}/.local/share/hermes-metrics/grafana"
+    state: link
+    force: true
+  when:
+    - obs_is_server
+    - not (obs_graf_stat.stat.exists | default(false))
+
+- name: Prometheus scrape config
+  ansible.builtin.template:
+    src: prometheus.yml.j2
+    dest: "{{ obs_home }}/.local/share/hermes-metrics/prometheus-conf/prometheus.yml"
+    mode: "0644"
+  when: obs_is_server
+  notify: restart prometheus
+
+- name: Prometheus systemd unit (user scope)
+  ansible.builtin.copy:
+    dest: "{{ obs_home }}/.config/systemd/user/prometheus.service"
+    mode: "0644"
+    content: |
+      # 99-observability — managed by Ansible. Do not hand-edit.
+      [Unit]
+      Description=prometheus — fleet metrics store
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      ExecStart=%h/.local/share/hermes-metrics/prometheus \
+        --config.file=%h/.local/share/hermes-metrics/prometheus-conf/prometheus.yml \
+        --storage.tsdb.path=%h/.local/share/hermes-metrics/prometheus-data \
+        --storage.tsdb.retention.time={{ observability_retention }} \
+        --web.listen-address=0.0.0.0:{{ observability_prometheus_port }}
+      Restart=always
+      RestartSec=10
+
+      [Install]
+      WantedBy=default.target
+  when: obs_is_server
+  register: obs_prom_unit
+
+- name: Grafana datasource provisioning (Prometheus as the default)
+  ansible.builtin.copy:
+    dest: "{{ obs_home }}/.local/share/hermes-metrics/grafana-provisioning/datasources/prometheus.yml"
+    mode: "0644"
+    content: |
+      # 99-observability — provisioning as code. Grafana is read-only here:
+      # a dashboard edited in the UI is lost on the next converge, by design.
+      apiVersion: 1
+      datasources:
+        - name: Prometheus
+          type: prometheus
+          access: proxy
+          url: http://localhost:{{ observability_prometheus_port }}
+          isDefault: true
+          editable: false
+  when: obs_is_server
+
+- name: Grafana dashboard provider (loads dashboards from disk)
+  ansible.builtin.copy:
+    dest: "{{ obs_home }}/.local/share/hermes-metrics/grafana-provisioning/dashboards/fleet.yml"
+    mode: "0644"
+    content: |
+      apiVersion: 1
+      providers:
+        - name: fleet
+          orgId: 1
+          folder: Hermes
+          type: file
+          disableDeletion: true
+          updateIntervalSeconds: 60
+          options:
+            path: {{ obs_home }}/.local/share/hermes-metrics/grafana-provisioning/dashboards
+  when: obs_is_server
+
+- name: Deploy the fleet dashboard (provisioned from disk, not the UI)
+  ansible.builtin.copy:
+    src: grafana-dashboards/hermes-fleet-overview.json
+    dest: "{{ obs_home }}/.local/share/hermes-metrics/grafana-provisioning/dashboards/hermes-fleet-overview.json"
+    mode: "0644"
+  when: obs_is_server
+  notify: restart grafana
+
+# ── The router-numbers sidecar ───────────────────────────────────────────────
+# zai-proxy has no /metrics endpoint. This translates its JSON (plus the quota
+# tracker, live lane prices and 24h spend) into Prometheus text. Installed on
+# the metrics server, scraped on localhost by the `hermes-metrics` job above.
+- name: Deploy hermes_metrics_exporter.py
+  ansible.builtin.copy:
+    src: "{{ repo_dir }}/scripts/monitors/hermes_metrics_exporter.py"
+    dest: "{{ obs_home }}/.local/share/hermes-metrics/hermes_metrics_exporter.py"
+    mode: "0755"
+  when: obs_is_server
+  notify: restart hermes-metrics-exporter
+
+- name: hermes-metrics-exporter systemd unit (user scope)
+  ansible.builtin.copy:
+    dest: "{{ obs_home }}/.config/systemd/user/hermes-metrics-exporter.service"
+    mode: "0644"
+    content: |
+      # 99-observability — managed by Ansible. Do not hand-edit.
+      #
+      # Runs the JSON→Prometheus translator. It needs the live bot dir on its
+      # import path because two of its four sources (the quota tracker and the
+      # router's pricer) are libraries, not HTTP endpoints.
+      [Unit]
+      Description=hermes-metrics-exporter — router JSON to Prometheus text
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      Environment=HOME=%h
+      Environment=HERMES_EXPORTER_PORT={{ observability_exporter_port }}
+      Environment=HERMES_PROXY_BASE={{ observability_proxy_base | default('http://localhost:9099') }}
+      Environment=HERMES_BOT_DIR=%h/.hermes/bot
+      ExecStart=/usr/bin/env python3 %h/.local/share/hermes-metrics/hermes_metrics_exporter.py
+      Restart=always
+      RestartSec=10
+
+      [Install]
+      WantedBy=default.target
+  when: obs_is_server
+  register: obs_exp_unit
+
+- name: Enable + start hermes-metrics-exporter
+  ansible.builtin.systemd_service:
+    name: hermes-metrics-exporter.service
+    enabled: true
+    state: started
+    scope: user
+  when: obs_is_server
+  failed_when: false
+
+- name: Grafana systemd unit (user scope)
+  ansible.builtin.copy:
+    dest: "{{ obs_home }}/.config/systemd/user/grafana.service"
+    mode: "0644"
+    content: |
+      # 99-observability — managed by Ansible. Do not hand-edit.
+      [Unit]
+      Description=grafana — fleet metrics UI
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      WorkingDirectory=%h/.local/share/hermes-metrics/grafana
+      ExecStart=%h/.local/share/hermes-metrics/grafana/bin/grafana server \
+        --homepath=%h/.local/share/hermes-metrics/grafana \
+        --config=%h/.local/share/hermes-metrics/grafana/conf/defaults.ini \
+        --packaging=tar \
+        cfg:default.paths.data=%h/.local/share/hermes-metrics/grafana-data \
+        cfg:default.paths.logs=%h/.local/share/hermes-metrics/grafana-data/logs \
+        cfg:default.paths.provisioning=%h/.local/share/hermes-metrics/grafana-provisioning \
+        cfg:default.server.http_port={{ observability_grafana_port }} \
+        cfg:default.server.http_addr=0.0.0.0
+      Restart=always
+      RestartSec=10
+
+      [Install]
+      WantedBy=default.target
+  when: obs_is_server
+  register: obs_graf_unit
+
+- name: Reload user systemd (server units changed)
+  ansible.builtin.command: systemctl --user daemon-reload
+  when:
+    - obs_is_server
+    - obs_prom_unit.changed or obs_graf_unit.changed
+  changed_when: false
+
+- name: Enable + start prometheus and grafana
+  ansible.builtin.systemd_service:
+    name: "{{ item }}.service"
+    enabled: true
+    state: started
+    scope: user
+  loop: [prometheus, grafana]
+  when: obs_is_server
+  failed_when: false
+
+- name: Report the store's endpoint for the operator
+  ansible.builtin.debug:
+    msg: >-
+      metrics: prometheus http://{{ inventory_hostname }}:{{ observability_prometheus_port }}
+      grafana http://{{ inventory_hostname }}:{{ observability_grafana_port }}
+  when: obs_is_server

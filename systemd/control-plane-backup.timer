@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily Hermes control-plane backup
+[Timer]
+OnCalendar=*-*-* 04:10:00
+Persistent=true
+RandomizedDelaySec=900
+[Install]
+WantedBy=timers.target

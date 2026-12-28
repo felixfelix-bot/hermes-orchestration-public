@@ -1,0 +1,54 @@
+---
+# 26-dispatch-balance — D-131: fleet-aware local dispatch gate, self-assigning CI
+# lease, and node-local CI concurrency (replaces cross-node controller).
+- name: Install dispatch/CI balance modules
+  copy:
+    src: "{{ repo_dir }}/scripts/fleet/{{ item }}"
+    dest: "{{ hermes_home }}/scripts/{{ item }}"
+    mode: "0755"
+  loop: [fleet_dispatch_gate.py, ci_lease.py, ci_concurrency_nodeaware.py]
+
+- name: Seed node-local CI concurrency env
+  copy:
+    dest: "{{ bot_dir }}/ngit_ci.env"
+    force: yes
+    mode: "0644"
+    content: |
+      NGIT_CI_CONFIGURED_MAX={{ ngit_ci_max_jobs }}
+      NGIT_CI_MIN={{ ngit_ci_min_jobs | default(1) }}
+
+- name: Install node-local CI concurrency units
+  copy:
+    src: "{{ repo_dir }}/systemd/fleet-ci-concurrency.{{ item }}"
+    dest: "{{ home_dir }}/.config/systemd/user/fleet-ci-concurrency.{{ item }}"
+    mode: "0644"
+  loop: [service, timer]
+  notify: dispatch-reload
+
+- name: Stop the cross-node kalman-ci controller (D-131 removes peer-container reach)
+  command: systemctl --user disable --now kalman-ci-concurrency.timer
+  when: fleet_disable_kalman_ci | default(false) | bool
+  changed_when: false
+  failed_when: false
+
+- name: Reload user systemd
+  command: systemctl --user daemon-reload
+  changed_when: false
+  failed_when: false
+
+- name: Enable + start node-local CI concurrency timer
+  command: systemctl --user enable --now fleet-ci-concurrency.timer
+  changed_when: false
+  failed_when: false
+
+- name: Seed current concurrency value
+  command: "python3 {{ hermes_home }}/scripts/ci_concurrency_nodeaware.py --json"
+  register: cijobs
+  changed_when: false
+  failed_when: false
+
+- name: Dispatch-balance status
+  debug:
+    msg: "ci-concurrency: {{ cijobs.stdout | default('') }}; kalman-ci disabled={{ fleet_disable_kalman_ci | default(false) }}"
+- name: ngit-CI deploy config — act cache + concurrency (D-166)
+  include_tasks: ngit_ci_deploy.yml

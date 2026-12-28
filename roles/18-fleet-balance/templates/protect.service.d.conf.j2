@@ -1,0 +1,5 @@
+[Service]
+# Phase W2.6b — build/relay services win CPU/IO over dispatched workers on this
+# node (workers run at CPUWeight=50 via fleet_scheduler._wrap_cgroup).
+CPUWeight={{ fleet_protect_cpu_weight | default(1000) }}
+IOWeight={{ fleet_protect_io_weight | default(1000) }}

@@ -1,0 +1,68 @@
+---
+# 54-vpn-nostr — install nvpn + join the fleet mesh (ADR-017). Self-guarded.
+- name: Assert Debian-family
+  assert: { that: ansible_os_family == "Debian" }
+  when: ansible_os_family is defined
+
+- name: Install nvpn prereqs
+  apt: { name: [curl, ca-certificates, tar], state: present, update_cache: true }
+  become: true
+  when: vpn_nostr_enabled | bool
+
+- name: Download nvpn (static musl)
+  get_url:
+    url: "https://github.com/mmalmi/nostr-vpn/releases/download/v{{ vpn_nostr_version }}/nvpn-x86_64-unknown-linux-musl.tar.gz"
+    dest: "/tmp/nvpn-{{ vpn_nostr_version }}.tar.gz"
+    mode: "0644"
+  become: true
+  when: vpn_nostr_enabled | bool
+
+- name: Unpack nvpn
+  unarchive:
+    src: "/tmp/nvpn-{{ vpn_nostr_version }}.tar.gz"
+    dest: "{{ vpn_nostr_bin | dirname }}"
+    remote_src: true
+    include: ["nvpn"]
+    extra_opts: ["--strip-components=1"]
+    mode: "0755"
+  become: true
+  when: vpn_nostr_enabled | bool
+
+- name: Verify nvpn
+  command: "{{ vpn_nostr_bin }} --version"
+  register: nvpn_ver
+  changed_when: false
+  failed_when: false
+  when: vpn_nostr_enabled | bool
+
+- name: Install the Linux nvpn unit (system; reads the user's config)
+  template:
+    src: nvpn.service.j2
+    dest: /etc/systemd/system/nvpn.service
+    mode: "0644"
+  become: true
+  when: vpn_nostr_enabled | bool and (vpn_nostr_service | bool)
+  notify: restart nvpn
+
+- name: Enable + start nvpn
+  systemd: { name: nvpn, enabled: true, state: started, daemon_reload: true }
+  become: true
+  when: vpn_nostr_enabled | bool and (vpn_nostr_service | bool)
+
+- name: Print the join-request link (admin approves it)
+  command: "{{ vpn_nostr_bin }} join-request --no-qr --no-wait"
+  register: nvpn_join
+  changed_when: false
+  failed_when: false
+  when: vpn_nostr_enabled | bool
+
+- name: nvpn status
+  command: "{{ vpn_nostr_bin }} status"
+  register: nvpn_status
+  changed_when: false
+  failed_when: false
+  when: vpn_nostr_enabled | bool
+
+- name: Report
+  debug:
+    msg: "{{ 'vpn_nostr disabled' if not (vpn_nostr_enabled | bool) else (nvpn_ver.stdout | default('') ~ ' | ' ~ (nvpn_status.stdout | default('status n/a'))) }}"

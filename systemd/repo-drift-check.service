@@ -1,0 +1,6 @@
+[Unit]
+Description=Audit live managed files against origin/master (Phase L / L2)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/scripts/repo_drift_cron.sh
